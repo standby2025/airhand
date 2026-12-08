@@ -669,7 +669,8 @@ mod tests {
     }
 }
 
-/// Linux：监听 CLIPBOARD 选择的所有者变化（XFIXES），每次变化计数加一，作用相当于 Windows 的剪贴板序号。
+/// Linux：同时支持 Wayland 原生 `wlr-data-control` 与 X11 `XFIXES` 监听 CLIPBOARD 选择所有者变化，
+/// 每次变化计数加一，作用相当于 Windows 的剪贴板序号。
 #[cfg(target_os = "linux")]
 mod x11_watch {
     use std::sync::Once;
@@ -686,6 +687,26 @@ mod x11_watch {
 
     pub fn sequence() -> u32 {
         START.call_once(|| {
+            if crate::host::wayland::is_session() {
+                let _ = std::thread::Builder::new()
+                    .name("airhand-wl-clipboard".into())
+                    .spawn(|| {
+                        loop {
+                            match crate::host::wayland::wlr::watch_clipboard(&SEQ) {
+                                Ok(false) => {
+                                    // 当前合成器不支持 wlr-data-control（例如 GNOME）：交给 XWayland 监听或定时轮询
+                                    break;
+                                }
+                                Ok(true) => {}
+                                Err(e) => {
+                                    tracing::debug!("Wayland clipboard watch disconnected: {e:#}");
+                                }
+                            }
+                            SEQ.fetch_add(1, Ordering::AcqRel);
+                            std::thread::sleep(Duration::from_secs(5));
+                        }
+                    });
+            }
             let _ = std::thread::Builder::new()
                 .name("airhand-clipboard".into())
                 .spawn(|| {
@@ -693,13 +714,22 @@ mod x11_watch {
                     loop {
                         if let Err(e) = watch() {
                             failures += 1;
-                            if failures == 1 || failures.is_multiple_of(60) {
+                            // 纯 Wayland 无 XWayland 环境属于正常情况，只在非 Wayland 会话里报警告
+                            if !crate::host::wayland::is_session()
+                                && (failures == 1 || failures.is_multiple_of(60))
+                            {
                                 tracing::warn!("can't watch the clipboard: {e:#}");
                             }
                         }
-                        // 连接断开：可能错过了变化，让下一次轮询重新读取
+                        // 连接断开或无 X11：让轮询按固定周期检查剪贴板变化
                         SEQ.fetch_add(1, Ordering::AcqRel);
-                        std::thread::sleep(Duration::from_secs(5));
+                        std::thread::sleep(Duration::from_secs(
+                            if crate::host::wayland::is_session() {
+                                2
+                            } else {
+                                5
+                            },
+                        ));
                     }
                 });
         });
