@@ -669,12 +669,12 @@ mod tests {
     }
 }
 
-/// Linux：同时支持 Wayland 原生 `wlr-data-control` 与 X11 `XFIXES` 监听 CLIPBOARD 选择所有者变化，
+/// Linux：同时支持 Wayland 原生 `ext-data-control` / `wlr-data-control` 与 X11 `XFIXES` 监听 CLIPBOARD 选择所有者变化，
 /// 每次变化计数加一，作用相当于 Windows 的剪贴板序号。
 #[cfg(target_os = "linux")]
 mod x11_watch {
     use std::sync::Once;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
 
     use x11rb::connection::Connection;
@@ -683,6 +683,7 @@ mod x11_watch {
     use x11rb::protocol::xproto::ConnectionExt as _;
 
     static SEQ: AtomicU32 = AtomicU32::new(1);
+    static WL_ACTIVE: AtomicBool = AtomicBool::new(false);
     static START: Once = Once::new();
 
     pub fn sequence() -> u32 {
@@ -692,9 +693,9 @@ mod x11_watch {
                     .name("airhand-wl-clipboard".into())
                     .spawn(|| {
                         loop {
-                            match crate::host::wayland::wlr::watch_clipboard(&SEQ) {
+                            match crate::host::wayland::wlr::watch_clipboard(&SEQ, &WL_ACTIVE) {
                                 Ok(false) => {
-                                    // 当前合成器不支持 wlr-data-control（例如 GNOME）：交给 XWayland 监听或定时轮询
+                                    // 当前合成器不支持 ext/wlr-data-control（例如 GNOME）：交给 XWayland 监听或定时轮询
                                     break;
                                 }
                                 Ok(true) => {}
@@ -721,8 +722,10 @@ mod x11_watch {
                                 tracing::warn!("can't watch the clipboard: {e:#}");
                             }
                         }
-                        // 连接断开或无 X11：让轮询按固定周期检查剪贴板变化
-                        SEQ.fetch_add(1, Ordering::AcqRel);
+                        // 连接断开或无 X11：仅在 Wayland 原生监听未生效（例如 GNOME 无 XWayland）时做定时轮询兜底
+                        if !WL_ACTIVE.load(Ordering::Acquire) {
+                            SEQ.fetch_add(1, Ordering::AcqRel);
+                        }
                         std::thread::sleep(Duration::from_secs(
                             if crate::host::wayland::is_session() {
                                 2

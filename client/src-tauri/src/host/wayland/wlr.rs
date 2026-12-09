@@ -9,13 +9,14 @@
 //! * **输入注入**（[`WlrInput`]）：基于 `zwlr_virtual_pointer_manager_v1`（v2 按目标 `wl_output` 绑定绝对坐标，
 //!   不受多屏分数缩放影响；v1 按全局逻辑桌面范围映射）与 `zwp_virtual_keyboard_manager_v1`（复用当前座位的 XKB 键表
 //!   注入物理 evdev 键码并同步修饰键状态；输入任意 Unicode 文字时用临时虚拟键盘动态生成最小 XKB 键表，不改动用户布局）；
-//! * **剪贴板监听**（[`watch_clipboard`]）：基于 `zwlr_data_control_manager_v1` 监听原生 Wayland 剪贴板变化。
+//! * **剪贴板监听**（[`watch_clipboard`]）：基于 `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1`
+//!   监听原生 Wayland 剪贴板变化。
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::Write as _;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use airhand_proto::session::{CursorVisibility, DisplayInfo, MouseButton};
@@ -24,6 +25,9 @@ use wayland_client::protocol::{
     wl_buffer, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::ext::data_control::v1::client::{
+    ext_data_control_device_v1, ext_data_control_manager_v1, ext_data_control_offer_v1,
+};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
@@ -243,7 +247,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ProbeState {
                 "zwlr_screencopy_manager_v1" => state.screencopy = true,
                 "zwlr_virtual_pointer_manager_v1" => state.virtual_pointer = true,
                 "zwp_virtual_keyboard_manager_v1" => state.virtual_keyboard = true,
-                "zwlr_data_control_manager_v1" => state.data_control = true,
+                "ext_data_control_manager_v1" | "zwlr_data_control_manager_v1" => {
+                    state.data_control = true;
+                }
                 _ => {}
             }
         }
@@ -2042,13 +2048,92 @@ pub const fn wheel_step() -> i32 {
     WHEEL_STEP
 }
 
-// ───────────────────────────── 原生剪贴板变化监听（wlr-data-control） ─────────────────────────────
+// ───────────────────── 原生剪贴板变化监听（ext-data-control / wlr-data-control） ─────────────────────
 
-#[derive(Default)]
+#[derive(Clone, PartialEq, Eq)]
+enum DataOfferHandle {
+    Ext(ext_data_control_offer_v1::ExtDataControlOfferV1),
+    Wlr(zwlr_data_control_offer_v1::ZwlrDataControlOfferV1),
+}
+
+impl DataOfferHandle {
+    fn destroy(&self) {
+        match self {
+            Self::Ext(o) => o.destroy(),
+            Self::Wlr(o) => o.destroy(),
+        }
+    }
+}
+
 struct ClipWatchState {
-    seq: Option<&'static AtomicU32>,
+    seq: &'static AtomicU32,
     seat: Option<wl_seat::WlSeat>,
-    mgr: Option<zwlr_data_control_manager_v1::ZwlrDataControlManagerV1>,
+    ext_mgr: Option<ext_data_control_manager_v1::ExtDataControlManagerV1>,
+    wlr_mgr: Option<zwlr_data_control_manager_v1::ZwlrDataControlManagerV1>,
+    /// `data_offer` 刚创建、尚未被紧随其后的 `selection` / `primary_selection` 认领的 offer。
+    /// 按协议规范不能在 `data_offer` 当场销毁，须等下一次 `selection` / `primary_selection` 替换旧项时销毁。
+    pending_offers: Vec<DataOfferHandle>,
+    selection_offer: Option<DataOfferHandle>,
+    primary_offer: Option<DataOfferHandle>,
+    finished: bool,
+}
+
+impl ClipWatchState {
+    fn new(seq: &'static AtomicU32) -> Self {
+        Self {
+            seq,
+            seat: None,
+            ext_mgr: None,
+            wlr_mgr: None,
+            pending_offers: Vec::new(),
+            selection_offer: None,
+            primary_offer: None,
+            finished: false,
+        }
+    }
+
+    fn on_data_offer(&mut self, offer: DataOfferHandle) {
+        if self.pending_offers.len() >= 16 {
+            let stale = self.pending_offers.remove(0);
+            stale.destroy();
+        }
+        self.pending_offers.push(offer);
+    }
+
+    fn on_selection(&mut self, offer: Option<DataOfferHandle>, primary: bool) {
+        if let Some(ref incoming) = offer {
+            self.pending_offers.retain(|o| o != incoming);
+        }
+        let slot = if primary {
+            &mut self.primary_offer
+        } else {
+            &mut self.selection_offer
+        };
+        if let Some(prev) = std::mem::replace(slot, offer) {
+            prev.destroy();
+        }
+        if !primary {
+            self.seq.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(o) = self.selection_offer.take() {
+            o.destroy();
+        }
+        if let Some(o) = self.primary_offer.take() {
+            o.destroy();
+        }
+        for o in self.pending_offers.drain(..) {
+            o.destroy();
+        }
+    }
+}
+
+impl Drop for ClipWatchState {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for ClipWatchState {
@@ -2070,8 +2155,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ClipWatchState {
                 "wl_seat" if state.seat.is_none() => {
                     state.seat = Some(reg.bind(name, version.min(2), qh, ()));
                 }
-                "zwlr_data_control_manager_v1" if state.mgr.is_none() => {
-                    state.mgr = Some(reg.bind(name, version.min(2), qh, ()));
+                "ext_data_control_manager_v1" if state.ext_mgr.is_none() => {
+                    state.ext_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                }
+                "zwlr_data_control_manager_v1" if state.wlr_mgr.is_none() => {
+                    state.wlr_mgr = Some(reg.bind(name, version.min(2), qh, ()));
                 }
                 _ => {}
             }
@@ -2084,6 +2172,68 @@ impl Dispatch<wl_seat::WlSeat, ()> for ClipWatchState {
         _: &mut Self,
         _: &wl_seat::WlSeat,
         _: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ext_data_control_manager_v1::ExtDataControlManagerV1, ()> for ClipWatchState {
+    fn event(
+        _: &mut Self,
+        _: &ext_data_control_manager_v1::ExtDataControlManagerV1,
+        _: ext_data_control_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for ClipWatchState {
+    fn event(
+        state: &mut Self,
+        _: &ext_data_control_device_v1::ExtDataControlDeviceV1,
+        event: ext_data_control_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_device_v1::Event::DataOffer { id } => {
+                state.on_data_offer(DataOfferHandle::Ext(id));
+            }
+            ext_data_control_device_v1::Event::Selection { id } => {
+                state.on_selection(id.map(DataOfferHandle::Ext), false);
+            }
+            ext_data_control_device_v1::Event::PrimarySelection { id } => {
+                state.on_selection(id.map(DataOfferHandle::Ext), true);
+            }
+            ext_data_control_device_v1::Event::Finished => {
+                state.finished = true;
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(
+        ClipWatchState,
+        ext_data_control_device_v1::ExtDataControlDeviceV1,
+        [
+            ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (
+                ext_data_control_offer_v1::ExtDataControlOfferV1,
+                ()
+            ),
+        ]
+    );
+}
+
+impl Dispatch<ext_data_control_offer_v1::ExtDataControlOfferV1, ()> for ClipWatchState {
+    fn event(
+        _: &mut Self,
+        _: &ext_data_control_offer_v1::ExtDataControlOfferV1,
+        _: ext_data_control_offer_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
@@ -2114,17 +2264,31 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Clip
     ) {
         match event {
             zwlr_data_control_device_v1::Event::DataOffer { id } => {
-                // 只关心剪贴板所有者变化通知，不需要保留 offer 对象避免堆积
-                id.destroy();
+                state.on_data_offer(DataOfferHandle::Wlr(id));
             }
-            zwlr_data_control_device_v1::Event::Selection { .. } => {
-                if let Some(seq) = state.seq {
-                    seq.fetch_add(1, Ordering::AcqRel);
-                }
+            zwlr_data_control_device_v1::Event::Selection { id } => {
+                state.on_selection(id.map(DataOfferHandle::Wlr), false);
+            }
+            zwlr_data_control_device_v1::Event::PrimarySelection { id } => {
+                state.on_selection(id.map(DataOfferHandle::Wlr), true);
+            }
+            zwlr_data_control_device_v1::Event::Finished => {
+                state.finished = true;
             }
             _ => {}
         }
     }
+
+    wayland_client::event_created_child!(
+        ClipWatchState,
+        zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
+        [
+            zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (
+                zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
+                ()
+            ),
+        ]
+    );
 }
 
 impl Dispatch<zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()> for ClipWatchState {
@@ -2139,27 +2303,73 @@ impl Dispatch<zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()> for ClipWa
     }
 }
 
-/// 阻塞监听 Wayland 原生剪贴板选择变化（`zwlr_data_control_manager_v1`）。合成器不支持该协议时返回 `Ok(false)`。
-pub fn watch_clipboard(seq: &'static AtomicU32) -> Result<bool> {
-    let conn = connect()?;
+enum DataDeviceHandle {
+    Ext(ext_data_control_device_v1::ExtDataControlDeviceV1),
+    Wlr(zwlr_data_control_device_v1::ZwlrDataControlDeviceV1),
+}
+
+impl Drop for DataDeviceHandle {
+    fn drop(&mut self) {
+        match self {
+            Self::Ext(d) => d.destroy(),
+            Self::Wlr(d) => d.destroy(),
+        }
+    }
+}
+
+struct ActiveFlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for ActiveFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn watch_clipboard_on_connection(
+    conn: Connection,
+    seq: &'static AtomicU32,
+    active: Option<&AtomicBool>,
+) -> Result<bool> {
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
-    let mut state = ClipWatchState {
-        seq: Some(seq),
-        seat: None,
-        mgr: None,
-    };
+    let mut state = ClipWatchState::new(seq);
     conn.display().get_registry(&qh, ());
     queue.roundtrip(&mut state)?;
-    let (Some(mgr), Some(seat)) = (&state.mgr, &state.seat) else {
+    let Some(seat) = state.seat.clone() else {
         return Ok(false);
     };
-    let _dev = mgr.get_data_device(seat, &qh, ());
-    loop {
+    let _dev = if state.ext_mgr.is_some() {
+        // 只用其一，释放另一个未使用的全局代理
+        if let Some(unused) = state.wlr_mgr.take() {
+            unused.destroy();
+        }
+        let mgr = state.ext_mgr.as_ref().expect("checked");
+        DataDeviceHandle::Ext(mgr.get_data_device(&seat, &qh, ()))
+    } else if let Some(mgr) = state.wlr_mgr.as_ref() {
+        DataDeviceHandle::Wlr(mgr.get_data_device(&seat, &qh, ()))
+    } else {
+        return Ok(false);
+    };
+    let _guard = active.map(|flag| {
+        flag.store(true, Ordering::Release);
+        ActiveFlagGuard(flag)
+    });
+    while !state.finished {
         queue
             .blocking_dispatch(&mut state)
             .context("Wayland data-control connection lost")?;
     }
+    state.cleanup();
+    drop(_dev);
+    let _ = conn.flush();
+    Ok(true)
+}
+
+/// 阻塞监听 Wayland 原生剪贴板选择变化（`ext_data_control_manager_v1` / `zwlr_data_control_manager_v1`）。
+/// 合成器不支持该协议时返回 `Ok(false)`。
+pub fn watch_clipboard(seq: &'static AtomicU32, active: &'static AtomicBool) -> Result<bool> {
+    let conn = connect()?;
+    watch_clipboard_on_connection(conn, seq, Some(active))
 }
 
 #[cfg(test)]
@@ -2231,5 +2441,163 @@ mod tests {
         assert!(text.contains("U754C"));
         assert!(text.contains("Return"));
         assert_eq!(map.len(), 5);
+    }
+
+    /// 模拟 Wayland 服务端下发 `data_offer`（opcode 0，创建子对象）+ `offer` + `selection` + `primary_selection` + `finished`，
+    /// 验证 `zwlr_data_control_device_v1` 与 `ext_data_control_device_v1` 的 `event_created_child!` 均不会 panic，
+    /// 且正确递增 `seq` 并在替换时销毁旧 offer。
+    #[test]
+    fn data_control_clipboard_watch_handles_child_offer_events() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+
+        fn wl_str(s: &str) -> Vec<u8> {
+            let len = (s.len() + 1) as u32;
+            let mut out = Vec::from(len.to_ne_bytes());
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+            while !out.len().is_multiple_of(4) {
+                out.push(0);
+            }
+            out
+        }
+
+        fn wl_msg(sender: u32, opcode: u16, payload: &[u8]) -> Vec<u8> {
+            let size = (8 + payload.len()) as u16;
+            let word1 = (opcode as u32) | ((size as u32) << 16);
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&sender.to_ne_bytes());
+            out.extend_from_slice(&word1.to_ne_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn read_wl_msg(sock: &mut UnixStream) -> Option<(u32, u16, Vec<u8>)> {
+            let mut hdr = [0u8; 8];
+            sock.read_exact(&mut hdr).ok()?;
+            let sender = u32::from_ne_bytes(hdr[0..4].try_into().unwrap());
+            let word1 = u32::from_ne_bytes(hdr[4..8].try_into().unwrap());
+            let opcode = (word1 & 0xFFFF) as u16;
+            let size = (word1 >> 16) as usize;
+            let mut body = vec![0u8; size.saturating_sub(8)];
+            sock.read_exact(&mut body).ok()?;
+            Some((sender, opcode, body))
+        }
+
+        for mgr_iface in ["zwlr_data_control_manager_v1", "ext_data_control_manager_v1"] {
+            let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                // 1. 客户端发 wl_display.get_registry(new_id=2) + wl_display.sync(new_id=3)
+                let (obj, op, body) = read_wl_msg(&mut server_sock).unwrap();
+                assert_eq!((obj, op), (1, 1)); // get_registry
+                let reg_id = u32::from_ne_bytes(body[0..4].try_into().unwrap());
+
+                let (obj, op, body) = read_wl_msg(&mut server_sock).unwrap();
+                assert_eq!((obj, op), (1, 0)); // sync
+                let cb_id = u32::from_ne_bytes(body[0..4].try_into().unwrap());
+
+                // 广播 wl_seat (name=1, v2) 与 data_control_manager (name=2, v2/v1)
+                let mut globals = Vec::new();
+                let mut p1 = Vec::from(1u32.to_ne_bytes());
+                p1.extend_from_slice(&wl_str("wl_seat"));
+                p1.extend_from_slice(&2u32.to_ne_bytes());
+                globals.extend_from_slice(&wl_msg(reg_id, 0, &p1));
+
+                let mut p2 = Vec::from(2u32.to_ne_bytes());
+                p2.extend_from_slice(&wl_str(mgr_iface));
+                let ver: u32 = if mgr_iface.starts_with("ext_") { 1 } else { 2 };
+                p2.extend_from_slice(&ver.to_ne_bytes());
+                globals.extend_from_slice(&wl_msg(reg_id, 0, &p2));
+
+                // wl_callback.done + wl_display.delete_id
+                globals.extend_from_slice(&wl_msg(cb_id, 0, &0u32.to_ne_bytes()));
+                globals.extend_from_slice(&wl_msg(1, 1, &cb_id.to_ne_bytes()));
+                server_sock.write_all(&globals).unwrap();
+
+                // 2. 读取 bind(wl_seat), bind(mgr), mgr.get_data_device(new_id=dev_id, seat)
+                let mut mgr_id = 0u32;
+                let mut dev_id = 0u32;
+                while dev_id == 0 {
+                    let (obj, op, body) = read_wl_msg(&mut server_sock).unwrap();
+                    if obj == reg_id && op == 0 {
+                        let name = u32::from_ne_bytes(body[0..4].try_into().unwrap());
+                        let new_id = u32::from_ne_bytes(body[body.len() - 4..].try_into().unwrap());
+                        if name == 2 {
+                            mgr_id = new_id;
+                        }
+                    } else if obj == mgr_id && op == 1 {
+                        dev_id = u32::from_ne_bytes(body[0..4].try_into().unwrap());
+                    }
+                }
+
+                // 3. 服务端分配服务端对象 ID（从 0xFF00_0000 顺序递增）：
+                //    offer1 (selection #1) -> offer2 (primary_selection) -> offer3 (selection #2，触发销毁 offer1) -> finished
+                let offer1: u32 = 0xFF00_0000;
+                let offer2: u32 = 0xFF00_0001;
+                let offer3: u32 = 0xFF00_0002;
+                let mut ev = Vec::new();
+                // data_offer(offer1) + offer1.offer("text/plain") + selection(offer1)
+                ev.extend_from_slice(&wl_msg(dev_id, 0, &offer1.to_ne_bytes()));
+                ev.extend_from_slice(&wl_msg(offer1, 0, &wl_str("text/plain")));
+                ev.extend_from_slice(&wl_msg(dev_id, 1, &offer1.to_ne_bytes()));
+                // data_offer(offer2) + primary_selection(offer2)（不应增加剪贴板 seq）
+                ev.extend_from_slice(&wl_msg(dev_id, 0, &offer2.to_ne_bytes()));
+                ev.extend_from_slice(&wl_msg(dev_id, 3, &offer2.to_ne_bytes()));
+                // data_offer(offer3) + selection(offer3)（应销毁 offer1 并再次增加 seq）
+                ev.extend_from_slice(&wl_msg(dev_id, 0, &offer3.to_ne_bytes()));
+                ev.extend_from_slice(&wl_msg(dev_id, 1, &offer3.to_ne_bytes()));
+                // finished (opcode 2)
+                ev.extend_from_slice(&wl_msg(dev_id, 2, &[]));
+                server_sock.write_all(&ev).unwrap();
+
+                // 验证客户端在第二次 selection 到达时发出了 offer1.destroy (opcode 1)
+                let mut saw_offer1_destroy = false;
+                while let Some((obj, op, _)) = read_wl_msg(&mut server_sock) {
+                    if obj == offer1 && op == 1 {
+                        saw_offer1_destroy = true;
+                        break;
+                    }
+                }
+                assert!(saw_offer1_destroy, "expected offer1 destroy for {mgr_iface}");
+            });
+
+            let conn = Connection::from_socket(client_sock).unwrap();
+            let seq: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(0)));
+            let active = AtomicBool::new(false);
+            let supported = watch_clipboard_on_connection(conn, seq, Some(&active)).unwrap();
+            assert!(supported);
+            assert!(!active.load(Ordering::Acquire));
+            assert_eq!(seq.load(Ordering::Acquire), 2);
+            server.join().unwrap();
+        }
+    }
+
+    /// 若当前环境存在真实 Wayland 合成器，连接并绑定 `data_control_device` 执行完整 roundtrip，
+    /// 验证合成器首次推送的 `data_offer` / `selection` / `primary_selection` 事件在真实协议下正常分发。
+    #[test]
+    fn live_compositor_data_control_roundtrip_does_not_panic() {
+        static LIVE_SEQ: AtomicU32 = AtomicU32::new(0);
+        let Ok(conn) = connect() else {
+            return;
+        };
+        LIVE_SEQ.store(0, Ordering::Release);
+        let mut queue = conn.new_event_queue();
+        let qh = queue.handle();
+        let mut state = ClipWatchState::new(&LIVE_SEQ);
+        conn.display().get_registry(&qh, ());
+        queue.roundtrip(&mut state).unwrap();
+        let Some(seat) = state.seat.clone() else {
+            return;
+        };
+        let _dev = if let Some(mgr) = state.ext_mgr.as_ref() {
+            DataDeviceHandle::Ext(mgr.get_data_device(&seat, &qh, ()))
+        } else if let Some(mgr) = state.wlr_mgr.as_ref() {
+            DataDeviceHandle::Wlr(mgr.get_data_device(&seat, &qh, ()))
+        } else {
+            return;
+        };
+        queue.roundtrip(&mut state).unwrap();
+        // 首次绑定 data_control_device 必定收到至少一次初始 selection 事件（可能为 Some(offer) 或 None）
+        assert!(LIVE_SEQ.load(Ordering::Acquire) >= 1);
     }
 }
