@@ -144,6 +144,7 @@ pub struct PortalSession {
     pub cursor_mode: u32,
     pub has_pointer: bool,
     pub has_keyboard: bool,
+    restore_token: Option<String>,
 }
 
 impl PortalSession {
@@ -180,8 +181,6 @@ impl PortalSession {
         self.streams
             .iter()
             .find(|s| !display.name.is_empty() && s.name == display.name)
-            .or_else(|| self.streams.get(display.index as usize))
-            .or_else(|| self.streams.first())
     }
 
     pub fn move_abs(&self, display: &DisplayInfo, x: f32, y: f32) -> Result<()> {
@@ -343,6 +342,15 @@ struct ManagerState {
     last_error: Option<String>,
     active_sessions: HashSet<u64>,
     close_epoch: u64,
+    // Invalidates prompts when the last controller leaves.
+    request_epoch: u64,
+}
+
+impl ManagerState {
+    fn finish_opening(&mut self, epoch: u64) -> bool {
+        self.opening = false;
+        self.request_epoch == epoch && !self.active_sessions.is_empty()
+    }
 }
 
 static MANAGER: LazyLock<Mutex<ManagerState>> = LazyLock::new(Mutex::default);
@@ -365,7 +373,7 @@ pub fn get_or_request(need_remote_desktop: bool) -> Result<Arc<PortalSession>> {
     }
     if !st.opening {
         st.opening = true;
-        let epoch = st.close_epoch;
+        let epoch = st.request_epoch;
         std::thread::Builder::new()
             .name("airhand-wayland-portal".into())
             .spawn(move || open_worker(need_remote_desktop, epoch))
@@ -436,6 +444,7 @@ pub fn session_ended(session_id: u64, clean: bool) {
         return;
     }
     st.close_epoch += 1;
+    st.request_epoch += 1;
     let epoch = st.close_epoch;
     if clean {
         st.session = None;
@@ -462,31 +471,37 @@ enum OpenOutcome {
     Failed(anyhow::Error),
 }
 
-fn open_worker(need_remote_desktop: bool, _start_epoch: u64) {
+fn open_worker(need_remote_desktop: bool, start_epoch: u64) {
     let saved_token = crate::config::wayland_restore_token();
     let mut outcome = try_open_portal(need_remote_desktop, saved_token.as_deref());
     // 若带旧 restore_token 打开失败（非用户在弹窗里点取消，而是旧凭证失效或门户报错），清掉旧凭证再正常请求一次
     if saved_token.is_some() && matches!(outcome, OpenOutcome::Failed(_)) {
+        if MANAGER.lock().unwrap().request_epoch != start_epoch {
+            MANAGER.lock().unwrap().opening = false;
+            return;
+        }
         info!("saved Wayland restore_token was rejected, retrying without token");
         let _ = crate::config::save_wayland_restore_token(None);
         outcome = try_open_portal(need_remote_desktop, None);
     }
 
     let mut st = MANAGER.lock().unwrap();
-    st.opening = false;
+    if !st.finish_opening(start_epoch) {
+        // An old prompt must not grant or deny a later session.
+        drop(st);
+        drop(outcome);
+        return;
+    }
     match outcome {
         OpenOutcome::Opened(sess) => {
-            if st.active_sessions.is_empty() {
-                // 等待用户点"共享"期间控制端已经断开了：保存好的 restore_token 留给下次连接静默恢复，这次直接关掉会话
-                info!(
-                    "controller disconnected before portal approval completed, closing portal session"
-                );
-                drop(sess);
-            } else {
-                st.denied = false;
-                st.last_error = None;
-                st.session = Some(Arc::new(sess));
+            if let Some(token) = sess.restore_token.as_deref()
+                && let Err(e) = crate::config::save_wayland_restore_token(Some(token))
+            {
+                warn!("can't save Wayland restore_token: {e:#}");
             }
+            st.denied = false;
+            st.last_error = None;
+            st.session = Some(Arc::new(sess));
         }
         OpenOutcome::Cancelled => {
             info!("Wayland desktop portal request was cancelled by the local user");
@@ -724,15 +739,13 @@ fn open_portal_inner(
         bail!("{main_iface}.Start failed with response code {code}");
     }
 
-    // 保存新换发的 restore_token（单次有效，每次 Start 后轮换）
-    if let Some(new_tok) = start_res
+    // Persist only after the request is confirmed to belong to the current
+    // controller group; a stale prompt must not authorize a later connection.
+    let restore_token = start_res
         .get("restore_token")
         .and_then(|v| <&str>::try_from(v).ok())
         .filter(|s| !s.trim().is_empty())
-        && let Err(e) = crate::config::save_wayland_restore_token(Some(new_tok))
-    {
-        warn!("can't save Wayland restore_token: {e:#}");
-    }
+        .map(str::to_owned);
 
     let granted_devices = if use_rd {
         start_res
@@ -792,6 +805,7 @@ fn open_portal_inner(
         cursor_mode,
         has_pointer: (granted_devices & DEVICE_POINTER) != 0,
         has_keyboard: (granted_devices & DEVICE_KEYBOARD) != 0,
+        restore_token,
     }))
 }
 
@@ -878,14 +892,8 @@ fn match_streams_to_outputs(
                     .find(|(oi, o)| !used_outputs.contains(oi) && s.position == Some((o.x, o.y)))
             })
             .or_else(|| {
-                wl_outputs.iter().enumerate().find(|(oi, o)| {
-                    !used_outputs.contains(oi)
-                        && s.size == Some((o.logical_width, o.logical_height))
-                })
-            })
-            .or_else(|| {
-                (streams.len() == wl_outputs.len())
-                    .then(|| wl_outputs.get(idx).map(|o| (idx, o)))
+                (streams.len() == 1 && wl_outputs.len() == 1)
+                    .then(|| wl_outputs.first().map(|o| (0, o)))
                     .flatten()
                     .filter(|(oi, _)| !used_outputs.contains(oi))
             });
@@ -1010,6 +1018,58 @@ pub fn inhibit_idle(reason: &str) -> Option<IdleInhibit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_prompt_does_not_apply_to_reconnected_controller() {
+        let mut state = ManagerState::default();
+        state.active_sessions.insert(1);
+        state.opening = true;
+        let old_epoch = state.request_epoch;
+        state.active_sessions.clear();
+        state.request_epoch += 1;
+        state.active_sessions.insert(2);
+        assert!(!state.finish_opening(old_epoch));
+        assert!(!state.opening);
+        assert!(!state.denied);
+        assert!(state.finish_opening(state.request_epoch));
+    }
+
+    #[test]
+    fn does_not_guess_which_monitor_was_shared() {
+        let outputs = vec![
+            OutputInfo {
+                global_name: 1,
+                name: "A".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                logical_width: 1920,
+                logical_height: 1080,
+                primary: true,
+            },
+            OutputInfo {
+                global_name: 2,
+                name: "B".into(),
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                logical_width: 1920,
+                logical_height: 1080,
+                primary: false,
+            },
+        ];
+        let raw = vec![RawStreamProp {
+            node_id: 10,
+            id: None,
+            position: None,
+            size: Some((1920, 1080)),
+        }];
+        let matched = match_streams_to_outputs(&raw, &outputs);
+        assert_ne!(matched[0].name, "A");
+        assert_ne!(matched[0].name, "B");
+    }
 
     #[test]
     fn matches_portal_streams_with_hidpi_wl_outputs() {

@@ -134,6 +134,12 @@ pub fn displays() -> Result<Vec<DisplayInfo>> {
     match detect().capture {
         CaptureBackend::Wlr => wlr::displays(),
         CaptureBackend::Portal => {
+            // Keep output indices stable when the portal shares only some monitors.
+            if let Ok(outputs) = wlr::displays()
+                && !outputs.is_empty()
+            {
+                return Ok(outputs);
+            }
             if let Some(sess) = portal::current_session() {
                 let ds = sess.displays();
                 if !ds.is_empty() {
@@ -166,9 +172,14 @@ pub fn missing_permissions() -> (bool, bool) {
     match detect().capture {
         CaptureBackend::Portal => {
             let local_input = matches!(detect().input, InputBackend::Wlr | InputBackend::Uinput);
-            portal::missing_permissions(local_input)
+            let (screen, input) = portal::missing_permissions(local_input);
+            (screen, input || detect().input == InputBackend::None)
         }
-        CaptureBackend::Wlr => (false, false),
+        CaptureBackend::Wlr => match detect().input {
+            InputBackend::Portal => (false, portal::missing_permissions(false).1),
+            InputBackend::None => (false, true),
+            _ => (false, false),
+        },
         CaptureBackend::None => (false, false),
     }
 }

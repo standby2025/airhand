@@ -137,11 +137,21 @@ unsafe impl Send for PortalCapturer {}
 impl PortalCapturer {
     pub fn open(index: u8, need_remote_desktop: bool) -> Result<Self> {
         let session = portal::get_or_request(need_remote_desktop)?;
+        let displays = super::displays()?;
+        let display = displays
+            .get(index as usize)
+            .ok_or_else(|| anyhow!("display {index} doesn't exist"))?;
         let stream = session
             .streams
-            .get(index as usize)
+            .iter()
+            .find(|s| s.name == display.name)
             .cloned()
-            .ok_or_else(|| anyhow!("display {index} doesn't exist in Wayland portal session"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "display {} was not shared or could not be matched to a Wayland portal stream",
+                    display.name
+                )
+            })?;
         let pw_fd = session.dup_pipewire_fd()?;
         let mut err = [0 as c_char; 256];
         let ptr = unsafe {
