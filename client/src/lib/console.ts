@@ -29,6 +29,7 @@ function fileError(e: unknown): FileError {
 import type { AvSyncStats } from "./avsync";
 import type { FromWorker, ToWorker } from "./console-worker";
 import type { Area, EnhanceLevel } from "./enhance";
+import { MseVideoDecoder } from "./mse-video";
 import ConsoleWorker from "./console-worker?worker";
 
 /** 会话的画面在 Worker 里，它告诉主线程的 */
@@ -119,6 +120,8 @@ export class ConsoleLink {
   private openWaiters: (() => void)[] = [];
   private chans = new Map<number, Chan>();
   private views = new Map<number, ViewOutput>();
+  /** HTTP 下无 WebCodecs 时，按 `${viewId}:${stream}` 在主线程用 MSE 解码 */
+  private mse = new Map<string, MseVideoDecoder>();
   private status: ServerState = { state: "connecting" };
   private statusListeners = new Set<(s: ServerState) => void>();
   private onlineListeners = new Set<(code: number) => void>();
@@ -147,6 +150,8 @@ export class ConsoleLink {
     clearTimeout(this.retryTimer);
     this.statusListeners.clear();
     this.onlineListeners.clear();
+    for (const d of this.mse.values()) d.dispose();
+    this.mse.clear();
     this.worker.terminate();
     this.onClose();
   }
@@ -184,6 +189,7 @@ export class ConsoleLink {
     }
     this.pending.clear();
     // 服务那边的会话随这条连接一起结束了（Worker 已经扔掉了它们的通道）：告诉会话，它们会自己重试
+    for (const d of this.mse.values()) d.reset();
     const chans = [...this.chans.values()];
     this.chans.clear();
     for (const c of chans) if (c.sid !== null) c.onEvent({ type: "closed", reason: LOST, retry: true });
@@ -286,6 +292,25 @@ export class ConsoleLink {
         else r.reject(FILE_ERRORS[m.err] ?? "io");
         return;
       }
+      case "mseDecode": {
+        if (!this.views.has(m.id)) return;
+        const key = `${m.id}:${m.stream}`;
+        let dec = this.mse.get(key);
+        if (!dec) {
+          dec = new MseVideoDecoder({
+            onFrame: (gen, seq, bitmap) =>
+              this.post({ t: "mseFrame", id: m.id, stream: m.stream, gen, seq, bitmap }, [bitmap]),
+            onError: (gen, fatal) => this.post({ t: "mseError", id: m.id, stream: m.stream, gen, fatal }),
+            onNeedKeyframe: () => this.post({ t: "mseKeyframe", id: m.id, stream: m.stream }),
+          });
+          this.mse.set(key, dec);
+        }
+        dec.push(m.pkt);
+        return;
+      }
+      case "mseReset":
+        this.mse.get(`${m.id}:${m.stream}`)?.reset();
+        return;
     }
   }
 
@@ -417,12 +442,21 @@ export class ConsoleLink {
         this.post({ t: "clock", id, hostUs, at: performance.timeOrigin + localMs, appliedMs }),
       requestKeyframe: () => this.post({ t: "keyframe", id }),
       addCanvas: (stream, canvas, firstSeq) => {
+        const key = `${id}:${stream}`;
+        this.mse.get(key)?.dispose();
+        this.mse.delete(key);
         const offscreen = canvas.transferControlToOffscreen();
         this.post({ t: "canvas", id, stream, canvas: offscreen, firstSeq }, [offscreen]);
       },
       setLayout: (stream, area, enhance) => this.post({ t: "layout", id, stream, area, enhance }),
       dispose: () => {
         this.views.delete(id);
+        for (const [key, dec] of this.mse) {
+          if (key.startsWith(`${id}:`)) {
+            dec.dispose();
+            this.mse.delete(key);
+          }
+        }
         this.post({ t: "drop", id });
       },
     };

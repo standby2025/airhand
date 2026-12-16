@@ -149,3 +149,91 @@ test("画面增强：canvas 变成显示的大小、用最后一帧马上重画�
     (globalThis as any).EncodedVideoChunk = chunks;
   }
 });
+
+test("HTTP (no VideoDecoder): VideoPlayer delegates H.264 to external MSE decoder and renders ImageBitmap", () => {
+  const previous = (globalThis as any).VideoDecoder;
+  delete (globalThis as any).VideoDecoder;
+  const decodedPkts: any[] = [];
+  let resets = 0;
+  let keys = 0;
+  let recovered = 0;
+  const unsupported: string[] = [];
+  const sizes: number[][] = [];
+  const draws: any[][] = [];
+  const enhanced: any[][] = [];
+  const enhancedCanvas = { width: 0, height: 0 };
+  const canvas = { width: 16, height: 16 };
+  const player = new VideoPlayer({
+    canvas: canvas as any,
+    ctx: { drawImage: (...args: any[]) => draws.push(args) } as any,
+    sync: { onVideo: (_h: number, now: number) => now } as any,
+    requestKeyframe() { keys++; },
+    unsupported(c) { unsupported.push(c); },
+    recovered() { recovered++; },
+    resized(w, h) { sizes.push([w, h]); },
+    enhance(frame, w, h, level) {
+      enhanced.push([frame.timestamp, w, h, level]);
+      return enhancedCanvas as any;
+    },
+    external: {
+      decode(pkt) { decodedPkts.push(pkt); },
+      reset() { resets++; },
+    },
+  });
+
+  // Annex-B keyframe: SPS (0x67...) + PPS (0x68...) + IDR slice (0x65...)
+  const annexBKey = new Uint8Array([
+    0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9, 0x40, 0x50, 0x05, 0xbb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xc0, 0xf1, 0x83, 0x19, 0x60,
+    0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0,
+    0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00,
+  ]);
+  const annexBDelta = new Uint8Array([0, 0, 0, 1, 0x41, 0x9a, 0x24, 0x6c]);
+  const bitmap = (w = 1280, h = 720) => ({
+    width: w,
+    height: h,
+    closed: false,
+    close() { this.closed = true; },
+  });
+
+  try {
+    // 非 H.264 在 HTTP MSE 模式下立即汇报不支持并要关键帧
+    player.push({ seq: 1, key: true, codec: "av1", width: 1280, height: 720, captureUs: 0 }, new Uint8Array([1, 2]));
+    assert.deepEqual(unsupported, ["av1"]);
+    assert.equal(keys, 1);
+
+    // H.264 关键帧 + P 帧交给主线程 MSE 解码
+    player.push({ seq: 2, key: true, codec: "h264", width: 1280, height: 720, captureUs: 0 }, annexBKey);
+    player.push({ seq: 3, key: false, codec: "h264", width: 1280, height: 720, captureUs: 16000 }, annexBDelta);
+    assert.equal(decodedPkts.length, 2);
+    assert.equal(decodedPkts[0].key, true);
+    assert.ok(decodedPkts[0].avcC instanceof Uint8Array && decodedPkts[0].avcC.byteLength > 10);
+    assert.equal(decodedPkts[1].key, false);
+
+    // 主线程回传 ImageBitmap（没有 displayWidth，只有 width / height）
+    const bm1 = bitmap();
+    player.onExternalFrame(decodedPkts[0].gen, 2, bm1 as any);
+    assert.equal(recovered, 1);
+    assert.deepEqual(sizes, [[1280, 720]]);
+    assert.deepEqual([canvas.width, canvas.height], [1280, 720]);
+    assert.equal(draws.at(-1)![0], bm1);
+
+    // 开启画面增强：ImageBitmap 同样可立即放大重画
+    player.setLayout({ w: 1920, h: 1080 }, "medium");
+    assert.deepEqual(enhanced, [[2000, 1920, 1080, "medium"]]);
+    assert.equal(draws.at(-1)![0], enhancedCanvas);
+
+    // 新一帧到达后释放上一帧 ImageBitmap；旧 gen 的晚到帧直接关闭不绘制
+    const bm2 = bitmap();
+    player.onExternalFrame(decodedPkts[1].gen, 3, bm2 as any);
+    assert.equal(bm1.closed, true);
+    const oldGen = decodedPkts[1].gen;
+    player.reset();
+    assert.ok(resets >= 1);
+    const stale = bitmap();
+    player.onExternalFrame(oldGen, 3, stale as any);
+    assert.equal(stale.closed, true, "reset 之后晚到的旧 ImageBitmap 应立即释放");
+  } finally {
+    player.dispose();
+    if (previous !== undefined) (globalThis as any).VideoDecoder = previous;
+  }
+});

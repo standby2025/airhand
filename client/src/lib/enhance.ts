@@ -15,6 +15,15 @@ import { fitSize } from "./fit.ts";
 export type EnhanceLevel = "off" | "low" | "medium" | "high";
 export const ENHANCE_LEVELS: EnhanceLevel[] = ["off", "low", "medium", "high"];
 
+/** WebCodecs 解出的 VideoFrame，或 HTTP MSE 回退解出的 ImageBitmap */
+export type DecodedFrame = VideoFrame | (ImageBitmap & { readonly timestamp?: number });
+
+export function frameSize(frame: DecodedFrame): { w: number; h: number } {
+  return "displayWidth" in frame
+    ? { w: frame.displayWidth, h: frame.displayHeight }
+    : { w: frame.width, h: frame.height };
+}
+
 /**
  * 锐化的强度：CAS 的 peak（反差很小的地方，中心像素比四邻平均多出的部分放大 4|p|/(1+4p) 倍）。
  * 弱 ≈ 0.3 倍、中 ≈ 0.7 倍、强 ≈ 1.3 倍；CAS 本身是 -0.125 ~ -0.2，对压缩过的画面太强
@@ -169,10 +178,9 @@ class Enhancer {
   }
 
   /** 把 `frame` 放大到 `w`×`h` 并锐化，画在自己的 canvas 上。放不下（超过显卡的纹理上限）返回 null；出错时抛出 */
-  render(frame: VideoFrame, w: number, h: number, level: EnhanceLevel): OffscreenCanvas | null {
+  render(frame: DecodedFrame, w: number, h: number, level: EnhanceLevel): OffscreenCanvas | null {
     const gl = this.gl;
-    const fw = frame.displayWidth;
-    const fh = frame.displayHeight;
+    const { w: fw, h: fh } = frameSize(frame);
     if (w > this.maxSize || h > this.maxSize || fw > this.maxSize || fh > this.maxSize) return null;
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
@@ -252,7 +260,7 @@ let failures = 0;
  * 增强：把 `frame` 放大到 `w`×`h` 并锐化，返回画好的 canvas（共用的：马上画走，下一次调用会覆盖它）。
  * 不支持、放不下、出错时返回 null，调用的一方照原来的方法画
  */
-export function enhance(frame: VideoFrame, w: number, h: number, level: EnhanceLevel): OffscreenCanvas | null {
+export function enhance(frame: DecodedFrame, w: number, h: number, level: EnhanceLevel): OffscreenCanvas | null {
   if (failures >= MAX_FAILURES || typeof OffscreenCanvas === "undefined") return null;
   try {
     if (!shared || shared.lost) shared = new Enhancer();

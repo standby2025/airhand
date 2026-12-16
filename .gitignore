@@ -1,4 +1,5 @@
 target/
+web/target/
 node_modules/
 client/dist/
 client/src-tauri/gen/
@@ -15,3 +16,16 @@ web/.env
 # （写成 /data/ 只匹配根目录这一个；android 里有个同名的 data 包，不能用不带斜杠开头的 data/）
 /data/
 /web/data/
+
+# 飞牛 fnOS 打包缓存与构建产物（feiniu/build-fpk.sh）
+/feiniu/.cache/
+/feiniu/dist/
+/feiniu/cloud.skyp.airhand/app/bin/*
+!/feiniu/cloud.skyp.airhand/app/bin/.gitkeep
+/feiniu/cloud.skyp.airhand/app/www/*
+!/feiniu/cloud.skyp.airhand/app/www/.gitkeep
+__pycache__/
+*.fpk
+developer.key
+developer.csr
+developer.crt

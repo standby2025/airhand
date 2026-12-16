@@ -13,7 +13,7 @@ import { AvSync, type AvSyncStats } from "./avsync";
 import type { Area, EnhanceLevel } from "./enhance";
 import * as media from "./media";
 import { MicEncoder } from "./mic-encoder";
-import { VideoPlayer } from "./video";
+import { VideoPlayer, type ExternalDecodePacket } from "./video";
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -49,7 +49,13 @@ export type ToWorker =
   /** 声音时钟：被控端 hostUs 采集的声音在 at（performance.timeOrigin 时基的绝对时间，毫秒）被听到 */
   | { t: "clock"; id: number; hostUs: number; at: number; appliedMs: number }
   /** 主线程要关键帧（例如刚切回这个会话）：每一路 */
-  | { t: "keyframe"; id: number };
+  | { t: "keyframe"; id: number }
+  /** HTTP MSE：主线程解出了一帧画面 */
+  | { t: "mseFrame"; id: number; stream: number; gen: number; seq: number; bitmap: ImageBitmap }
+  /** HTTP MSE：主线程解码出错 */
+  | { t: "mseError"; id: number; stream: number; gen: number; fatal: boolean }
+  /** HTTP MSE：主线程要某一路关键帧 */
+  | { t: "mseKeyframe"; id: number; stream: number };
 
 /** Worker → 主线程 */
 export type FromWorker =
@@ -66,7 +72,11 @@ export type FromWorker =
   /** 约每秒一次：平均解码耗时（最慢的一路）、音画同步 */
   | { t: "stats"; id: number; decodeMs: number; sync: AvSyncStats }
   /** 被控端复制的文件的一块（回答 remoteRead 的 req）：err 是 FileError 的编号，0xffffffff 是没有错误 */
-  | { t: "fileData"; req: number; err: number; data: Uint8Array };
+  | { t: "fileData"; req: number; err: number; data: Uint8Array }
+  /** HTTP（无 WebCodecs VideoDecoder）：委托主线程 MSE 解码一包 AVC 画面 */
+  | { t: "mseDecode"; id: number; stream: number; pkt: ExternalDecodePacket }
+  /** HTTP MSE：重置某一路主线程解码器 */
+  | { t: "mseReset"; id: number; stream: number };
 
 /** 服务 → 控制台的二进制消息里，这个通道号是剪贴板里的文件的内容（见 console.rs 的 FILE_CHANNEL） */
 const FILE_CHANNEL = 0xffffffff;
@@ -135,6 +145,19 @@ class View {
   addCanvas(stream: number, canvas: OffscreenCanvas, firstSeq?: number) {
     this.screens.get(stream)?.video.dispose();
     const id = this.id;
+    const external =
+      typeof VideoDecoder === "undefined"
+        ? {
+            decode: (pkt: ExternalDecodePacket) => {
+              const own =
+                pkt.data.byteOffset === 0 && pkt.data.byteLength === pkt.data.buffer.byteLength
+                  ? [pkt.data.buffer as ArrayBuffer]
+                  : [];
+              post({ t: "mseDecode", id, stream, pkt }, own);
+            },
+            reset: () => post({ t: "mseReset", id, stream }),
+          }
+        : undefined;
     const video = new VideoPlayer({
       canvas,
       ctx: canvas.getContext("2d", { alpha: false, desynchronized: true })!,
@@ -143,6 +166,7 @@ class View {
       unsupported: (codec) => post({ t: "undecodable", id, codec }),
       recovered: () => post({ t: "recovered", id }),
       resized: (w, h) => post({ t: "size", id, stream, w, h, firstSeq }),
+      external,
     });
     this.screens.set(stream, { video, keyAt: -Infinity, seen: false, firstSeq });
   }
@@ -345,6 +369,7 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
   const view = views.get(m.id);
   if (!view) {
     if (m.t === "audio" || m.t === "mic") m.port?.close();
+    if (m.t === "mseFrame") m.bitmap.close();
     return;
   }
   switch (m.t) {
@@ -380,6 +405,18 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
       return;
     case "layout":
       view.screens.get(m.stream)?.video.setLayout(m.area, m.enhance);
+      return;
+    case "mseFrame": {
+      const screen = view.screens.get(m.stream);
+      if (screen) screen.video.onExternalFrame(m.gen, m.seq, m.bitmap);
+      else m.bitmap.close();
+      return;
+    }
+    case "mseError":
+      view.screens.get(m.stream)?.video.onExternalError(m.gen, m.fatal);
+      return;
+    case "mseKeyframe":
+      view.requestKeyframe(m.stream);
       return;
   }
 };

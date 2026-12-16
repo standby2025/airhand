@@ -7,8 +7,21 @@
 // * 更新（桌面版，有更新源的构建才有）；
 // * 关于：版本、配置文件、快捷键、卸载（macOS）、退出 Airhand。
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { api, toProblem, type HostState, type PrivacyChange, type Problem, type Relay, type ServerConfig, type UpdateChannel, type UpdateStatus } from "../lib/api";
+import {
+  api,
+  toProblem,
+  type HostState,
+  type LocalRelayResult,
+  type LocalRelayStatus,
+  type PrivacyChange,
+  type Problem,
+  type Relay,
+  type ServerConfig,
+  type UpdateChannel,
+  type UpdateStatus,
+} from "../lib/api";
 import { hostAction } from "../lib/actions";
+import { copyText } from "../lib/clipboard";
 import { setLang, t, useLang, useT, type Lang, type MsgKey } from "../lib/i18n";
 import { problemText, updateProblemText } from "../lib/messages";
 import { OS } from "../lib/platform";
@@ -201,10 +214,9 @@ function CopyButton({ text }: { text: string }) {
     <button
       className={`ghost-btn small ${done ? "done" : ""}`}
       onClick={() =>
-        void navigator.clipboard?.writeText(text).then(
-          () => setDone(true),
-          () => {},
-        )
+        void copyText(text).then((ok) => {
+          if (ok) setDone(true);
+        })
       }
     >
       {done ? <IconCheck size={14} /> : <IconCopy size={14} />}
@@ -751,7 +763,7 @@ function ServerPage() {
         foot={
           <>
             {t("server.hint")}
-            <span className="block">{t(api.kind === "web" ? "server.webHint" : "server.multiHint")}</span>
+            <span className="block">{t(api.kind === "web" && !api.serverSettings ? "server.webHint" : "server.multiHint")}</span>
           </>
         }
       >
@@ -795,10 +807,303 @@ function ServerPage() {
           </div>
         ))}
       </Group>
+      {api.localRelay && <LocalRelayGroup />}
       <Group foot={t("route.apply")}>
         <RoutePreference />
       </Group>
     </>
+  );
+}
+
+function formatRelayAddress(host: string, port: number): string {
+  const h = host.trim() || "127.0.0.1";
+  if (h.includes(":") && !h.startsWith("[")) return `[${h}]:${port}`;
+  return `${h}:${port}`;
+}
+
+function validExternalHost(value: string): boolean {
+  const s = value.trim();
+  if (!s) return true;
+  if (/[\s\u0000-\u001f\u007f-\u009f/?#@]/.test(s)) return false;
+  return s.length <= 253;
+}
+
+/**
+ * 网页服务端内置的本机中转服务器（例如飞牛 fnOS 应用）：一键将本机启用为中继，并配置外部访问域名/IP 与 UDP 端口。
+ */
+function LocalRelayGroup() {
+  const t = useT();
+  const app = useStore((s) => s.app);
+  const control = api.localRelay!;
+  const [relay, setRelay] = useState<LocalRelayStatus | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Problem | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    control.status().then(
+      (st) => {
+        if (live) setRelay(st);
+      },
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [control]);
+
+  if (!relay || !relay.available) return null;
+
+  const applyResult = (res: LocalRelayResult) => {
+    setRelay(res.relay);
+    if (app) {
+      store.configureServers(app, res.serverConfig, res.relay.enabled ? res.serverConfig.server : undefined);
+    }
+  };
+
+  const toggleRelay = async (on: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await control.update({
+        enabled: on,
+        externalHost: relay.externalHost,
+        port: relay.port,
+        useInConsole: on ? true : undefined,
+      });
+      applyResult(res);
+    } catch (e) {
+      setError(toProblem(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const useInConsole = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await control.update({
+        enabled: true,
+        externalHost: relay.externalHost,
+        port: relay.port,
+        useInConsole: true,
+      });
+      applyResult(res);
+    } catch (e) {
+      setError(toProblem(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const browserHost = typeof location !== "undefined" ? location.hostname : "";
+  const effectiveHost = relay.externalHost || browserHost || "127.0.0.1";
+  const externalAddress = formatRelayAddress(effectiveHost, relay.port);
+  const localLoopback = `127.0.0.1:${relay.port}`;
+  const usingLocalInConsole = !!app && (app.server === localLoopback || app.server === `localhost:${relay.port}`);
+
+  return (
+    <Group title={t("relay.title")} foot={t("relay.hint")}>
+      <ToggleRow
+        title={t("relay.enable")}
+        desc={t("relay.enableHint")}
+        checked={relay.enabled}
+        disabled={busy}
+        onChange={(on) => void toggleRelay(on)}
+      >
+        {relay.error ? (
+          <div className="row-status warn">
+            <IconWarn size={14} />
+            <span>{relay.error}</span>
+          </div>
+        ) : relay.enabled && relay.running ? (
+          <div className="row-status good">
+            {t("relay.status.running")} · UDP {relay.port}
+          </div>
+        ) : null}
+        {error && (
+          <div className="row-status warn">
+            <IconWarn size={14} />
+            <span>{problemText(error)}</span>
+          </div>
+        )}
+      </ToggleRow>
+
+      {editing ? (
+        <div className="row stack">
+          <LocalRelayForm
+            relay={relay}
+            browserHost={browserHost}
+            onCancel={() => setEditing(false)}
+            onSaved={(res) => {
+              setEditing(false);
+              applyResult(res);
+            }}
+          />
+        </div>
+      ) : (
+        <Row
+          title={t("relay.externalAddress")}
+          desc={
+            <>
+              <span className="mono">{externalAddress}</span>
+              {!relay.externalHost && <span className="badge warn">{t("relay.unsetHost")}</span>}
+            </>
+          }
+        >
+          <CopyButton text={externalAddress} />
+          <button className="ghost-btn small" disabled={busy} onClick={() => setEditing(true)}>
+            {t("server.edit")}
+          </button>
+        </Row>
+      )}
+
+      {relay.fingerprint && (
+        <Row
+          title={t("relay.fingerprint")}
+          desc={
+            <>
+              <span className="mono" style={{ overflowWrap: "anywhere", userSelect: "text" }}>
+                {relay.fingerprint}
+              </span>
+              <span className="block">{t("relay.fingerprintHint")}</span>
+            </>
+          }
+        >
+          <CopyButton text={relay.fingerprint} />
+        </Row>
+      )}
+
+      {relay.enabled && relay.running && !usingLocalInConsole && (
+        <Row title={t("relay.useHere")}>
+          <button className="ghost-btn small" disabled={busy} onClick={() => void useInConsole()}>
+            {t("relay.useHere")}
+          </button>
+        </Row>
+      )}
+    </Group>
+  );
+}
+
+function LocalRelayForm({
+  relay,
+  browserHost,
+  onCancel,
+  onSaved,
+}: {
+  relay: LocalRelayStatus;
+  browserHost: string;
+  onCancel: () => void;
+  onSaved: (res: LocalRelayResult) => void;
+}) {
+  const t = useT();
+  const control = api.localRelay!;
+  const [externalHost, setExternalHost] = useState(relay.externalHost);
+  const [portText, setPortText] = useState(String(relay.port));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Problem | null>(null);
+  const hostId = useId();
+  const portId = useId();
+
+  const hostOk = validExternalHost(externalHost);
+  const portNum = /^\d+$/.test(portText.trim()) ? Number(portText.trim()) : NaN;
+  const portOk = Number.isInteger(portNum) && portNum >= 1024 && portNum <= 65535;
+  const changed = externalHost.trim() !== relay.externalHost || portNum !== relay.port;
+  const canSave = hostOk && portOk && changed && !busy;
+  const canFillBrowserHost =
+    !!browserHost && browserHost !== "localhost" && browserHost !== "127.0.0.1" && externalHost.trim() !== browserHost;
+
+  const save = async () => {
+    if (!canSave) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await control.update({
+        enabled: relay.enabled,
+        externalHost: externalHost.trim(),
+        port: portNum,
+      });
+      onSaved(res);
+    } catch (e) {
+      setError(toProblem(e));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form
+      className="form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void save();
+      }}
+    >
+      <div className="field">
+        <label className="field-label" htmlFor={hostId}>
+          <span>{t("relay.externalHost")}</span>
+          {canFillBrowserHost && (
+            <button type="button" className="text-btn" disabled={busy} onClick={() => setExternalHost(browserHost)}>
+              {t("relay.fillCurrentHost", { host: browserHost })}
+            </button>
+          )}
+        </label>
+        <input
+          id={hostId}
+          className={`text-input mono ${externalHost.trim() && !hostOk ? "invalid" : ""}`}
+          value={externalHost}
+          placeholder={browserHost || t("relay.externalHostPlaceholder")}
+          spellCheck={false}
+          autoComplete="off"
+          autoCapitalize="off"
+          autoFocus
+          disabled={busy}
+          onChange={(e) => setExternalHost(e.target.value)}
+        />
+        {externalHost.trim() && !hostOk ? (
+          <div className="field-error">{t("relay.invalidExternalHost")}</div>
+        ) : (
+          <div className="field-hint">{t("relay.externalHostHint")}</div>
+        )}
+      </div>
+
+      <div className="field">
+        <label className="field-label" htmlFor={portId}>
+          {t("relay.port")}
+        </label>
+        <input
+          id={portId}
+          className={`text-input mono ${portText.trim() && !portOk ? "invalid" : ""}`}
+          value={portText}
+          placeholder="4433"
+          inputMode="numeric"
+          spellCheck={false}
+          autoComplete="off"
+          disabled={busy}
+          onChange={(e) => setPortText(e.target.value)}
+        />
+        {portText.trim() && !portOk && <div className="field-error">{t("relay.invalidPort")}</div>}
+      </div>
+
+      {error && (
+        <div className="alert bad" role="alert">
+          <IconWarn size={16} />
+          <span className="alert-text">{problemText(error)}</span>
+        </div>
+      )}
+
+      <div className="form-actions">
+        <span className="spacer" />
+        <button type="button" className="ghost-btn" disabled={busy} onClick={onCancel}>
+          {t("confirm.cancel")}
+        </button>
+        <button type="submit" className="primary-btn" disabled={!canSave}>
+          {busy && <span className="spinner tiny" />}
+          {t("server.save")}
+        </button>
+      </div>
+    </form>
   );
 }
 

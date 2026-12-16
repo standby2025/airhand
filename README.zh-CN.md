@@ -160,6 +160,7 @@ AIRHAND_SERVER=relay.example.com:4433 AIRHAND_SERVER_FP=<指纹> docker compose 
 |---|---|
 | [使用指南](docs/usage.zh-CN.md) | 被控端、Windows 安装版、配置文件、卸载、控制台、画质、界面语言 |
 | [部署](docs/deploy.zh-CN.md) | 中转服务器的配置、网页控制台、反向代理 |
+| [飞牛 fnOS](docs/feiniu.zh-CN.md) | 飞牛 fnOS 开发规范整理、网页控制台与内置本机中继 `.fpk` 应用打包与安装 |
 | [Android](docs/android.zh-CN.md) | 用手机控制别人、共享本机、手势、电视 |
 | [iOS](docs/ios.zh-CN.md) | iPhone / iPad：控制别人、共享本机、构建 IPA |
 | [构建](docs/building.zh-CN.md) | 各平台的依赖和安装包、签名、APK |
@@ -182,6 +183,7 @@ AIRHAND_SERVER=relay.example.com:4433 AIRHAND_SERVER_FP=<指纹> docker compose 
 |---|---|
 | `crates/` | 协议（`airhand-proto`）、客户端到服务器的链路（`airhand-link`），Android 和 iOS 共用的手机核心（`airhand-mobile`） |
 | `server/` | 中转服务器 |
+| `feiniu/` | 飞牛 fnOS 应用封装（网页控制台 + 可选本机中继，`.fpk`） |
 | `web/` | 网页控制台服务 |
 | `client/` | 桌面客户端：Tauri（Rust）+ React 界面，界面也给网页控制台用 |
 | `android/` | Android 应用（Kotlin + Jetpack Compose），手机核心的 JNI 包装 |

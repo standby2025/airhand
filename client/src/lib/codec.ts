@@ -137,18 +137,20 @@ let probeCache: Promise<Codec[]> | null = null;
 export function supportedDecoders(): Promise<Codec[]> {
   probeCache ??= (async () => {
     const out: Codec[] = [];
-    for (const c of ["h264", "h265", "av1"] as Codec[]) {
-      try {
-        const r = await VideoDecoder.isConfigSupported({
-          codec: PROBE[c],
-          codedWidth: 1920,
-          codedHeight: 1080,
-          hardwareAcceleration: c === "h264" ? "no-preference" : "prefer-hardware",
-          optimizeForLatency: true,
-        });
-        if (r.supported) out.push(c);
-      } catch {
-        /* 不支持 */
+    if (typeof VideoDecoder !== "undefined") {
+      for (const c of ["h264", "h265", "av1"] as Codec[]) {
+        try {
+          const r = await VideoDecoder.isConfigSupported({
+            codec: PROBE[c],
+            codedWidth: 1920,
+            codedHeight: 1080,
+            hardwareAcceleration: c === "h264" ? "no-preference" : "prefer-hardware",
+            optimizeForLatency: true,
+          });
+          if (r.supported) out.push(c);
+        } catch {
+          /* 不支持 */
+        }
       }
     }
     if (!out.includes("h264")) out.unshift("h264");

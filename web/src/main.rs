@@ -1,31 +1,17 @@
-//! Airhand 网页控制台：控制端跑在服务器 / 容器里，在浏览器里使用。
+//! Airhand 网页控制台：控制端跑在服务器 / 容器 / NAS 里，在浏览器里使用。
 //!
-//! 浏览器打开这个服务的端口就是控制台（与桌面版同一套界面，见 `client/src`）。每个浏览器标签页
-//! 通过 WebSocket 连到这里，各自有一个独立的控制端（见 [`console`]）：它用 QUIC 连接中转服务器，
-//! 把画面原样转给浏览器，由浏览器用 WebCodecs 解码。
+//! 浏览器打开这个服务的端口（或经飞牛 fnOS 统一网关 Unix Socket）就是控制台（与桌面版同一套界面，见 `client/src`）。
+//! 每个浏览器标签页通过 WebSocket 连到这里，各自有一个独立的控制端（见 [`console`]）：它用 QUIC 连接中转服务器，
+//! 把画面原样转给浏览器，由浏览器用 WebCodecs（或 HTTP 下 fMP4 MSE）解码。
 //!
-//! 环境变量：
-//! * `AIRHAND_SERVER`          中转服务器地址 `host:port`，默认 `127.0.0.1:4433`
-//! * `AIRHAND_SERVER_FP`       中转服务器的证书指纹（服务器日志里打印的那个）；不设置则第一次连上时记下服务器的指纹，
-//!   之后只认它（见 [`trust`]）
-//! * `AIRHAND_SERVER_TRUST`    没有设置 `AIRHAND_SERVER_FP` 时，记下的指纹存在这个文件里。默认放在 `AIRHAND_WEB_CERT`
-//!   所在的目录（`server-trust.txt`）；都没有设置时只记在内存里，重启后重新记
-//! * `AIRHAND_WEB_IDENTITY`    网页控制台的端到端加密身份存在这个文件里（见 [`identity`]）。默认放在 `AIRHAND_WEB_CERT`
-//!   所在的目录（`controller-key.txt`）；都没有设置时只记在内存里，重启后配对过的电脑要重新配对
-//! * `AIRHAND_NAME`            被控端托盘里显示的控制端名称，默认 `Airhand Web`
-//! * `AIRHAND_WEB_LISTEN`      监听地址（TCP），默认 `0.0.0.0:8080`。同一个端口同时支持 HTTP 和 HTTPS
-//! * `AIRHAND_WEB_PASSWORD`    访问密码（浏览器弹出登录框，用户名随意）；不设置则不需要密码
-//! * `AIRHAND_WEB_CERT` / `AIRHAND_WEB_KEY`
-//!   HTTPS 证书和私钥（PEM）。文件不存在时生成一张自签名证书写到这里；不设置则每次启动临时生成
-//! * `AIRHAND_WEB_CERT_NAMES`  自动生成证书时写入的域名 / IP，逗号分隔，默认 `localhost`
-//! * `AIRHAND_WEB_ROOT`        控制台网页所在的目录（`client/` 里 `npm run build` 的输出），默认 `../client/dist`
-//!   （在 `web/` 里 `cargo run` 时正好是它；Docker 镜像里另有设置）
-//! * `RUST_LOG`                日志级别，默认 `info`
+//! 当部署环境同时包含 `airhand-server` 二进制（`AIRHAND_RELAY_BIN`）时，还可以在「设置 → 服务器」中一键开启本机中继服务。
 
 mod auth;
 mod console;
 mod http;
 mod identity;
+mod relay;
+mod settings;
 mod tls;
 mod trust;
 
@@ -33,7 +19,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use airhand_link::LinkConfig;
 use anyhow::{Context, Result, bail, ensure};
 use tracing::{info, warn};
 
@@ -45,8 +30,130 @@ fn env_or(key: &str, default: &str) -> String {
     env(key).unwrap_or_else(|| default.to_string())
 }
 
+fn env_bool(key: &str) -> Option<bool> {
+    parse_bool(&env(key)?)
+}
+
+fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliArgs {
+    listen: Option<String>,
+    password: Option<String>,
+    name: Option<String>,
+    server: Option<String>,
+    server_fp: Option<String>,
+    local_relay: Option<bool>,
+    relay_port: Option<u16>,
+    relay_external_host: Option<String>,
+    help: bool,
+}
+
+impl CliArgs {
+    fn parse<I, S>(args: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut out = Self::default();
+        let mut iter = args.into_iter().map(Into::into);
+        while let Some(arg) = iter.next() {
+            let (flag, inline_val) = match arg.split_once('=') {
+                Some((k, v)) if k.starts_with('-') => (k, Some(v.to_string())),
+                _ => (arg.as_str(), None),
+            };
+            let mut next_val = |flag_name: &str| -> Result<String> {
+                match inline_val.clone().or_else(|| iter.next()) {
+                    Some(v) => Ok(v),
+                    None => bail!("{flag_name} requires a value"),
+                }
+            };
+            match flag {
+                "-h" | "--help" => out.help = true,
+                "-p" | "--password" | "--web-password" | "--airhand-web-password" => {
+                    let v = next_val(flag)?;
+                    out.password = (!v.trim().is_empty()).then_some(v);
+                }
+                "-l" | "--listen" | "--web-listen" => {
+                    let v = next_val(flag)?;
+                    if !v.trim().is_empty() {
+                        out.listen = Some(v);
+                    }
+                }
+                "--name" => {
+                    let v = next_val(flag)?;
+                    if !v.trim().is_empty() {
+                        out.name = Some(v);
+                    }
+                }
+                "--server" => {
+                    let v = next_val(flag)?;
+                    if !v.trim().is_empty() {
+                        out.server = Some(v);
+                    }
+                }
+                "--server-fp" => {
+                    out.server_fp = Some(next_val(flag)?);
+                }
+                "--enable-local-relay" => out.local_relay = Some(true),
+                "--disable-local-relay" => out.local_relay = Some(false),
+                "--local-relay" => {
+                    let v = next_val(flag)?;
+                    out.local_relay = Some(
+                        parse_bool(&v)
+                            .with_context(|| format!("invalid boolean for --local-relay: {v}"))?,
+                    );
+                }
+                "--relay-port" => {
+                    let v = next_val(flag)?;
+                    out.relay_port = Some(
+                        v.parse::<u16>()
+                            .with_context(|| format!("invalid port for --relay-port: {v}"))?,
+                    );
+                }
+                "--relay-external-host" => {
+                    out.relay_external_host = Some(next_val(flag)?);
+                }
+                other => bail!("unknown argument: {other} (try --help)"),
+            }
+        }
+        Ok(out)
+    }
+
+    fn print_usage() {
+        println!(
+            "Usage: airhand-web [options]\n\n\
+             Options:\n  \
+               -l, --listen <ADDR>                HTTP/HTTPS TCP listen address (env: AIRHAND_WEB_LISTEN, default: 0.0.0.0:8080)\n  \
+               -p, --password <PASSWORD>          Web console access password (env: AIRHAND_WEB_PASSWORD)\n      \
+                   --airhand-web-password <PWD>   Alias for --password\n      \
+                   --name <NAME>                  Controller display name (env: AIRHAND_NAME)\n      \
+                   --server <HOST:PORT>           Default relay server address (env: AIRHAND_SERVER)\n      \
+                   --server-fp <SHA256_HEX>       Default relay certificate fingerprint (env: AIRHAND_SERVER_FP)\n      \
+                   --enable-local-relay           Enable integrated local relay by default (env: AIRHAND_RELAY_INIT_ENABLED=true)\n      \
+                   --disable-local-relay          Disable integrated local relay on first boot\n      \
+                   --local-relay <true|false>     Set initial local relay state\n      \
+                   --relay-port <PORT>            Initial local relay UDP port (env: AIRHAND_RELAY_PORT, default: 4433)\n      \
+                   --relay-external-host <HOST>   Initial local relay external domain/IP (env: AIRHAND_RELAY_EXTERNAL_HOST)\n  \
+               -h, --help                         Print this help message"
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = CliArgs::parse(std::env::args().skip(1))?;
+    if cli.help {
+        CliArgs::print_usage();
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -54,34 +161,94 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let server = env_or("AIRHAND_SERVER", "127.0.0.1:4433");
-    let fingerprint = env("AIRHAND_SERVER_FP").unwrap_or_default();
-    let name = env_or("AIRHAND_NAME", "Airhand Web");
+    let default_server = cli
+        .server
+        .unwrap_or_else(|| env_or("AIRHAND_SERVER", "127.0.0.1:4433"));
+    let default_fingerprint = cli
+        .server_fp
+        .or_else(|| env("AIRHAND_SERVER_FP"))
+        .unwrap_or_default();
+    let name = cli
+        .name
+        .unwrap_or_else(|| env_or("AIRHAND_NAME", "Airhand Web"));
     let os = format!("{} (web console)", std::env::consts::OS);
-    let mut link = LinkConfig::new(server.trim(), &fingerprint, name, os)
-        .context("invalid AIRHAND_SERVER_FP")?;
-    if !link.pinned() {
-        let trust_file = env("AIRHAND_SERVER_TRUST").map(PathBuf::from).or_else(|| {
-            env("AIRHAND_WEB_CERT")
-                .and_then(|c| Some(Path::new(&c).parent()?.join("server-trust.txt")))
-        });
-        match trust_file {
-            Some(path) => {
+
+    let cert_env = env("AIRHAND_WEB_CERT");
+    let state_dir = settings::default_state_dir(
+        cert_env.as_deref(),
+        env("AIRHAND_WEB_STATE_DIR").as_deref(),
+    );
+
+    let trust_file = env("AIRHAND_SERVER_TRUST")
+        .map(PathBuf::from)
+        .or_else(|| state_dir.as_ref().map(|d| d.join("server-trust.txt")));
+
+    let trust = match trust_file {
+        Some(path) => {
+            if default_fingerprint.is_empty() {
                 info!(
                     "AIRHAND_SERVER_FP is not set: the relay server's certificate is remembered on the first connection ({}) and a different one is refused later",
                     path.display()
                 );
-                link = link.with_store(Arc::new(trust::FileTrust::new(path)));
             }
-            None => warn!(
-                "AIRHAND_SERVER_FP is not set: the relay server's certificate is remembered on the first connection, but only until restart (set AIRHAND_SERVER_TRUST to keep it, or AIRHAND_SERVER_FP to pin it)"
-            ),
+            Arc::new(trust::FileTrust::new(path))
         }
-    }
+        None => {
+            if default_fingerprint.is_empty() {
+                warn!(
+                    "AIRHAND_SERVER_FP is not set: the relay server's certificate is remembered on the first connection, but only until restart"
+                );
+            }
+            Arc::new(trust::FileTrust::memory())
+        }
+    };
 
-    let listen: SocketAddr = env_or("AIRHAND_WEB_LISTEN", "0.0.0.0:8080")
-        .parse()
-        .context("invalid AIRHAND_WEB_LISTEN")?;
+    let web_settings = settings::WebSettings::new(
+        default_server,
+        default_fingerprint,
+        name,
+        os,
+        state_dir.clone(),
+        trust,
+    )?;
+
+    let relay_dir = env("AIRHAND_RELAY_DIR")
+        .map(PathBuf::from)
+        .or_else(|| state_dir.as_ref().map(|d| d.join("relay")));
+    let init_relay_enabled = cli
+        .local_relay
+        .or_else(|| env_bool("AIRHAND_RELAY_INIT_ENABLED"));
+    let init_relay_port = cli
+        .relay_port
+        .or_else(|| env("AIRHAND_RELAY_PORT").and_then(|v| v.parse::<u16>().ok()));
+    let init_relay_host = cli
+        .relay_external_host
+        .or_else(|| env("AIRHAND_RELAY_EXTERNAL_HOST"));
+    let local_relay = relay::LocalRelay::init(
+        env("AIRHAND_RELAY_BIN").as_deref(),
+        relay_dir,
+        init_relay_enabled,
+        init_relay_port,
+        init_relay_host,
+        &web_settings,
+    );
+
+    let listen_env = cli
+        .listen
+        .unwrap_or_else(|| env_or("AIRHAND_WEB_LISTEN", "0.0.0.0:8080"));
+    let tcp_listen: Option<SocketAddr> = if listen_env.eq_ignore_ascii_case("off")
+        || listen_env.eq_ignore_ascii_case("none")
+    {
+        None
+    } else {
+        Some(listen_env.parse().context("invalid AIRHAND_WEB_LISTEN")?)
+    };
+    let unix_socket_path = env("AIRHAND_WEB_SOCKET").map(PathBuf::from);
+    ensure!(
+        tcp_listen.is_some() || unix_socket_path.is_some(),
+        "at least one of AIRHAND_WEB_LISTEN or AIRHAND_WEB_SOCKET must be configured"
+    );
+
     let root = PathBuf::from(env_or("AIRHAND_WEB_ROOT", "../client/dist"));
     ensure!(
         root.join("index.html").is_file(),
@@ -103,34 +270,123 @@ async fn main() -> Result<()> {
     };
     info!("HTTPS certificate SHA-256 fingerprint: {}", tls.fingerprint);
 
-    let password = env("AIRHAND_WEB_PASSWORD");
+    let password = cli.password.or_else(|| env("AIRHAND_WEB_PASSWORD"));
     if password.is_none() {
         info!(
-            "AIRHAND_WEB_PASSWORD is not set: anyone who can reach this port can use the console (a control code is still needed for each computer)"
+            "AIRHAND_WEB_PASSWORD / --password is not set: anyone who can reach this port can use the console (a control code is still needed for each computer)"
         );
     }
-    let identity_file = env("AIRHAND_WEB_IDENTITY").map(PathBuf::from).or_else(|| {
-        env("AIRHAND_WEB_CERT")
-            .and_then(|c| Some(Path::new(&c).parent()?.join("controller-key.txt")))
-    });
+    let identity_file = env("AIRHAND_WEB_IDENTITY")
+        .map(PathBuf::from)
+        .or_else(|| state_dir.as_ref().map(|d| d.join("controller-key.txt")));
+
+    let tcp_listener = match tcp_listen {
+        Some(addr) => Some(
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("can't listen on {addr}"))?,
+        ),
+        None => None,
+    };
+    let https_port = match &tcp_listener {
+        Some(l) => Some(l.local_addr()?.port()),
+        None => None,
+    };
+
+    let allow_sameorigin_frame = unix_socket_path.is_some()
+        || env_bool("AIRHAND_WEB_ALLOW_SAMEORIGIN_FRAME").unwrap_or(false);
+
+    let gateway_prefix = http::normalize_prefix(env("AIRHAND_WEB_PREFIX").as_deref());
+    let prefix_arc: Option<Arc<str>> = gateway_prefix.as_deref().map(Arc::from);
+
     let app = Arc::new(http::App {
-        link: Arc::new(link),
+        settings: web_settings,
+        relay: local_relay.clone(),
         auth: password.map(auth::Auth::new),
         identity: identity::load(identity_file.as_deref()),
+        https_port,
+        gateway_prefix: gateway_prefix.clone(),
+        allow_sameorigin_frame,
     });
-    let router = http::router(app.clone(), &root);
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("can't listen on {listen}"))?;
-    info!(
-        relay = %app.link.server,
-        pinned = app.link.pinned(),
-        "Airhand web console listening on {listen} (HTTP and HTTPS on the same port). Open http://localhost:{port} on this computer, or https://<this computer's address>:{port} from other computers",
-        port = listen.port(),
-    );
 
-    http::serve(listener, router, tls.acceptor, shutdown_signal()).await;
+    let router = http::router(app.clone(), &root);
+
+    let active_link = app.settings.link();
+    if let Some(l) = &tcp_listener {
+        let addr = l.local_addr()?;
+        info!(
+            relay = %active_link.server,
+            pinned = active_link.pinned(),
+            "Airhand web console listening on {addr} (HTTP and HTTPS on the same port). Open http://localhost:{port} on this computer, or http(s)://<this computer's address>:{port} from other computers",
+            port = addr.port(),
+        );
+    }
+
+    #[cfg(unix)]
+    let unix_listener = if let Some(sock_path) = &unix_socket_path {
+        if sock_path.exists() {
+            let _ = std::fs::remove_file(sock_path);
+        }
+        if let Some(parent) = sock_path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let listener = tokio::net::UnixListener::bind(sock_path)
+            .with_context(|| format!("can't bind unix socket {}", sock_path.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o666));
+        info!(
+            socket = %sock_path.display(),
+            prefix = gateway_prefix.as_deref().unwrap_or("/"),
+            "Airhand web console listening on Unix socket"
+        );
+        Some(listener)
+    } else {
+        None
+    };
+
+    #[cfg(unix)]
+    match (tcp_listener, unix_listener) {
+        (Some(tcp), Some(unix)) => {
+            let (stop_tx, mut stop_rx_a) = tokio::sync::watch::channel(false);
+            let mut stop_rx_b = stop_tx.subscribe();
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                let _ = stop_tx.send(true);
+            });
+            tokio::join!(
+                http::serve(
+                    tcp,
+                    router.clone(),
+                    tls.acceptor,
+                    prefix_arc.clone(),
+                    async move {
+                        let _ = stop_rx_a.wait_for(|v| *v).await;
+                    }
+                ),
+                http::serve_unix(unix, router, prefix_arc, async move {
+                    let _ = stop_rx_b.wait_for(|v| *v).await;
+                }),
+            );
+        }
+        (Some(tcp), None) => {
+            http::serve(tcp, router, tls.acceptor, prefix_arc, shutdown_signal()).await;
+        }
+        (None, Some(unix)) => {
+            http::serve_unix(unix, router, prefix_arc, shutdown_signal()).await;
+        }
+        (None, None) => unreachable!(),
+    }
+
+    #[cfg(not(unix))]
+    if let Some(tcp) = tcp_listener {
+        http::serve(tcp, router, tls.acceptor, prefix_arc, shutdown_signal()).await;
+    }
+
     info!("shutting down…");
+    local_relay.shutdown();
+    if let Some(sock_path) = &unix_socket_path {
+        let _ = std::fs::remove_file(sock_path);
+    }
     Ok(())
 }
 
@@ -147,5 +403,36 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_args_parsing() {
+        let parsed = CliArgs::parse([
+            "--listen",
+            "0.0.0.0:4433",
+            "--airhand-web-password=my-secret",
+            "--enable-local-relay",
+            "--relay-port=4433",
+            "--name",
+            "Airhand (fnOS)",
+        ])
+        .unwrap();
+        assert_eq!(parsed.listen.as_deref(), Some("0.0.0.0:4433"));
+        assert_eq!(parsed.password.as_deref(), Some("my-secret"));
+        assert_eq!(parsed.local_relay, Some(true));
+        assert_eq!(parsed.relay_port, Some(4433));
+        assert_eq!(parsed.name.as_deref(), Some("Airhand (fnOS)"));
+
+        // 空密码视为不设密码
+        let empty_pwd = CliArgs::parse(["--password", "   "]).unwrap();
+        assert_eq!(empty_pwd.password, None);
+
+        let disabled = CliArgs::parse(["--local-relay=false"]).unwrap();
+        assert_eq!(disabled.local_relay, Some(false));
     }
 }

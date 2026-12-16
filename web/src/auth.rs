@@ -74,6 +74,12 @@ pub async fn check(State(app): State<Arc<App>>, req: Request, next: Next) -> Res
     let Some(auth) = &app.auth else {
         return next.run(req).await;
     };
+    // 经飞牛统一网关本机 Unix Socket 转发且已通过 NAS 登录鉴权的请求，不再重复弹出独立端口密码框
+    if req.extensions().get::<Conn>().is_some_and(|c| c.unix_socket)
+        && req.headers().contains_key("x-trim-userid")
+    {
+        return next.run(req).await;
+    }
     if auth.cookie_ok(req.headers()) {
         return next.run(req).await;
     }

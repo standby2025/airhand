@@ -170,7 +170,7 @@ export interface Relay {
   remembered?: string | null;
 }
 
-/** 中转服务器的设置（桌面版，与 Rust 的 config::ServerConfig 对应） */
+/** 中转服务器的设置（与 Rust 的 ServerConfig 对应） */
 export interface ServerConfig {
   relays: Relay[];
   /** 现在用的服务器地址 host:port */
@@ -182,6 +182,38 @@ export interface ServerConfig {
   /** 编译进程序的地址和指纹（恢复默认用） */
   defaultServer: string;
   defaultFingerprint: string;
+}
+
+/** 集成在网页服务端（如飞牛 fnOS 应用）中的本机中转服务器状态 */
+export interface LocalRelayStatus {
+  available: boolean;
+  enabled: boolean;
+  running: boolean;
+  externalHost: string;
+  port: number;
+  maxSessions: number;
+  maxFileSize: string;
+  fingerprint: string | null;
+  error: string | null;
+}
+
+export interface LocalRelayUpdate {
+  enabled: boolean;
+  externalHost: string;
+  port: number;
+  maxSessions?: number;
+  maxFileSize?: string;
+  useInConsole?: boolean;
+}
+
+export interface LocalRelayResult {
+  relay: LocalRelayStatus;
+  serverConfig: ServerConfig;
+}
+
+export interface LocalRelayControl {
+  status(): Promise<LocalRelayStatus>;
+  update(req: LocalRelayUpdate): Promise<LocalRelayResult>;
 }
 
 /** 正在控制本机的一个控制端（Rust 的 status::ControllerView） */
@@ -799,8 +831,12 @@ export interface Backend {
   readonly frame: WindowFrame | null;
   /** 自动更新（只有桌面版；网页控制台随 Docker 镜像更新） */
   readonly updates?: Updates;
-  /** 改中转服务器的设置（只有桌面版） */
+  /** 改中转服务器的设置 */
   readonly serverSettings?: ServerSettings;
+  /** 本机集成的中转服务器开关与外部域名/IP 设置（支持本机中继的 airhand-web 部署提供） */
+  readonly localRelay?: LocalRelayControl;
+  /** 网页版独立监听的 HTTPS 端口（用于非 HTTPS 页面跳转） */
+  webHttpsPort?(): Promise<number | null>;
   /** 本机的被控端（只有桌面版；网页版的控制端不能被控制） */
   readonly host?: LocalHost;
 }

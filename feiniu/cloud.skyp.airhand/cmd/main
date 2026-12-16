@@ -1,0 +1,353 @@
+#!/bin/bash
+set -u
+
+export PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+
+APPDEST="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)/app}"
+PKGETC="${TRIM_PKGETC:-${APPDEST}/../etc}"
+PKGVAR="${TRIM_PKGVAR:-${APPDEST}/../var}"
+
+CONFIG_FILE="${PKGETC}/web.env"
+SECRET_FILE="${PKGETC}/web.secret"
+WEB_LOG="${PKGVAR}/web.log"
+WEB_PID_FILE="${PKGVAR}/web.pid"
+SOCKET_PATH="${APPDEST}/app.sock"
+GATEWAY_PREFIX="/app/${TRIM_APPNAME:-cloud.skyp.airhand}"
+
+fail_user() {
+  local msg="$1"
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    printf '%s\n' "$msg" > "$TRIM_TEMP_LOGFILE"
+  else
+    printf '%s\n' "$msg" >&2
+  fi
+  exit 1
+}
+
+log_web() {
+  mkdir -p "$PKGVAR" 2>/dev/null || true
+  printf '%s - [cmd/main] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$WEB_LOG"
+}
+
+check_pid() {
+  local pid="$1"
+  local expected="${2:-}"
+  [ -n "$pid" ] || return 1
+  case "$pid" in
+    *[!0-9]*) return 1 ;;
+  esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [ -n "$expected" ] && [ -r "/proc/${pid}/cmdline" ]; then
+    tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -Fq "$expected" || return 1
+  fi
+  return 0
+}
+
+read_pid_alive() {
+  local pid_file="$1"
+  local expected="${2:-}"
+  if [ -f "$pid_file" ]; then
+    local pid
+    pid="$(head -n 1 "$pid_file" 2>/dev/null | tr -d '[:space:]')"
+    if check_pid "$pid" "$expected"; then
+      printf '%s' "$pid"
+      return 0
+    fi
+    rm -f "$pid_file" 2>/dev/null || true
+  fi
+  return 1
+}
+
+load_and_validate_config() {
+  WEB_PORT="4433"
+  CLIENT_NAME="Airhand (fnOS)"
+  LOG_LEVEL="info"
+  WEB_PASSWORD=""
+  ENABLE_LOCAL_RELAY="true"
+
+  if [ -f "$CONFIG_FILE" ]; then
+    while IFS='=' read -r key val || [ -n "$key" ]; do
+      key="$(printf '%s' "$key" | tr -d '[:space:]')"
+      case "$key" in
+        ""|\#*) continue ;;
+        WEB_PORT) [ -n "$val" ] && WEB_PORT="$val" ;;
+        CLIENT_NAME) [ -n "$val" ] && CLIENT_NAME="$val" ;;
+        LOG_LEVEL) [ -n "$val" ] && LOG_LEVEL="$val" ;;
+        ENABLE_LOCAL_RELAY) [ -n "$val" ] && ENABLE_LOCAL_RELAY="$val" ;;
+        AIRHAND_WEB_PASSWORD) WEB_PASSWORD="$val" ;;
+      esac
+    done < "$CONFIG_FILE"
+  fi
+
+  if [ -f "$SECRET_FILE" ]; then
+    IFS= read -r WEB_PASSWORD < "$SECRET_FILE" || true
+  fi
+
+  if [ -n "${wizard_web_port:-}" ]; then
+    WEB_PORT="$wizard_web_port"
+  elif [ -n "${TRIM_SERVICE_PORT:-}" ] && [[ "${TRIM_SERVICE_PORT}" =~ ^[0-9]+$ ]]; then
+    WEB_PORT="$TRIM_SERVICE_PORT"
+  fi
+  [ -n "${wizard_client_name:-}" ] && CLIENT_NAME="$wizard_client_name"
+  [ -n "${wizard_log_level:-}" ] && LOG_LEVEL="$wizard_log_level"
+
+  if [ -n "${wizard_enable_relay:-}" ]; then
+    case "${wizard_enable_relay}" in
+      0|false|FALSE|no|NO|off|OFF) ENABLE_LOCAL_RELAY="false" ;;
+      *) ENABLE_LOCAL_RELAY="true" ;;
+    esac
+  fi
+
+  if [ "${AIRHAND_WEB_PASSWORD+set}" = "set" ]; then
+    WEB_PASSWORD="$AIRHAND_WEB_PASSWORD"
+  elif [ "${wizard_web_password+set}" = "set" ]; then
+    WEB_PASSWORD="$wizard_web_password"
+  fi
+
+  CLIENT_NAME="$(printf '%s' "$CLIENT_NAME" | tr -d '\r\n')"
+  [ -z "$CLIENT_NAME" ] && CLIENT_NAME="Airhand (fnOS)"
+
+  if ! [[ "$WEB_PORT" =~ ^[0-9]+$ ]] || [ "$WEB_PORT" -lt 1024 ] || [ "$WEB_PORT" -gt 65535 ]; then
+    fail_user "配置错误：网页控制台端口（${WEB_PORT}）无效，请填写 1024–65535 之间的端口号。"
+  fi
+  if ! [[ "$LOG_LEVEL" =~ ^(error|warn|info|debug|trace)$ ]]; then
+    fail_user "配置错误：日志级别无效（可选：error、warn、info、debug）。"
+  fi
+}
+
+persist_config() {
+  load_and_validate_config
+  mkdir -p "$PKGETC" || fail_user "无法创建配置目录：${PKGETC}"
+  local tmp_cfg="${CONFIG_FILE}.tmp.$$"
+  cat > "$tmp_cfg" <<EOF
+WEB_PORT=${WEB_PORT}
+CLIENT_NAME=${CLIENT_NAME}
+LOG_LEVEL=${LOG_LEVEL}
+ENABLE_LOCAL_RELAY=${ENABLE_LOCAL_RELAY}
+EOF
+  chmod 644 "$tmp_cfg" 2>/dev/null || true
+  mv -f "$tmp_cfg" "$CONFIG_FILE" || fail_user "无法写入配置文件：${CONFIG_FILE}"
+
+  # 同步更新桌面图标入口 ui/config 的跳转端口，使飞牛桌面点击图标直接打开 http://<NAS-IP>:${WEB_PORT}/
+  local ui_cfg="${APPDEST}/ui/config"
+  if [ -f "$ui_cfg" ] && [ -w "$ui_cfg" ]; then
+    local tmp_ui="${ui_cfg}.tmp.$$"
+    if sed "s/\"port\"[[:space:]]*:[[:space:]]*\"[0-9]*\"/\"port\": \"${WEB_PORT}\"/" "$ui_cfg" > "$tmp_ui" 2>/dev/null; then
+      chmod 644 "$tmp_ui" 2>/dev/null || true
+      mv -f "$tmp_ui" "$ui_cfg" 2>/dev/null || rm -f "$tmp_ui" 2>/dev/null || true
+    else
+      rm -f "$tmp_ui" 2>/dev/null || true
+    fi
+  fi
+
+  if [ "${AIRHAND_WEB_PASSWORD+set}" = "set" ] || [ "${wizard_web_password+set}" = "set" ]; then
+    if [ -n "$WEB_PASSWORD" ]; then
+      local tmp_sec="${SECRET_FILE}.tmp.$$"
+      printf '%s\n' "$WEB_PASSWORD" > "$tmp_sec"
+      chmod 600 "$tmp_sec" 2>/dev/null || true
+      mv -f "$tmp_sec" "$SECRET_FILE"
+    else
+      rm -f "$SECRET_FILE" 2>/dev/null || true
+    fi
+  fi
+}
+
+resolve_arch_bin() {
+  local base_name="$1"
+  local arch
+  arch="$(uname -m 2>/dev/null || echo unknown)"
+  local candidate=""
+  case "$arch" in
+    x86_64|amd64)
+      if [ -f "${APPDEST}/bin/${base_name}-x86_64" ]; then
+        candidate="${APPDEST}/bin/${base_name}-x86_64"
+      elif [ -f "${APPDEST}/bin/${base_name}" ]; then
+        candidate="${APPDEST}/bin/${base_name}"
+      fi
+      ;;
+    aarch64|arm64)
+      if [ -f "${APPDEST}/bin/${base_name}-aarch64" ]; then
+        candidate="${APPDEST}/bin/${base_name}-aarch64"
+      elif [ -f "${APPDEST}/bin/${base_name}" ]; then
+        candidate="${APPDEST}/bin/${base_name}"
+      fi
+      ;;
+    *)
+      if [ -f "${APPDEST}/bin/${base_name}" ]; then
+        candidate="${APPDEST}/bin/${base_name}"
+      fi
+      ;;
+  esac
+
+  if [ -z "$candidate" ]; then
+    fail_user "启动失败：未找到适用于当前架构（${arch}）的 ${base_name} 可执行文件。"
+  fi
+  if [ ! -x "$candidate" ]; then
+    chmod +x "$candidate" 2>/dev/null || fail_user "启动失败：${base_name} 缺少可执行权限。"
+  fi
+  printf '%s' "$candidate"
+}
+
+migrate_legacy_relay_data() {
+  # 兼容早期仅中转版（数据直接放在 TRIM_PKGVAR 根目录）平滑迁移至 TRIM_PKGVAR/relay/
+  if [ -f "${PKGVAR}/cert.pem" ] && [ ! -f "${PKGVAR}/relay/cert.pem" ]; then
+    mkdir -p "${PKGVAR}/relay"
+    for f in cert.pem key.pem airhand.db airhand.db-wal airhand.db-shm; do
+      if [ -f "${PKGVAR}/${f}" ]; then
+        mv -f "${PKGVAR}/${f}" "${PKGVAR}/relay/${f}" 2>/dev/null || cp -p "${PKGVAR}/${f}" "${PKGVAR}/relay/${f}"
+      fi
+    done
+  fi
+}
+
+stop_legacy_daemons() {
+  # 清理早期仅中继版遗留的独立 Python 管理页 (admin.pid) 与独立中继守护进程 (relay.pid)
+  local legacy_file legacy_pid
+  for legacy_file in "${PKGVAR}/admin.pid" "${PKGVAR}/relay.pid"; do
+    if [ -f "$legacy_file" ]; then
+      legacy_pid="$(head -n 1 "$legacy_file" 2>/dev/null | tr -d '[:space:]')"
+      if check_pid "$legacy_pid"; then
+        kill -TERM "$legacy_pid" 2>/dev/null || true
+        sleep 0.2
+        check_pid "$legacy_pid" && kill -KILL "$legacy_pid" 2>/dev/null || true
+      fi
+      rm -f "$legacy_file" 2>/dev/null || true
+    fi
+  done
+}
+
+stop_app() {
+  stop_legacy_daemons
+  local pid
+  if ! pid="$(read_pid_alive "$WEB_PID_FILE" "airhand-web")"; then
+    rm -f "$WEB_PID_FILE" "$SOCKET_PATH" 2>/dev/null || true
+    return 0
+  fi
+
+  log_web "Stopping airhand-web (PID ${pid})..."
+  kill -TERM "$pid" 2>/dev/null || true
+
+  local ticks=0
+  while check_pid "$pid" "airhand-web" && [ "$ticks" -lt 50 ]; do
+    sleep 0.2
+    ticks=$((ticks + 1))
+  done
+
+  if check_pid "$pid" "airhand-web"; then
+    log_web "airhand-web did not exit within 10s, sending SIGKILL..."
+    kill -KILL "$pid" 2>/dev/null || true
+    sleep 0.2
+  fi
+  rm -f "$WEB_PID_FILE" "$SOCKET_PATH" 2>/dev/null || true
+}
+
+status_app() {
+  read_pid_alive "$WEB_PID_FILE" "airhand-web" >/dev/null || return 1
+  return 0
+}
+
+start_app() {
+  mkdir -p "$PKGVAR/web" "$PKGVAR/relay" "$PKGETC" || fail_user "启动失败：无法初始化应用数据目录。"
+  stop_legacy_daemons
+  migrate_legacy_relay_data
+  persist_config
+
+  if status_app; then
+    return 0
+  fi
+
+  local web_bin relay_bin
+  web_bin="$(resolve_arch_bin "airhand-web")"
+  relay_bin="$(resolve_arch_bin "airhand-server")"
+
+  if [ ! -f "${APPDEST}/www/index.html" ]; then
+    fail_user "启动失败：缺少前端静态文件（${APPDEST}/www/index.html）。"
+  fi
+
+  rm -f "$SOCKET_PATH" 2>/dev/null || true
+  local log_lines_before=0
+  if [ -f "$WEB_LOG" ]; then
+    log_lines_before="$(wc -l < "$WEB_LOG" 2>/dev/null || echo 0)"
+  fi
+
+  local web_args=(
+    --listen "0.0.0.0:${WEB_PORT}"
+    --name "${CLIENT_NAME}"
+    --local-relay "${ENABLE_LOCAL_RELAY}"
+  )
+  if [ -n "$WEB_PASSWORD" ]; then
+    web_args+=(--airhand-web-password "${WEB_PASSWORD}")
+  fi
+
+  log_web "Starting airhand-web on 0.0.0.0:${WEB_PORT} and unix:${SOCKET_PATH} (local_relay_init=${ENABLE_LOCAL_RELAY}) ..."
+  NO_COLOR=1 \
+  AIRHAND_WEB_LISTEN="0.0.0.0:${WEB_PORT}" \
+  AIRHAND_WEB_SOCKET="${SOCKET_PATH}" \
+  AIRHAND_WEB_PREFIX="${GATEWAY_PREFIX}" \
+  AIRHAND_WEB_ROOT="${APPDEST}/www" \
+  AIRHAND_WEB_STATE_DIR="${PKGVAR}/web" \
+  AIRHAND_WEB_CERT="${PKGVAR}/web/cert.pem" \
+  AIRHAND_WEB_KEY="${PKGVAR}/web/key.pem" \
+  AIRHAND_WEB_IDENTITY="${PKGVAR}/web/controller-key.txt" \
+  AIRHAND_SERVER_TRUST="${PKGVAR}/web/server-trust.txt" \
+  AIRHAND_RELAY_BIN="${relay_bin}" \
+  AIRHAND_RELAY_DIR="${PKGVAR}/relay" \
+  AIRHAND_RELAY_INIT_ENABLED="${ENABLE_LOCAL_RELAY}" \
+  AIRHAND_NAME="${CLIENT_NAME}" \
+  AIRHAND_WEB_PASSWORD="${WEB_PASSWORD}" \
+  RUST_LOG="${LOG_LEVEL},quinn=warn,quinn_proto=warn" \
+    "$web_bin" "${web_args[@]}" >> "$WEB_LOG" 2>&1 &
+  local web_pid="$!"
+  printf '%s\n' "$web_pid" > "$WEB_PID_FILE"
+
+  local i=0
+  while [ "$i" -lt 25 ]; do
+    sleep 0.2
+    if ! check_pid "$web_pid" "airhand-web"; then
+      rm -f "$WEB_PID_FILE" "$SOCKET_PATH" 2>/dev/null || true
+      local reason=""
+      if [ -f "$WEB_LOG" ]; then
+        reason="$(tail -n +"$((log_lines_before + 1))" "$WEB_LOG" 2>/dev/null | tail -n 3 | tr '\n' ' ')"
+      fi
+      fail_user "启动失败：网页控制台退出（请检查端口 ${WEB_PORT} 是否被占用）。${reason:+详情：${reason}}"
+    fi
+    if [ -S "$SOCKET_PATH" ]; then
+      return 0
+    fi
+    i=$((i + 1))
+  done
+
+  if [ ! -S "$SOCKET_PATH" ]; then
+    stop_app
+    fail_user "启动失败：统一网关 Socket（${SOCKET_PATH}）未能在预期时间内就绪。"
+  fi
+}
+
+case "${1:-}" in
+  start)
+    start_app
+    exit 0
+    ;;
+  stop)
+    stop_app
+    exit 0
+    ;;
+  restart)
+    stop_app
+    start_app
+    exit 0
+    ;;
+  status)
+    if status_app; then
+      exit 0
+    fi
+    exit 3
+    ;;
+  write-config)
+    persist_config
+    exit 0
+    ;;
+  *)
+    fail_user "未知命令：${1:-}"
+    ;;
+esac

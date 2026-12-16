@@ -1,14 +1,17 @@
-// 远程声音的输出：Worker 解码 Opus（audio-decoder.ts）→ AudioWorklet 抖动缓冲（audio-worklet.ts）→ 扬声器。
+// 远程声音的输出：Worker 解码 Opus（audio-decoder.ts：WebCodecs 或 libopus WASM）→ AudioWorklet（HTTPS）
+// 或 ScriptProcessorNode（HTTP 非安全上下文，无 AudioWorklet）抖动缓冲 → 扬声器。
 //
-// * 所有会话共用一个 AudioContext，每个正在播放的会话一个 AudioWorkletNode；
-// * 解码后的 PCM 由 Worker 经 MessageChannel 直接交给音频线程，主线程不经手；
-// * 音频线程定期报告"正在播放的是被控端哪一刻的声音"，这里换算成本地时间后交给音画同步（在 Worker 里）。
-import type { ControlMessage, WorkletMessage } from "./audio-worklet";
+// * 所有会话共用一个 AudioContext，每个正在播放的会话一个音频节点；
+// * 解码后的 PCM 由 Worker 经 MessageChannel 交给抖动缓冲；
+// * 音频输出定期报告"正在播放的是被控端哪一刻的声音"，这里换算成本地时间后交给音画同步（在 Worker 里）。
+import type { ControlMessage, PlayerMessage, WorkletMessage } from "./audio-worklet";
 import workletUrl from "./audio-worklet?worker&url";
 import { AUDIO_CHANNELS, AUDIO_RATE } from "./media";
-import type { JitterStats } from "./jitter";
+import { JitterBuffer, type JitterStats } from "./jitter";
 
-let shared: { ctx: AudioContext; ready: Promise<void> } | null = null;
+const CLOCK_INTERVAL = 0.1;
+
+let shared: { ctx: AudioContext; ready: Promise<boolean> } | null = null;
 
 function audioContext() {
   if (shared) return shared;
@@ -18,7 +21,16 @@ function audioContext() {
   } catch {
     ctx = new AudioContext({ latencyHint: "interactive" });
   }
-  const ready = ctx.audioWorklet.addModule(workletUrl);
+  const hasWorklet = Boolean(ctx.audioWorklet) && typeof AudioWorkletNode !== "undefined";
+  const ready = hasWorklet
+    ? ctx.audioWorklet.addModule(workletUrl).then(
+        () => true,
+        (e) => {
+          console.warn("can't load audio worklet, falling back to ScriptProcessorNode", e);
+          return false;
+        },
+      )
+    : Promise.resolve(false);
   // 自动播放策略：没有用户操作时 AudioContext 可能处于 suspended，在第一次点击/按键时恢复
   const resume = () => {
     if (ctx.state === "suspended") void ctx.resume().catch(() => {});
@@ -40,6 +52,8 @@ export class AudioOutput {
   private enabled = false;
   private gen = 0;
   private node: AudioWorkletNode | null = null;
+  private fallbackNode: ScriptProcessorNode | null = null;
+  private fallbackPort: MessagePort | null = null;
   private ctx: AudioContext | null = null;
   /** 把解码那边（Worker）接到音频线程的端口上；null = 停止播放 */
   private readonly attach: (port: MessagePort | null) => void;
@@ -60,24 +74,70 @@ export class AudioOutput {
   }
 
   private async start(gen: number) {
-    // 主线程只负责 Web Audio，Opus 能力由实际编解码的 Worker 判断。
+    // 主线程只负责 Web Audio，Opus 能力由实际编解码的 Worker（WebCodecs / libopus WASM）判断。
     const { ctx, ready } = audioContext();
-    await ready;
+    const workletReady = await ready;
     if (gen !== this.gen) return;
-    const node = new AudioWorkletNode(ctx, "airhand-audio", {
-      numberOfInputs: 0,
-      numberOfOutputs: 1,
-      outputChannelCount: [AUDIO_CHANNELS],
-      processorOptions: { inputRate: AUDIO_RATE },
-    });
-    node.port.onmessage = (e: MessageEvent<WorkletMessage>) => {
-      if (gen === this.gen) this.onWorklet(e.data);
-    };
-    node.connect(ctx.destination);
-    this.node = node;
     this.ctx = ctx;
+
+    if (workletReady) {
+      const node = new AudioWorkletNode(ctx, "airhand-audio", {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [AUDIO_CHANNELS],
+        processorOptions: { inputRate: AUDIO_RATE },
+      });
+      node.port.onmessage = (e: MessageEvent<WorkletMessage>) => {
+        if (gen === this.gen) this.onWorklet(e.data);
+      };
+      node.connect(ctx.destination);
+      this.node = node;
+      const pipe = new MessageChannel();
+      this.post({ type: "port", port: pipe.port2 }, [pipe.port2]);
+      this.attach(pipe.port1);
+      return;
+    }
+
+    // HTTP 非安全上下文没有 AudioWorklet：回退到 ScriptProcessorNode + 同款 JitterBuffer
+    if (typeof ctx.createScriptProcessor !== "function") {
+      this.onUnsupported?.();
+      return;
+    }
+    const jb = new JitterBuffer(AUDIO_RATE, ctx.sampleRate, AUDIO_CHANNELS);
+    const proc = ctx.createScriptProcessor(512, 0, AUDIO_CHANNELS);
+    let sinceStats = 0;
+    let sinceClock = Infinity;
+    proc.onaudioprocess = (ev) => {
+      if (gen !== this.gen) return;
+      const buf = ev.outputBuffer;
+      const out: Float32Array[] = [];
+      for (let c = 0; c < buf.numberOfChannels; c++) out.push(buf.getChannelData(c));
+      const n = buf.length;
+      const clock = jb.clock();
+      jb.pull(out, n);
+      sinceClock += n / ctx.sampleRate;
+      if (clock && sinceClock >= CLOCK_INTERVAL) {
+        sinceClock = 0;
+        this.onWorklet({ type: "clock", ctxTime: ev.playbackTime, hostUs: clock.hostUs, appliedMs: clock.appliedMs });
+      }
+      sinceStats += n;
+      if (sinceStats >= ctx.sampleRate) {
+        sinceStats = 0;
+        this.onWorklet({ type: "stats", ...jb.stats() });
+      }
+    };
     const pipe = new MessageChannel();
-    this.post({ type: "port", port: pipe.port2 }, [pipe.port2]);
+    pipe.port2.onmessage = (e: MessageEvent<PlayerMessage>) => {
+      if (gen !== this.gen) return;
+      const m = e.data;
+      if (m.type === "pcm") jb.push(m.planes, m.start, m.hostUs, Date.now());
+      else if (m.type === "extra") jb.setExtraMs(m.ms);
+      else if (m.type === "unsupported") this.onWorklet(m);
+      else jb.reset();
+    };
+    proc.connect(ctx.destination);
+    this.fallbackNode = proc;
+    this.fallbackPort = pipe.port2;
     this.attach(pipe.port1);
   }
 
@@ -90,6 +150,14 @@ export class AudioOutput {
       this.post({ type: "close" });
       this.node.disconnect();
       this.node = null;
+    }
+    if (this.fallbackNode) {
+      this.attach(null);
+      this.fallbackPort?.close();
+      this.fallbackPort = null;
+      this.fallbackNode.onaudioprocess = null;
+      this.fallbackNode.disconnect();
+      this.fallbackNode = null;
     }
     this.stats = null;
   }

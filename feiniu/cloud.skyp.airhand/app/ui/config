@@ -1,0 +1,13 @@
+{
+  ".url": {
+    "cloud.skyp.airhand.console": {
+      "title": "Airhand",
+      "icon": "images/icon_{0}.png",
+      "type": "url",
+      "protocol": "http",
+      "port": "4433",
+      "url": "/",
+      "allUsers": true
+    }
+  }
+}

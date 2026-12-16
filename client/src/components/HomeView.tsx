@@ -2,6 +2,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { api, type HostState } from "../lib/api";
 import { fmtCode, hostAction } from "../lib/actions";
+import { copyText } from "../lib/clipboard";
 import { useT, type MsgKey } from "../lib/i18n";
 import { problemText } from "../lib/messages";
 import { store, useStore } from "../lib/store";
@@ -157,12 +158,8 @@ function Codes({ host }: { host: HostState }) {
   const copy = async (what: "code" | "pairing") => {
     const value = host[what];
     if (!value) return;
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(what);
-    } catch {
-      setCopied("failed");
-    }
+    if (await copyText(value)) setCopied(what);
+    else setCopied("failed");
   };
   return (
     <div className="codes">

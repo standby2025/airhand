@@ -77,6 +77,28 @@ export default {
   "server.save": "保存",
   "server.webHint": "网页控制台的服务器由部署时的设置决定（AIRHAND_SERVER），不能在这里修改",
 
+  // 本机中继（网页控制台内置 airhand-server 时）
+  "relay.title": "本机中继",
+  "relay.enable": "本机启用为中继",
+  "relay.enableHint": "在这台设备上运行 Airhand 中转服务器，供其它电脑和手机连接",
+  "relay.status.running": "运行中",
+  "relay.status.stopped": "已关闭",
+  "relay.status.failed": "启动失败",
+  "relay.externalAddress": "外部连接地址",
+  "relay.externalHost": "外部域名 / IP",
+  "relay.externalHostPlaceholder": "例如 relay.example.com 或公网 / 局域网 IP",
+  "relay.externalHostHint": "供其它电脑和手机连接此中继时填写；跨网访问请在路由器转发下方 UDP 端口",
+  "relay.fillCurrentHost": "填入当前访问地址 ({host})",
+  "relay.unsetHost": "按当前访问地址显示",
+  "relay.invalidExternalHost": "请填写有效的域名或 IP 地址（不含空格）",
+  "relay.port": "UDP 监听端口",
+  "relay.invalidPort": "端口应为 1024 到 65535 之间的数字",
+  "relay.fingerprint": "中继证书指纹",
+  "relay.fingerprintHint": "在其它设备的「设置 → 服务器」中填入上方外部连接地址和此指纹",
+  "relay.useHere": "当前控制台使用本机中继",
+  "relay.usingHere": "当前控制台已连接本机中继",
+  "relay.hint": "开启后，这台设备同时承担信令配对与中转转发（会话仍全程端到端加密）。被控端和控制端能打洞直连时，画面不经过中继",
+
   // 本机（仅桌面端）
   "host.title": "本机",
   "host.status.online": "可连接",

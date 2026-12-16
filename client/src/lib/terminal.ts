@@ -23,6 +23,7 @@ import {
   type SessionTarget,
   type TermError,
 } from "./api";
+import { copyText } from "./clipboard";
 import { ConnectionAttempt } from "./connection-attempt";
 import { chunks, cut } from "./term-text";
 import { t } from "./i18n";
@@ -69,24 +70,6 @@ function loadFontSize(): number {
     return (FONT_SIZES as readonly number[]).includes(v) ? v : DEFAULT_FONT;
   } catch {
     return DEFAULT_FONT;
-  }
-}
-
-/** 复制文字：浏览器不给剪贴板接口（网页版不是 HTTPS）时用老办法 */
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand("copy");
-    ta.remove();
-    return ok;
   }
 }
 

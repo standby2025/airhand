@@ -459,11 +459,19 @@ export class RemoteSession implements GamepadTarget {
       this.onInputSettingsChange?.(this);
     };
     // 网页版：在画面上按粘贴键时，浏览器给的剪贴板里有这里复制的文件就先公告给对方（见 files.ts），粘贴键随后才发。
+    // HTTP 等不能主动读取本机剪贴板的环境下，也趁 paste 事件先把文字发给对方（web.ts 会按已同步内容自动去重）。
     // 桌面版的本机剪贴板由 Rust 端自己同步
     if (api.kind === "web") {
       input.onPaste = (e) => {
         const files = LocalFiles.fromDataTransfer(e.clipboardData);
-        if (files && this.offerFiles(files)) e.preventDefault();
+        if (files && this.offerFiles(files)) {
+          e.preventDefault();
+          return;
+        }
+        if (this.clipboardSync && this.sid !== null) {
+          const text = e.clipboardData?.getData("text/plain");
+          if (text) this.command({ cmd: "clipboard", sid: this.sid, text });
+        }
       };
     }
     return input;
