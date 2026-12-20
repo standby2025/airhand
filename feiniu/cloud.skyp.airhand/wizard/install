@@ -31,8 +31,7 @@
       {
         "type": "switch",
         "field": "wizard_enable_relay",
-        "label": "开启本机中继服务 (UDP 4433，默认关闭)",
-        "initValue": false
+        "label": "开启本机中继服务 (UDP 4433，默认关闭)"
       },
       {
         "type": "text",
