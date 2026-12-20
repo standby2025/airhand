@@ -137,10 +137,23 @@ jobs:
           chmod 644 "${cert_dir}/developer.crt"
           chmod 600 "${cert_dir}/developer.key"
 
+      # Ubuntu 20.04's curl lacks --retry-all-errors (used by build-fpk.sh), so fetch fnpack here
+      - name: Install fnpack
+        run: |
+          case "${{ matrix.arch }}" in
+            x86) suffix=linux-amd64 ;;
+            arm) suffix=linux-arm ;;
+          esac
+          curl -fsSL --retry 5 --retry-delay 3 \
+            "https://static2.fnnas.com/fnpack/fnpack-1.3.4-${suffix}" -o "$RUNNER_TEMP/fnpack"
+          chmod +x "$RUNNER_TEMP/fnpack"
+          echo "FNPACK_BIN=$RUNNER_TEMP/fnpack" >> "$GITHUB_ENV"
+
       - name: Build signed fpk
         run: |
           ./feiniu/build-fpk.sh \
             --arch "${{ matrix.arch }}" \
+            --from-cargo \
             --version "$VERSION" \
             --skip-ui-build \
             --sign
