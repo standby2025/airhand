@@ -23,7 +23,8 @@
 //! 调黑、盖上采集时去掉的黑窗口，挡住本机的键盘鼠标（见 [`curtain`]）。
 //!
 //! * 整台被控端一份：哪个控制端打开的都一样，哪一个都能关；
-//! * 自动开启只在每一轮普通远程桌面的第一个会话确认握手时尝试。之后加入、断线重连的会话
+//! * 手动模式在确认握手后接受控制端按设备发来的防窥请求；
+//! * 被控端自动开启只在每一轮普通远程桌面的第一个会话确认握手时尝试。之后加入、断线重连的会话
 //!   接着持有已经打开的防窥；本轮手动关过、打开失败，都不会擅自再开。自动开启不抢占扩展屏；
 //! * 打开它的控制端都走了：接着开着，远程控制结束了才关掉（[`release_privacy`]，见 `host::ending`）——
 //!   控制端断开了马上关（一个会话都不剩的话先锁屏），断线了等它重连一会儿（重连时在介绍里带着它，接着开着，
@@ -57,8 +58,10 @@ mod curtain;
 pub(crate) mod device;
 #[cfg(windows)]
 pub(crate) mod gpu;
+mod layout;
 #[cfg(target_os = "macos")]
 mod mac;
+pub(super) use layout::ExtensionLayout;
 #[cfg(windows)]
 mod manager;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -74,7 +77,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use airhand_proto::handshake::ExtensionResolution;
+use airhand_proto::handshake::{ExtensionPosition, ExtensionResolution};
 use airhand_proto::session::{ExtensionState, PrivacyState};
 use tokio::sync::watch;
 
@@ -154,8 +157,10 @@ struct Wanted {
     report: Option<CaptureReport>,
     /// 要用扩展屏的会话。失败的只记着状态，不再占着屏
     extensions: HashMap<u64, Extension>,
-    /// 第一个使用者决定尺寸，独占时可以交换宽高。旧控制端没有指定尺寸。
-    extension_size: Option<ExtensionResolution>,
+    /// 第一个使用者决定布局，后来者只需尺寸相同。旧桌面开关不指定布局。
+    extension_layout: Option<ExtensionLayout>,
+    /// 只在建屏、转向、主动移动时排一次，不覆盖用户随后在系统设置中的微调。
+    placement_pending: bool,
     /// 本机的连接策略，与当前是否正在防窥分开。
     policy: PrivacyPolicy,
     /// 打开了防窥的会话
@@ -167,6 +172,9 @@ struct Wanted {
     /// 被控端在运行、开着"不自动睡眠"（macOS）：没有会话也预备着虚拟显示器（见 `set_ready`）
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     ready: bool,
+    /// 开盖时已确认只有内建屏和预备镜像：记录熄屏状态，供合盖通知取走一次（#102）。
+    #[cfg(any(target_os = "macos", test))]
+    standby_asleep: Option<bool>,
     /// 上次没能打开防窥的原因（再打开、关掉时清掉）
     failed: Option<String>,
     /// 防窥开着（已经隔离或盖住了，由管理线程设置）
@@ -219,7 +227,7 @@ impl Wanted {
         }
     }
 
-    /// `requested` 是控制端握手里带的重连状态，不是用户刚刚操作了开关。
+    /// `requested` 是控制端握手里带的设备偏好或重连状态，不是用户刚刚操作了开关。
     fn start_privacy(&mut self, id: u64, first: bool, requested: bool, now: Instant) {
         if first {
             self.failed = None;
@@ -315,16 +323,14 @@ impl Wanted {
     }
 
     /// 检查和变更在同一把锁里。不能挤掉刚加入的使用者，也不能用重复请求推迟建屏超时。
-    fn orient_extension(
+    fn adjust_extension(
         &mut self,
         id: u64,
-        landscape: bool,
+        adjust: impl FnOnce(&mut ExtensionLayout),
         now: Instant,
     ) -> Option<ExtensionResolution> {
-        let mut size = self.extension_size?;
+        let mut layout = self.extension_layout?;
         if !matches!(self.extensions.get(&id), Some(Extension::On))
-            || size.width == size.height
-            || (size.width > size.height) == landscape
             || self.extension_shared(id)
             || !self.usable
             || !self.running
@@ -334,19 +340,48 @@ impl Wanted {
         {
             return None;
         }
-        std::mem::swap(&mut size.width, &mut size.height);
-        self.extension_size = Some(size);
+        adjust(&mut layout);
+        if self.extension_layout == Some(layout) {
+            return None;
+        }
+        self.extension_layout = Some(layout);
+        self.placement_pending = true;
         self.extensions.insert(id, Extension::Starting(now));
-        Some(size)
+        Some(layout.size)
     }
 
-    fn set_extension(
+    fn orient_extension(
         &mut self,
         id: u64,
-        on: bool,
-        size: Option<ExtensionResolution>,
+        landscape: bool,
         now: Instant,
-    ) {
+    ) -> Option<ExtensionResolution> {
+        self.adjust_extension(
+            id,
+            |layout| {
+                let size = &mut layout.size;
+                if (size.width > size.height) != landscape {
+                    std::mem::swap(&mut size.width, &mut size.height);
+                }
+            },
+            now,
+        )
+    }
+
+    fn position_extension(&mut self, id: u64, position: ExtensionPosition, now: Instant) -> bool {
+        self.adjust_extension(id, |layout| layout.position = position, now)
+            .is_some()
+    }
+
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn placed(&mut self, layout: ExtensionLayout) {
+        if self.extension_layout == Some(layout) && self.placement_pending {
+            self.placement_pending = false;
+            displays_changed();
+        }
+    }
+
+    fn set_extension(&mut self, id: u64, on: bool, layout: Option<ExtensionLayout>, now: Instant) {
         if !on {
             self.extensions.remove(&id);
             return;
@@ -363,12 +398,15 @@ impl Wanted {
         if matches!(self.extensions.get(&id), None | Some(Extension::Failed)) {
             // 已经在用的屏不能改大小，否则会打断别的会话。旧控制端仍可加入任意尺寸。
             if !self.extending() {
-                self.extension_size = size;
+                self.extension_layout = layout;
+                self.placement_pending = layout.is_some();
                 #[cfg(windows)]
                 {
                     self.controls.extension_scale = 0;
                 }
-            } else if size.is_some() && size != self.extension_size {
+            } else if let Some(layout) = layout
+                && self.extension_layout.map(|l| l.size) != Some(layout.size)
+            {
                 self.extensions.insert(id, Extension::Failed);
                 return;
             }
@@ -390,7 +428,7 @@ impl Wanted {
         };
         match *state {
             Extension::Failed => ExtensionState::Failed,
-            _ if ready => {
+            _ if ready && !self.placement_pending => {
                 *state = Extension::On;
                 ExtensionState::On
             }
@@ -412,6 +450,16 @@ impl Wanted {
     #[cfg(any(windows, target_os = "macos"))]
     fn sessions(&self, now: Instant) -> bool {
         !self.sessions.is_empty() || self.idle_since.is_some_and(|t| now < t + SESSION_LINGER)
+    }
+
+    /// 合盖、外接电源变化等都可能上报“盖子已合上”。不论亮灭都消费这一次开盖的记录；
+    /// 等重连的 30 秒没有会话保持亮屏，不能用 `sessions(now)` 判断。
+    #[cfg(any(target_os = "macos", test))]
+    fn take_standby_wake(&mut self) -> bool {
+        self.standby_asleep.take() == Some(true)
+            && self.ready
+            && !self.stopping
+            && self.sessions.is_empty()
     }
 
     #[cfg(windows)]
@@ -669,16 +717,34 @@ impl Lease {
     }
 
     /// 为这个会话申请 / 释放无线扩展屏。管理线程改显示设置，会话独立地确认自己能采集到它
-    pub fn set_extension(&self, on: bool, size: Option<ExtensionResolution>) {
+    pub(super) fn set_extension(&self, on: bool, layout: Option<ExtensionLayout>) {
         let mut w = HUB.wants.lock().unwrap();
-        w.set_extension(self.session_id, on, size, Instant::now());
+        w.set_extension(self.session_id, on, layout, Instant::now());
         w.poke();
         // 共用已有屏、尺寸冲突或防窥时可能没有系统显示事件。
         displays_changed();
     }
 
-    pub fn extension_shared(&self) -> bool {
-        HUB.wants.lock().unwrap().extension_shared(self.session_id)
+    pub fn extension_details(&self) -> (bool, Option<ExtensionPosition>) {
+        let w = HUB.wants.lock().unwrap();
+        if !matches!(
+            w.extensions.get(&self.session_id),
+            Some(Extension::On | Extension::Starting(_))
+        ) {
+            return (false, None);
+        }
+        (
+            w.extension_shared(self.session_id),
+            w.extension_layout.map(|layout| layout.position),
+        )
+    }
+
+    pub fn position_extension(&self, position: ExtensionPosition) {
+        let mut w = HUB.wants.lock().unwrap();
+        if w.position_extension(self.session_id, position, Instant::now()) {
+            w.poke();
+            displays_changed();
+        }
     }
 
     pub fn orient_extension(&self, landscape: bool) -> Option<ExtensionResolution> {
@@ -778,6 +844,9 @@ pub fn set_ready(on: bool) {
         return;
     }
     w.ready = on;
+    if !on {
+        w.standby_asleep = None;
+    }
     if on && !w.running && crate::host::macos::lid_state().is_some() && mac::usable() {
         w.running = true;
         w.stopping = false;
@@ -895,6 +964,36 @@ fn sessions() -> std::collections::HashMap<u64, bool> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn wakes_only_a_sleeping_standby_mirror_once_per_close() {
+        let mut w = Wanted {
+            ready: true,
+            ..Default::default()
+        };
+        assert!(!w.take_standby_wake(), "没有预备镜像");
+        w.standby_asleep = Some(false);
+        assert!(!w.take_standby_wake(), "亮着合盖");
+        assert_eq!(w.standby_asleep, None);
+        w.standby_asleep = Some(true);
+        assert!(w.take_standby_wake());
+        assert!(!w.take_standby_wake(), "重复通知、管理线程兜底不能再叫一次");
+
+        w.sessions.insert(1);
+        w.standby_asleep = Some(true);
+        assert!(!w.take_standby_wake(), "会话自己负责唤醒");
+        w.leave(1, Instant::now());
+        assert!(!w.take_standby_wake(), "断开后不能重用上次合盖的状态");
+        w.standby_asleep = Some(true);
+        assert!(w.take_standby_wake(), "重新开盖又熄屏，正在等重连");
+        w.ready = false;
+        w.standby_asleep = Some(true);
+        assert!(!w.take_standby_wake());
+        w.ready = true;
+        w.stopping = true;
+        w.standby_asleep = Some(true);
+        assert!(!w.take_standby_wake());
+    }
+
     /// 只模拟管理线程的状态，测试不能真的关屏、挡住键盘鼠标。
     #[cfg(any(windows, target_os = "macos"))]
     fn desktop(policy: PrivacyPolicy) -> Wanted {
@@ -943,6 +1042,21 @@ mod tests {
         assert_eq!(w.capture(t), Capture::Other);
         assert!(w.sessions(t));
         assert!(!w.sessions(t + SESSION_LINGER));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn manual_policy_accepts_an_initial_request_without_displacing_an_extension() {
+        let now = Instant::now();
+        let mut w = desktop(PrivacyPolicy::Manual);
+        w.start_privacy(1, true, true, now);
+        assert_eq!(privacy_status(&w, now).state, PrivacyState::Starting);
+        w.set_privacy(1, false, now);
+        w.set_extension(1, true, None, now);
+        w.start_privacy(2, false, true, now);
+        assert_eq!(privacy_status(&w, now).state, PrivacyState::Failed);
+        assert_eq!(w.extension(1, true, now), ExtensionState::On);
+        assert!(!w.privacy(now));
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -1130,8 +1244,15 @@ mod tests {
         assert_eq!(w.extension(2, true, now + APPEAR_WAIT), ExtensionState::On);
     }
 
+    fn layout(width: u32, height: u32, position: ExtensionPosition) -> ExtensionLayout {
+        ExtensionLayout {
+            size: ExtensionResolution { width, height },
+            position,
+        }
+    }
+
     #[test]
-    fn shared_extension_keeps_its_resolution_until_released() {
+    fn shared_extension_keeps_its_layout_until_released() {
         let mut w = Wanted {
             running: true,
             usable: true,
@@ -1139,24 +1260,53 @@ mod tests {
             ..Wanted::default()
         };
         let now = Instant::now();
-        let portrait = Some(ExtensionResolution {
-            width: 1080,
-            height: 1920,
-        });
-        let wide = Some(ExtensionResolution {
-            width: 2560,
-            height: 1440,
-        });
-        w.set_extension(1, true, portrait, now);
-        w.set_extension(2, true, wide, now);
-        assert_eq!(w.extension_size, portrait);
+        let portrait = layout(1080, 1920, ExtensionPosition::Left);
+        let wide = layout(2560, 1440, ExtensionPosition::Right);
+        w.set_extension(1, true, Some(portrait), now);
+        w.placed(portrait);
+        w.set_extension(2, true, Some(wide), now);
+        assert_eq!(w.extension_layout, Some(portrait));
         assert_eq!(w.extension(2, true, now), ExtensionState::Failed);
-        w.set_extension(2, true, portrait, now);
+        w.set_extension(
+            2,
+            true,
+            Some(layout(1080, 1920, ExtensionPosition::Below)),
+            now,
+        );
         assert_eq!(w.extension(2, true, now), ExtensionState::On);
+        assert!(!w.position_extension(2, ExtensionPosition::Above, now));
+        assert_eq!(w.extension_layout, Some(portrait));
         w.set_extension(1, false, None, now);
         w.set_extension(2, false, None, now);
-        w.set_extension(1, true, wide, now);
-        assert_eq!(w.extension_size, wide);
+        w.set_extension(1, true, Some(wide), now);
+        assert_eq!(w.extension_layout, Some(wide));
+    }
+
+    #[test]
+    fn position_waits_for_the_manager_and_works_on_a_square_display() {
+        let mut w = Wanted {
+            running: true,
+            usable: true,
+            sessions: HashSet::from([1]),
+            ..Wanted::default()
+        };
+        let now = Instant::now();
+        let square = layout(900, 900, ExtensionPosition::Right);
+        w.set_extension(1, true, Some(square), now);
+        assert_eq!(w.extension(1, true, now), ExtensionState::Starting);
+        assert!(!w.position_extension(1, ExtensionPosition::Above, now));
+        w.placed(square);
+        assert_eq!(w.extension(1, true, now), ExtensionState::On);
+        assert!(!w.position_extension(2, ExtensionPosition::Above, now));
+        assert!(!w.position_extension(1, ExtensionPosition::Right, now));
+        assert_eq!(w.orient_extension(1, true, now), None);
+        assert!(w.position_extension(1, ExtensionPosition::Above, now));
+        w.placed(square);
+        assert_eq!(w.extension(1, true, now), ExtensionState::Starting);
+        w.placed(layout(900, 900, ExtensionPosition::Above));
+        assert_eq!(w.extension(1, true, now), ExtensionState::On);
+        w.on = true;
+        assert!(!w.position_extension(1, ExtensionPosition::Below, now));
     }
 
     #[test]
@@ -1168,28 +1318,25 @@ mod tests {
             ..Wanted::default()
         };
         let now = Instant::now();
-        let portrait = Some(ExtensionResolution {
-            width: 1080,
-            height: 2400,
-        });
-        let landscape = Some(ExtensionResolution {
-            width: 2400,
-            height: 1080,
-        });
-        w.set_extension(1, true, portrait, now);
+        let portrait = layout(1080, 2400, ExtensionPosition::Above);
+        let landscape = layout(2400, 1080, ExtensionPosition::Above);
+        w.set_extension(1, true, Some(portrait), now);
         assert_eq!(w.orient_extension(1, true, now), None);
+        w.placed(portrait);
         assert_eq!(w.extension(1, true, now), ExtensionState::On);
         assert_eq!(w.orient_extension(2, true, now), None);
         assert_eq!(w.orient_extension(1, false, now), None);
-        w.set_extension(2, true, portrait, now);
+        w.set_extension(2, true, Some(portrait), now);
         assert_eq!(w.orient_extension(1, true, now), None);
-        assert_eq!(w.extension_size, portrait);
+        assert_eq!(w.extension_layout, Some(portrait));
         w.leave(2, now);
-        assert_eq!(w.orient_extension(1, true, now), landscape);
+        assert_eq!(w.orient_extension(1, true, now), Some(landscape.size));
         assert_eq!(w.extension(1, false, now), ExtensionState::Starting);
         assert_eq!(w.orient_extension(1, false, now), None);
+        w.placed(landscape);
         assert_eq!(w.extension(1, true, now), ExtensionState::On);
-        assert_eq!(w.orient_extension(1, false, now), portrait);
+        assert_eq!(w.orient_extension(1, false, now), Some(portrait.size));
+        w.placed(portrait);
         assert_eq!(w.extension(1, true, now), ExtensionState::On);
         w.on = true;
         assert_eq!(w.orient_extension(1, true, now), None);

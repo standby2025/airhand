@@ -10,6 +10,7 @@ import app.airhand.android.core.ClipFiles
 import app.airhand.android.core.Codec
 import app.airhand.android.core.DecoderStats
 import app.airhand.android.core.DisplayInfo
+import app.airhand.android.core.ExtensionPosition
 import app.airhand.android.core.ExtensionState
 import app.airhand.android.core.ExtensionResolution
 import app.airhand.android.core.EncoderInfo
@@ -120,8 +121,10 @@ class RemoteSession(
         val state: ExtensionState? = null,
         val supported: Boolean = false,
         val shared: Boolean = false,
+        val positionSupported: Boolean = false,
     ) {
         val canRotate get() = supported && !shared && state == ExtensionState.ON
+        val canMove get() = positionSupported && !shared && state == ExtensionState.ON
     }
     val extensionDisplay = MutableStateFlow(extension?.let { ExtensionDisplay(it) })
     data class VirtualDisplay(
@@ -147,7 +150,7 @@ class RemoteSession(
     val audioOn = MutableStateFlow(app.settings.value.audio)
     data class HostMute(val on: Boolean, val failed: Boolean)
     val hostMute = MutableStateFlow<HostMute?>(null)
-    @Volatile private var hostMuteWanted = false
+    @Volatile private var hostMuteWanted = initialMode == Mode.CONTROL && saved?.autoHostMute == true
     val avSyncOn = MutableStateFlow(app.settings.value.avSync)
 
     /** 锁定鼠标：鼠标一直只发移动了多少、不发位置（被控端隐藏光标时会自动这样，这是手动打开的） */
@@ -173,9 +176,10 @@ class RemoteSession(
     /** 没能打开防窥的原因（英文技术信息，对方给的） */
     val privacyDetail = MutableStateFlow<String?>(null)
 
-    /** 要防窥模式（开关）：重连时在连接选项里带上，对方就一直保持着。跟着对方说的状态变 */
+    /** 新建桌面时读一次偏好。之后跟随对方报告的状态，临时关闭后重连不会重新打开。 */
     @Volatile
-    private var privacyWanted = false
+    private var privacyWanted = initialMode == Mode.CONTROL && saved?.autoPrivacy == true
+    val privacyDeclined = MutableStateFlow(false)
 
     /**
      * 对方能不能接这里的手柄（Hello 之后对方会说，见 [Gamepads]）。对方不能接（手机、旧版本）、还没说、重连的间隙里为 null：
@@ -489,8 +493,8 @@ class RemoteSession(
             val kind = Media.kind(b)
             if (kind == Media.VIDEO) {
                 val v = Media.video(b)
-                if (v == null) {
-                    // 未知格式也要确认，否则会堵住对方的在途窗口。数组没交出去，可以继续用。
+                if (v == null || v.codec !in Codec.ANDROID) {
+                    // 未知或 Android 不支持的格式也要确认，否则会堵住对方的在途窗口。数组没交出去，可以继续用。
                     ack(Media.seq(b))
                     continue
                 }
@@ -646,10 +650,14 @@ class RemoteSession(
             "extension" -> {
                 val state = ExtensionState.fromWire(e.optStringOrNull("state"))
                 val wide = e.opt("landscape") as? Boolean
+                val position = ExtensionPosition.fromWire(e.optStringOrNull("position"))
                 extensionDisplay.update { old ->
                     old?.let {
                         val size = if (wide == null) it.size else it.size.oriented(wide)
-                        ExtensionDisplay(size, state, wide != null, e.optBoolean("shared"))
+                        ExtensionDisplay(
+                            if (state == ExtensionState.ON && position != null) size.copy(position = position) else size,
+                            state, supported = wide != null, shared = e.optBoolean("shared"), positionSupported = position != null,
+                        )
                     }
                 }
             }
@@ -663,6 +671,7 @@ class RemoteSession(
             "privacy" -> {
                 if (mode != Mode.CONTROL) return
                 val s = PrivacyState.fromWire(e.optStringOrNull("state"))
+                privacyDeclined.value = privacyState.value == null && privacyWanted && !s.active
                 // 开关跟着对方说的变：别的控制端打开 / 关掉了、没能打开，都以对方的为准
                 privacyWanted = s.active
                 privacyDetail.value = e.optStringOrNull("detail")
@@ -700,6 +709,7 @@ class RemoteSession(
     /** 新的会话、会话断了：对方还没说它的防窥模式（不显示开关）。要不要开着（[privacyWanted]）留着，重连时告诉对方 */
     private fun resetPrivacy() {
         virtualDisplay.value = null
+        privacyDeclined.value = false
         privacyState.value = null
         privacyDetail.value = null
     }
@@ -862,6 +872,12 @@ class RemoteSession(
         val display = extensionDisplay.value ?: return
         if (_phase.value != Phase.Live || !display.canRotate || display.size.landscape == landscape) return
         command { Commands.orientExtension(it, landscape) }
+    }
+
+    fun positionExtension(position: ExtensionPosition) {
+        val display = extensionDisplay.value ?: return
+        if (_phase.value != Phase.Live || !display.canMove || display.size.position == position) return
+        command { Commands.positionExtension(it, position) }
     }
 
     fun selectDisplay(index: Int) {

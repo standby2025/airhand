@@ -4,6 +4,87 @@ import XCTest
 @testable import Airhand
 
 final class SessionTests: XCTestCase {
+    @MainActor
+    func testTapsNearLineHitLocalViewNotRemoteCanvas() {
+        let canvas = SessionCanvas(frame: CGRect(x: 0, y: 0, width: 874, height: 402))
+        let edge = MenuEdgeLine()
+        canvas.addSubview(edge)
+        edge.layoutIn(canvas.bounds.insetBy(dx: 60, dy: 0))
+        let y = edge.frame.midY
+        for distance: CGFloat in [1, 55, 65, 90] {
+            let point = CGPoint(x: edge.right ? canvas.bounds.width - distance : distance, y: y)
+            XCTAssertTrue(canvas.hitTest(point, with: nil) === edge)
+        }
+        XCTAssertTrue(canvas.hitTest(CGPoint(x: 437, y: y), with: nil) === canvas)
+        var opened = false
+        edge.onOpen = { opened = true }
+        XCTAssertTrue(edge.accessibilityActivate())
+        XCTAssertTrue(opened)
+    }
+
+    @MainActor
+    func testPhoneNavigationKeysReflectSupportedActions() {
+        XCTAssertEqual(NavKeysBar.supported([.recents, .notifications, .back]), [.back, .recents])
+        XCTAssertEqual(NavKeysBar.supported([.volumeUp]), [])
+    }
+
+    func testEdgeKeyboardIsOptInAndSaved() throws {
+        var settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        XCTAssertFalse(settings.doubleTapKeyboard)
+        settings.doubleTapKeyboard = true
+        let saved = try JSONEncoder().encode(settings)
+        XCTAssertTrue(try JSONDecoder().decode(AppSettings.self, from: saved).doubleTapKeyboard)
+    }
+
+    func testCodeModeDoesNotChangeSavedDeviceAction() throws {
+        let computer = SavedDevice(code: "123456", name: "Desk", hostOs: "Windows 11")
+        let tablet = SavedDevice(code: "345678", name: "Tablet", hostOs: "iPadOS 18")
+        var settings = AppSettings()
+        for mode in ConnectMode.allCases {
+            settings.codeMode = mode
+            settings = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+            XCTAssertEqual(settings.codeMode, mode)
+            XCTAssertEqual(settings.preferViewOnly, mode == .viewOnly)
+            XCTAssertEqual(settings.preferTerminal, mode == .terminal)
+            XCTAssertEqual(settings.preferExtension, mode == .extend)
+            XCTAssertEqual(computer.defaultMode, .control)
+            XCTAssertEqual(tablet.defaultMode, .viewOnly)
+        }
+        for key in ConnectMode.allCases.map(\.rawValue) + ["control_hint", "extension_short", "menu_more"] {
+            XCTAssertNotNil(L.zhTable[key], key)
+            XCTAssertNotNil(L.enTable[key], key)
+        }
+    }
+
+    func testAutoPrivacyIsOptInForExistingDevices() throws {
+        let original = SavedDevice(code: "482913", name: "Mac", hostOs: "macOS")
+        let data = try JSONEncoder().encode(original)
+        var device = try JSONDecoder().decode(SavedDevice.self, from: data)
+        XCTAssertNil(device.autoPrivacy)
+        device.autoPrivacy = true
+        let saved = try JSONEncoder().encode(device)
+        XCTAssertEqual(try JSONDecoder().decode(SavedDevice.self, from: saved), device)
+    }
+
+    func testAutoHostMuteIsOptInAndIndependentOfPrivacy() throws {
+        let original = SavedDevice(code: "482913", name: "Mac", autoPrivacy: true)
+        var device = try JSONDecoder().decode(SavedDevice.self, from: JSONEncoder().encode(original))
+        XCTAssertNil(device.autoHostMute)
+        device.autoPrivacy = false
+        device.autoHostMute = true
+        let saved = try JSONEncoder().encode(device)
+        XCTAssertEqual(try JSONDecoder().decode(SavedDevice.self, from: saved), device)
+    }
+
+    func testMenuIsLocalized() {
+        let keys = SessionTab.allCases.map(\.rawValue) + ["menu_open", "menu_swap_edge", "menu_pointer", "menu_audio",
+            "tips_menu", "double_tap_keyboard", "double_tap_keyboard_desc", "g_menu_keyboard"]
+        for key in keys {
+            XCTAssertFalse(L.zhTable[key]?.isEmpty ?? true, key)
+            XCTAssertFalse(L.enTable[key]?.isEmpty ?? true, key)
+        }
+    }
+
     func testSafetyCodeHelpIsLocalized() {
         XCTAssertTrue(L.t("session_safety", "012-345").contains("012-345"))
         for key in ["safety_title", "safety_intro", "safety_peer", "safety_read_peer", "safety_encrypted",

@@ -2,8 +2,8 @@
 // 音画同步的推迟队列、绘制到 OffscreenCanvas。
 // 连接、重连和编码格式的协商在主线程的 RemoteSession 里。
 //
-// 平时 canvas 和画面一样大，由浏览器缩放到显示的大小；打开画面增强时 canvas 就是显示的大小，
-// 在显卡上放大、锐化之后画上去（见 enhance.ts）。最后一帧留着：显示区域变了、开关增强时画面静止也能马上重画。
+// 本地缩小或开启画面增强时，按显示大小在显卡上重采样、按需锐化（见 enhance.ts）。
+// 最后一帧留着：显示区域变了、开关增强时画面静止也能马上重画。
 import type { Codec } from "./api";
 import type { AvSync } from "./avsync";
 import { annexBToAvc, avcC, codecString, h264NeedsAvc, markH264NeedsAvc } from "./codec.ts";
@@ -53,6 +53,8 @@ interface VideoOptions {
   recovered(): void;
   /** 画面的大小（像素）变了 */
   resized(w: number, h: number): void;
+  /** 一帧解码完成（不包括布局变化导致的重画） */
+  presented?(): void;
   /** 增强（默认用 enhance.ts 的；测试里换掉）：返回画好的 canvas，null 时照原来的方法画 */
   enhance?: (frame: DecodedFrame, w: number, h: number, level: EnhanceLevel) => OffscreenCanvas | null;
   /** HTTP（无 WebCodecs VideoDecoder）时委托给主线程 MSE 解码 */
@@ -60,6 +62,7 @@ interface VideoOptions {
 }
 const MAX_QUEUED = 120;
 const MAX_BYTES = 32 * 1024 * 1024;
+const OUTPUT_TIMEOUT_MS = 2_000;
 export class VideoPlayer {
   decodeAvg = 0;
   private options: VideoOptions;
@@ -68,15 +71,15 @@ export class VideoPlayer {
   private codec: Codec = "h264";
   private avc = false;
   private waitKey = true;
-  private chunks = 0;
   private decoded = 0;
-  private configuredAt = 0;
+  private outputTimer: ReturnType<typeof setTimeout> | undefined;
   private pending = new Map<number, number>();
   private queue: PendingVideo[] = [];
   private queuedBytes = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   /** 最后画的一帧（重画用） */
   private last: DecodedFrame | null = null;
+  private presented = false;
   private extGen = 0;
   private lastSps: Uint8Array | undefined;
   private lastPps: Uint8Array | undefined;
@@ -90,17 +93,31 @@ export class VideoPlayer {
 
   constructor(options: VideoOptions) { this.options = options; }
 
-  reset() {
+  /** 借用到下一帧为止，不要 close。 */
+  get latest(): VideoFrame | null {
+    return this.presented && typeof VideoFrame !== "undefined" && this.last instanceof VideoFrame ? this.last : null;
+  }
+
+  private closeDecoder() {
     const decoder = this.decoder;
     this.decoder = null; // reject any late callback from the old decoder
     if (decoder && decoder.state !== "closed") decoder.close();
     this.extGen++;
     if (this.useExternal) this.options.external!.reset();
+    clearTimeout(this.outputTimer);
+    this.outputTimer = undefined;
+    this.pending.clear();
+    this.decoded = 0;
+  }
+
+  reset() {
+    // 旧帧只允许在原画布上重画；重新绑定后的 USB 输出必须等本次连接自己的首帧。
+    this.presented = false;
+    this.closeDecoder();
     this.configKey = "";
     this.lastSps = undefined;
     this.lastPps = undefined;
     this.waitKey = true;
-    this.pending.clear();
     clearTimeout(this.timer);
     this.timer = undefined;
     this.queue = [];
@@ -116,15 +133,17 @@ export class VideoPlayer {
     this.reset();
     this.last?.close();
     this.last = null;
+    // 原生播放器退出后复用原 canvas，期间码流的尺寸可能已经变过。
+    this.frameW = this.frameH = this.decodeAvg = 0;
   }
 
   /**
-   * 画面怎么显示：显示区域 `area`（设备像素；null = 1:1 显示）、增强的强度（off = 不增强，由浏览器缩放）。
+   * 画面怎么显示：显示区域 `area`（设备像素；null = 按原尺寸绘制）、增强的强度（off = 不锐化）。
    * 变了就用最后一帧马上重画（画面静止时被控端不再发新的帧）
    */
   setLayout(area: Area | null, level: EnhanceLevel) {
-    if (this.level === level && this.area?.w === area?.w && this.area?.h === area?.h) return;
-    this.area = area ? { w: area.w, h: area.h } : null;
+    if (this.level === level && this.area?.w === area?.w && this.area?.h === area?.h && this.area?.fixed === area?.fixed) return;
+    this.area = area ? { ...area } : null;
     this.level = level;
     if (this.last) this.render(this.last);
   }
@@ -181,6 +200,29 @@ export class VideoPlayer {
     this.options.requestKeyframe();
   }
 
+  private decoderFailed() {
+    if (this.decoded === 0) this.unsupported(this.codec);
+    else { this.reset(); this.options.requestKeyframe(); }
+  }
+
+  /**
+   * decodeQueueSize 降到 0 只说明解码器接收了输入，不保证输出。每一路独立看进度，
+   * 不能靠下一帧触发检查（静止后可能不再来帧），也不能把没有新输入的静止画面当作卡住。
+   */
+  private watchOutput() {
+    if (this.outputTimer !== undefined) return;
+    const before = this.decoded;
+    this.outputTimer = setTimeout(() => {
+      this.outputTimer = undefined;
+      if (!this.pending.size) return;
+      if (this.decoded !== before) { this.watchOutput(); return; }
+      console.warn("video decoder stopped producing frames", this.codec, this.decoded);
+      // 一开始只有少量输入，解码器可能还在缓冲。先补关键帧，仍等至少 10 帧才判定格式不支持。
+      if (this.decoded === 0 && this.pending.size < 10) { this.options.requestKeyframe(); return; }
+      this.decoderFailed();
+    }, OUTPUT_TIMEOUT_MS);
+  }
+
   private decode(v: PendingVideo) {
     if (this.useExternal) {
       this.decodeExternal(v);
@@ -206,15 +248,13 @@ export class VideoPlayer {
       return;
     }
     const decoder = this.decoder!;
-    if (this.decoded === 0 && this.chunks >= 10 && performance.now() - this.configuredAt > 2000) {
-      this.unsupported(this.codec);
-      return;
-    }
     if (decoder.decodeQueueSize > 8) { this.reset(); this.options.requestKeyframe(); return; }
     if (this.avc && !v.key) data = annexBToAvc(data).data;
-    this.chunks++;
     const timestamp = v.seq * 1000;
+    // 没有输出时也要限制计时样本的数量，始终保留最新一次提交。
+    if (this.pending.size >= 32) this.pending.delete(this.pending.keys().next().value!);
     this.pending.set(timestamp, performance.now());
+    this.watchOutput();
     try {
       decoder.decode(new EncodedVideoChunk({ type: v.key ? "key" : "delta", timestamp, data }));
     } catch {
@@ -224,32 +264,33 @@ export class VideoPlayer {
   }
 
   private configure(kind: Codec, codec: string, width: number, height: number, key: string, description?: Uint8Array): boolean {
-    const old = this.decoder;
-    this.decoder = null;
-    if (old && old.state !== "closed") old.close();
-    this.pending.clear();
+    this.closeDecoder();
     this.codec = kind;
     this.avc = description !== undefined;
-    this.chunks = this.decoded = 0;
-    this.configuredAt = performance.now();
     let decoder: VideoDecoder | null = null;
     try {
       decoder = new VideoDecoder({
         output: (frame) => {
           if (this.decoder !== decoder) { frame.close(); return; }
+          // 某些实现能接收 High 码流，却只输出降采样后的画面。不要把它显示成真彩。
+          if (kind === "av1High" && (frame.format === "NV12" || frame.format?.startsWith("I42"))) {
+            frame.close();
+            this.unsupported(kind);
+            return;
+          }
           if (this.decoded++ === 0) this.options.recovered();
           this.draw(frame, frame.timestamp);
         },
         error: (e) => {
           console.warn("video decoder error", e);
           if (this.decoder !== decoder) return;
-          if (this.decoded === 0) this.unsupported(kind);
-          else { this.reset(); this.options.requestKeyframe(); }
+          this.decoderFailed();
         },
       });
       this.decoder = decoder;
       decoder.configure({ codec, codedWidth: width, codedHeight: height, optimizeForLatency: true,
-        hardwareAcceleration: "no-preference", ...(description ? { description } : {}) });
+        hardwareAcceleration: kind === "av1High" ? "prefer-software" : "no-preference",
+        ...(description ? { description } : {}) });
       this.configKey = key;
       this.waitKey = false;
       return true;
@@ -343,7 +384,11 @@ export class VideoPlayer {
   private draw(frame: DecodedFrame, timestamp: number) {
     const t0 = this.pending.get(timestamp);
     if (t0 !== undefined) {
-      this.pending.delete(timestamp);
+      // 更早的输入即使被解码器跳过也不用再等，按提交顺序清理（序号会回绕）。
+      for (const stamp of this.pending.keys()) {
+        this.pending.delete(stamp);
+        if (stamp === timestamp) break;
+      }
       const ms = performance.now() - t0;
       this.decodeAvg = this.decodeAvg === 0 ? ms : this.decodeAvg * 0.9 + ms * 0.1;
     }
@@ -357,6 +402,8 @@ export class VideoPlayer {
     this.last?.close();
     this.last = frame;
     this.render(frame);
+    this.presented = true;
+    this.options.presented?.();
   }
 
   private render(frame: DecodedFrame) {

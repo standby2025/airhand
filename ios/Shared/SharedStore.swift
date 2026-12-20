@@ -77,6 +77,7 @@ struct AppSettings: Codable, Equatable {
     var avSync: Bool = false
     var navKeys: Bool = true
     var localCursor: Bool = true
+    var doubleTapKeyboard: Bool = false
     var tipsShown: Bool = false
     /// 更新通道：stable（默认）/ prerelease（见 Updater.swift 的 UpdateChannel）
     var updateChannel: String = "stable"
@@ -84,7 +85,7 @@ struct AppSettings: Codable, Equatable {
     var checkUpdates: Bool = true
     /// 远程终端的字号（终端页面的 CSS 像素，8...28）：双指缩放、菜单里改，所有终端共用
     var terminalFont: Int = 13
-    /// 首页输满控制码时沿用最近一次的连接方式。点设备名时也沿用仅观看。
+    /// 仅用于首页输入、粘贴控制码的连接偏好。保留旧版的三个 JSON 字段。
     var preferTerminal: Bool = false
     var preferViewOnly: Bool = false
     var preferExtension: Bool = false
@@ -109,6 +110,7 @@ struct AppSettings: Codable, Equatable {
         avSync = (try? c.decode(Bool.self, forKey: .avSync)) ?? d.avSync
         navKeys = (try? c.decode(Bool.self, forKey: .navKeys)) ?? d.navKeys
         localCursor = (try? c.decode(Bool.self, forKey: .localCursor)) ?? d.localCursor
+        doubleTapKeyboard = (try? c.decode(Bool.self, forKey: .doubleTapKeyboard)) ?? d.doubleTapKeyboard
         tipsShown = (try? c.decode(Bool.self, forKey: .tipsShown)) ?? d.tipsShown
         updateChannel = (try? c.decode(String.self, forKey: .updateChannel)).flatMap { ["stable", "prerelease"].contains($0) ? $0 : nil } ?? d.updateChannel
         checkUpdates = (try? c.decode(Bool.self, forKey: .checkUpdates)) ?? d.checkUpdates

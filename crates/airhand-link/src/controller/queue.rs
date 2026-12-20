@@ -43,13 +43,15 @@ enum Kind {
     Delta,
     /// 只有第几个手柄、按着哪些按钮的状态：按钮一样的只留最后一个（只是摇杆、扳机动了）
     Pad(u8, u16),
+    /// 可靠的整笔标注，只有收回控制权时才丢弃。
+    Annotation,
     /// 不是输入的命令（切换显示器、请求关键帧、剪贴板……）：不会过时，不丢
     Command,
 }
 
 impl Kind {
     fn is_input(self) -> bool {
-        self != Kind::Command
+        !matches!(self, Kind::Command | Kind::Annotation)
     }
 }
 
@@ -251,7 +253,7 @@ impl Sender {
         let on = on || (self.view_only() && !requested);
         self.0.view_only.store(on, Ordering::Relaxed);
         if on {
-            m.retain(|i| !i.meta.kind.is_input());
+            m.retain(|i| i.meta.kind == Kind::Command);
             *self.0.pads.lock().unwrap() = Pads::default();
         }
         on
@@ -365,7 +367,12 @@ impl Sender {
         if m.closed {
             return Err(Problem::SessionEnded);
         }
-        if self.view_only() && matches!(msg, ControllerMsg::Input { .. }) {
+        if self.view_only()
+            && matches!(
+                msg,
+                ControllerMsg::Input { .. } | ControllerMsg::Annotate { .. }
+            )
+        {
             return Ok(());
         }
         if let ControllerMsg::ViewOnly { on } = msg {
@@ -382,6 +389,7 @@ impl Sender {
                 [InputEvent::Gamepad { pad, buttons, .. }] => (Kind::Pad(pad, buttons), (0, 0), *t),
                 _ => (Kind::Input, (0, 0), *t),
             },
+            ControllerMsg::Annotate { .. } => (Kind::Annotation, (0, 0), 0),
             _ => (Kind::Command, (0, 0), 0),
         };
         let removed = match msg {
@@ -519,6 +527,7 @@ mod tests {
                 InputEvent::Key {
                     code: "ShiftLeft".into(),
                     down: true,
+                    caps_lock: Some(false),
                 },
                 InputEvent::Text { text: text.clone() },
                 InputEvent::ReleaseAll,
@@ -552,7 +561,8 @@ mod tests {
             [
                 InputEvent::Key {
                     code: "ShiftLeft".into(),
-                    down: true
+                    down: true,
+                    caps_lock: Some(false),
                 },
                 InputEvent::ReleaseAll
             ]
@@ -766,6 +776,7 @@ mod tests {
         tx.send(input(vec![InputEvent::Key {
             code: "KeyA".into(),
             down: true,
+            caps_lock: None,
         }]))
         .unwrap();
         drop_input(&mut tx.0.mail.lock(), &tx.0.pads);
@@ -807,9 +818,15 @@ mod tests {
     #[test]
     fn view_only_clears_pending_input_and_held_gamepads_but_keeps_media() {
         let (tx, _rx) = channel();
+        let mark = ControllerMsg::Annotate {
+            generation: 1,
+            action: airhand_proto::session::Annotation::Undo,
+        };
         tx.send(input(vec![gamepad(0, 1, 0)])).unwrap();
+        tx.send(mark.clone()).unwrap();
         tx.send(ControllerMsg::Audio { enabled: true }).unwrap();
         tx.set_view_only(true);
+        tx.send(mark).unwrap();
         tx.send(input(vec![gamepad(1, 2, 0)])).unwrap();
         assert!(tx.set_view_only(false), "unsolicited grant");
         tx.refresh_pads().unwrap();
@@ -857,6 +874,7 @@ mod tests {
             input(vec![InputEvent::Key {
                 code: "KeyA".into(),
                 down,
+                caps_lock: None,
             }])
         };
         tx.send(key(true)).unwrap();
@@ -909,6 +927,7 @@ mod tests {
             tx.send(input(vec![InputEvent::Key {
                 code: "KeyA".into(),
                 down: i % 2 == 0,
+                caps_lock: None,
             }]))
             .unwrap();
         }

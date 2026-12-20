@@ -1,7 +1,7 @@
 appname=cloud.skyp.airhand
-version=0.4.7
+version=0.5.4
 display_name=Airhand
-desc=Airhand 远程桌面网页控制台与本机 QUIC 中转服务器（基于上游 sqlpxc/airhand v0.4.7 官方预编译产物独立打包）。默认使用 TCP 4433（HTTP/HTTPS）与 UDP 4433（中转）。注意：浏览器直连远程控制需要 HTTPS（WebCodecs）。
+desc=Airhand 远程桌面网页控制台与本机 QUIC 中转服务器（基于上游 sqlpxc/airhand v0.5.4 官方预编译产物独立打包）。默认使用 TCP 4433（HTTP/HTTPS）与 UDP 4433（中转）。注意：浏览器直连远程控制需要 HTTPS（WebCodecs）。
 platform=x86
 source=thirdparty
 maintainer=Airhand Contributors
@@ -15,4 +15,4 @@ service_port=${wizard_web_port}
 checkport=true
 ctl_stop=true
 disable_authorization_path=true
-changelog=基于上游 sqlpxc/airhand v0.4.7 官方预编译产物独立打包（x86）：airhand-server 取自 GitHub Release（经 SHA256SUMS 校验），airhand-web 与前端控制台取自 ghcr.io/sqlpxc/airhand-web。
+changelog=基于上游 sqlpxc/airhand v0.5.4 官方预编译产物独立打包（x86）：airhand-server 取自 GitHub Release（经 SHA256SUMS 校验），airhand-web 与前端控制台取自 ghcr.io/sqlpxc/airhand-web。

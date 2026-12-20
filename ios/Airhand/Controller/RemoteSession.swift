@@ -62,6 +62,7 @@ final class RemoteSession {
     private(set) var virtualDisplay: VirtualDisplayStatus?
     private(set) var extensionSize: ExtensionResolution?
     private(set) var extensionRotatable = false
+    private(set) var extensionPositionSupported = false
     private(set) var extensionShared = false
     private(set) var encoder: EncoderInfo?
     private(set) var stats: Stats?
@@ -181,6 +182,11 @@ final class RemoteSession {
             guard let self, !self.viewOnly else { return }
             self.command { Commands.input($0, events) }
         }
+        // 只在新建会话时读偏好。重连沿用这次连接的实际开关。
+        if !viewOnly && extensionSize == nil {
+            privacyWanted = saved?.autoPrivacy == true
+            hostMuteWanted = saved?.autoHostMute == true
+        }
     }
 
     func start() {
@@ -266,6 +272,7 @@ final class RemoteSession {
                     self.extensionState = nil
                     self.virtualDisplay = nil
                     self.extensionRotatable = false
+                    self.extensionPositionSupported = false
                     self.extensionShared = false
                     self.privacyDetail = nil
                 }
@@ -535,12 +542,16 @@ final class RemoteSession {
             let state = ExtensionState.fromWire(e.str("state"))
             let wide = e["landscape"] as? Bool
             let shared = e.bool("shared")
+            let position = e.str("position").flatMap(ExtensionPosition.init(rawValue:))
             main {
-                guard let size = self.extensionSize else { return }
+                guard var size = self.extensionSize else { return }
                 self.extensionState = state
                 self.extensionShared = shared
                 self.extensionRotatable = wide != nil && !shared
-                if let wide { self.extensionSize = size.oriented(wide) }
+                self.extensionPositionSupported = position != nil
+                if let wide { size = size.oriented(wide) }
+                if state == .on, let position { size.position = position }
+                self.extensionSize = size
             }
         case "hostMute":
             let on = e.bool("on"), failed = e.bool("failed")
@@ -559,15 +570,18 @@ final class RemoteSession {
                 guard !self.viewOnly, self.extensionSize == nil else { return }
                 let was = self.privacyState
                 let previousDetail = self.privacyDetail
+                let requested = was == nil && self.privacyWanted
                 // 开关跟着对方说的变：别的控制端打开 / 关掉了、没能打开，都以对方的为准
                 self.privacyWanted = state.active
                 self.privacyState = state
                 self.privacyDetail = detail
                 if state == .screenOnly, was != state { self.app?.show(L.t("privacy_screen_only")) }
+                if requested, state == .notAllowed { self.app?.show(L.t("privacy_not_allowed")) }
+                if requested, state == .off { self.app?.show(L.t("privacy_not_started")) }
                 // 没能打开（Windows 换虚拟显示器要几秒，用户可能已经关了菜单）：提示一下
                 if state == .failed, was != .failed { self.app?.show(L.t("privacy_failed", detail ?? "—")) }
                 // 自动开启或重连时尝试过才带原因，单纯缺权限或驱动不打扰。
-                if state == .unavailable, detail != nil, was != state || previousDetail != detail {
+                if state == .unavailable, requested || detail != nil, was != state || previousDetail != detail {
                     self.app?.show(L.t(self.os == .mac ? "privacy_unavailable_mac" : "privacy_unavailable"))
                 }
             }
@@ -704,6 +718,12 @@ final class RemoteSession {
         guard extensionRotatable, extensionState == .on else { return }
         extensionSize?.follow = mode == .follow
         if mode != .follow { orientExtension(mode == .landscape) }
+    }
+
+    func setExtensionPosition(_ position: ExtensionPosition) {
+        guard phase == .live, extensionPositionSupported, !extensionShared, extensionState == .on,
+              let size = extensionSize, size.position != position else { return }
+        command { Commands.positionExtension($0, position) }
     }
 
     func configureVirtualDisplay(_ size: ExtensionResolution, scale: Int) {

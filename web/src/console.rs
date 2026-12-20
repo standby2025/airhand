@@ -151,6 +151,7 @@ async fn run(socket: WebSocket, app: Arc<App>, peer: SocketAddr, relay: Option<S
         report: None,
         clipboard: None,
         session: None,
+        video: None,
     };
     tokio::select! {
         r = console::serve(socket, setup) => match r {

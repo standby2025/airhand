@@ -154,9 +154,10 @@
 //!
 //! # 无线扩展屏
 //!
-//! 独立扩展屏会话在握手里指定分辨率，确认后再建屏，只有独立屏就绪才采集。支持的被控端在 Hello 后用
+//! 独立扩展屏会话在握手里指定分辨率和位置，确认后再建屏，只有独立屏就绪才采集。支持的被控端在 Hello 后用
 //! [`HostMsg::Extension`] 报告本会话的状态。报告了方向的独占扩展屏就绪后可用 [`ControllerMsg::OrientExtension`]
-//! 切换横竖屏，不改变长短边的像素数。旧控制端在普通桌面会话里用 [`ControllerMsg::Extend`]
+//! 切换横竖屏，不改变长短边的像素数。报告了位置时可用 [`ControllerMsg::PositionExtension`] 移到桌面的另一侧。
+//! 旧控制端在普通桌面会话里用 [`ControllerMsg::Extend`]
 //! 申请一块独立的桌面，开好后被控端自动切过去（照常发 [`HostMsg::Displays`]），把本机鼠标画进画面。
 //! 关闭时回到原来的视图，最后一个使用它的会话关闭或离开就撤屏。防窥优先，不能用扩展屏解除防窥。
 //!
@@ -297,9 +298,12 @@ pub enum HostMsg {
         /// 当前请求的方向，切换时随 starting 确认。旧版本、普通桌面和正方形屏幕省略。
         #[n(1)]
         landscape: Option<bool>,
-        /// 共用期间不能切换方向。
+        /// 共用期间不能切换方向或位置。
         #[cbor(n(2), skip_if = "is_false")]
         shared: bool,
+        /// 独立扩展屏的位置；省略表示不支持调整位置。
+        #[n(3)]
+        position: Option<crate::handshake::ExtensionPosition>,
     },
     /// 应用会话：选择时是可选窗口列表，选中后只报告该窗口。first_seq 是该窗口的首帧序号，
     /// 控制和视频通道独立到达，换窗口时不能把上一窗口的在途帧显示在新窗口里。
@@ -344,7 +348,39 @@ pub enum HostMsg {
         #[n(1)]
         locked: bool,
     },
+    /// 0 代的 Available 公布能力。只有收到本端请求那一代的 Streaming，控制端才送图。
+    #[n(26)]
+    Camera {
+        #[n(0)]
+        generation: u32,
+        #[n(1)]
+        state: CameraState,
+    },
+    /// 屏幕标注：非零是当前桌面布局的代号。切屏、权限变化时清除旧笔迹；0 撤回能力。
+    #[n(27)]
+    Annotation {
+        #[n(0)]
+        generation: u32,
+    },
 }
+
+open_enum! {
+    /// 反向摄像头。Ready 已插上但没有读者，Streaming 才有程序在读。
+    pub enum CameraState {
+        Unsupported = 0 => "unsupported",
+        Available = 1 => "available",
+        Ready = 2 => "ready",
+        Streaming = 3 => "streaming",
+        Busy = 4 => "busy",
+        NoDriver = 5 => "noDriver",
+        NoPermission = 6 => "noPermission",
+        Failed = 7 => "failed",
+    }
+}
+
+/// 反向 Video(0)：每条帧流的密文里是 `generation u32 LE | 一张 1280×720 的基线 JPEG`。
+/// 和正向屏幕不同方向的密钥、独立计数；只保留最新的完整帧。最大 512 KiB，不含代号。
+pub const MAX_CAMERA_JPEG: usize = 512 * 1024;
 
 /// 只改 Airhand 的虚拟屏。0 × 0 跟随主屏（独立扩展屏保留握手尺寸）。
 /// scale: 0 跟随主屏，1 Windows 推荐，其余为百分比；与串流画质无关。
@@ -419,6 +455,25 @@ pub struct AppWindow {
     pub width: u32,
     #[n(3)]
     pub height: u32,
+    /// 只在选中后提供。旧被控端没有此项，控制端只能在本地等比缩放。
+    #[n(4)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<AppFrame>,
+}
+
+/// 窗口自身的标题栏命中区域（相对于采集画面，物理像素），不暴露桌面位置或 HWND。
+#[derive(Encode, Decode, Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppFrame {
+    #[n(0)]
+    pub resizable: bool,
+    #[n(1)]
+    pub maximized: bool,
+    #[n(2)]
+    pub caption_height: u32,
+    /// 可拖动的水平区间 [left, right)，不包括标签页和窗口按钮。
+    #[n(3)]
+    pub drag: Vec<[u32; 2]>,
 }
 
 open_enum! {
@@ -607,6 +662,8 @@ impl HostMsg {
             | HostMsg::MediaPath { .. }
             | HostMsg::PathReport(_)
             | HostMsg::Mic { .. }
+            | HostMsg::Camera { .. }
+            | HostMsg::Annotation { .. }
             | HostMsg::Privacy { .. }
             | HostMsg::HostMute { .. }
             | HostMsg::ViewOnly { .. }
@@ -900,7 +957,7 @@ pub struct DisplayInfo {
 }
 
 open_enum! {
-    /// 视频编码格式。控制端统一使用 WebCodecs（GPU 硬件解码）。编号和媒体包头里的一样（见 [`crate::media`]）
+    /// 视频编码格式。编号和媒体包头里的一样（见 [`crate::media`]）
     #[derive(Default)]
     pub enum Codec {
         /// H.264 Annex-B：兼容性最好，支持软件编码兜底
@@ -908,8 +965,10 @@ open_enum! {
         H264 = 0 => "h264",
         /// H.265/HEVC Annex-B：同画质约节省 30~40% 带宽（需要硬件编码器）
         H265 = 1 => "h265",
-        /// AV1 OBU：同画质约节省 40~50% 带宽（需要较新的 GPU）
+        /// AV1 Main，8 位 4:2:0，OBU（需要较新的 GPU）
         AV1 = 2 => "av1",
+        /// AV1 High，8 位 4:4:4，OBU。单独协商，支持 Main 不代表能解 High；只在用户选择真彩时请求
+        AV1High = 3 => "av1High",
     }
 }
 
@@ -917,6 +976,47 @@ impl Codec {
     /// 不认识的格式换成 H.264（谁都支持的）
     pub fn or_h264(self) -> Self {
         if self.is_known() { self } else { Codec::H264 }
+    }
+}
+
+/// 屏幕标注。每次落笔提交一条完整折线（箭头、方框等由控制端生成），不靠配对的按下 / 松开。
+/// 撤销和清空只影响本次会话，绝不注入键鼠。
+#[derive(Encode, Decode, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Annotation {
+    #[n(0)]
+    Stroke {
+        /// 正在看的显示器序号，不是视频流序号。
+        #[n(0)]
+        display: u8,
+        /// 0xRRGGBB，线宽以显示器物理像素为单位。
+        #[n(1)]
+        color: u32,
+        #[n(2)]
+        width: u8,
+        /// 相对该屏的横纵坐标，0 和 65535 分别为首尾像素。
+        #[n(3)]
+        points: Vec<(u16, u16)>,
+    },
+    #[n(1)]
+    Undo,
+    #[n(2)]
+    Clear,
+}
+
+impl Annotation {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Stroke {
+                color,
+                width,
+                points,
+                ..
+            } => {
+                *color <= 0xffffff && (1..=32).contains(width) && (2..=2048).contains(&points.len())
+            }
+            Self::Undo | Self::Clear => true,
+        }
     }
 }
 
@@ -1004,6 +1104,9 @@ pub enum ControllerMsg {
     Application {
         #[n(0)]
         id: Option<u32>,
+        /// 仅在收到 AppWindow.frame 后发送。只改当前已选窗口的可见尺寸，不选择或激活窗口。
+        #[n(1)]
+        size: Option<[u32; 2]>,
     },
     /// 仅静音被控端的默认输出，不改变声音传输。只在收到 [`HostMsg::HostMute`] 后发送，断开时自动释放。
     #[n(17)]
@@ -1026,6 +1129,23 @@ pub enum ControllerMsg {
         #[n(0)]
         on: bool,
     },
+    /// 仅收到 Camera 能力后才能开启。每次开启用新的非零代号，0 表示关闭，旧帧不能跨代。
+    #[n(21)]
+    Camera {
+        #[n(0)]
+        generation: u32,
+    },
+    /// 只在收到 [`HostMsg::Annotation`] 的非零代号后发送。
+    #[n(22)]
+    Annotate {
+        #[n(0)]
+        generation: u32,
+        #[n(1)]
+        action: Annotation,
+    },
+    /// 只在独占的独立扩展屏报告了位置后发送。不会移动物理屏。
+    #[n(23)]
+    PositionExtension(#[n(0)] crate::handshake::ExtensionPosition),
 }
 
 impl ControllerMsg {
@@ -1045,9 +1165,12 @@ impl ControllerMsg {
             | Self::ViewOnly { .. }
             | Self::Direct(_)
             | Self::Mic { .. }
+            | Self::Camera { .. }
+            | Self::Annotate { .. }
             | Self::Privacy { .. }
             | Self::Extend { .. }
             | Self::OrientExtension { .. }
+            | Self::PositionExtension(_)
             | Self::VirtualDisplay(_)
             | Self::Terminal(_) => SessionLane::Control,
         }
@@ -1296,6 +1419,12 @@ pub enum InputEvent {
         code: String,
         #[n(1)]
         down: bool,
+        /// 控制端在这个事件上读到的 Caps Lock 状态。普通键在按下前对齐；CapsLock 自身
+        /// 两个边沿都带，支持同步的被控端只按松开时的状态对齐，不再另外翻转一次。
+        /// 跟着按键走，丢弃过时输入后下一键也能校正。旧版本忽略这个字段，仍收到完整的按键。
+        #[n(2)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caps_lock: Option<bool>,
     },
     /// 直接输入一段 Unicode 文本
     #[n(5)]
@@ -1422,6 +1551,45 @@ impl InputEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_caps_lock_is_optional_in_both_directions() {
+        // v10 原来的按键：旧被控端仍须收到 CapsLock 的按下和松开。
+        #[derive(Encode, Decode, Debug, PartialEq)]
+        enum OldInput {
+            #[n(4)]
+            Key {
+                #[n(0)]
+                code: String,
+                #[n(1)]
+                down: bool,
+            },
+        }
+        for down in [true, false] {
+            let old = OldInput::Key {
+                code: "CapsLock".into(),
+                down,
+            };
+            let key = |caps_lock| InputEvent::Key {
+                code: "CapsLock".into(),
+                down,
+                caps_lock,
+            };
+            let bytes = minicbor::to_vec(&old).unwrap();
+            assert_eq!(minicbor::decode::<InputEvent>(&bytes).unwrap(), key(None));
+            assert_eq!(minicbor::to_vec(key(None)).unwrap(), bytes);
+            let mut json = serde_json::json!({"type":"key", "code":"CapsLock", "down":down});
+            assert_eq!(serde_json::to_value(key(None)).unwrap(), json);
+            for on in [true, false] {
+                json["capsLock"] = on.into();
+                let event: InputEvent = serde_json::from_value(json.clone()).unwrap();
+                assert_eq!(event, key(Some(on)));
+                let bytes = minicbor::to_vec(&event).unwrap();
+                assert_eq!(minicbor::decode::<InputEvent>(&bytes).unwrap(), event);
+                assert_eq!(minicbor::decode::<OldInput>(&bytes).unwrap(), old);
+            }
+        }
+    }
 
     #[test]
     fn coalesce_keeps_order_and_sums_deltas() {
@@ -1572,14 +1740,17 @@ mod tests {
 
     #[test]
     fn codec_codes_match_the_media_header() {
-        for (c, id) in [(Codec::H264, 0), (Codec::H265, 1), (Codec::AV1, 2)] {
+        let codecs = [Codec::H264, Codec::H265, Codec::AV1, Codec::AV1High];
+        assert_eq!(Codec::KNOWN, codecs);
+        for (id, c) in codecs.into_iter().enumerate() {
+            let id = id as u32;
             assert_eq!(c.code(), id);
             assert_eq!(Codec::from_code(id), c);
             // CBOR 里的编号和媒体包头里的一样
             assert_eq!(minicbor::to_vec(c).unwrap(), [id as u8]);
         }
-        assert_eq!(Codec::from_code(3), Codec::Unknown(3));
-        assert_eq!(Codec::KNOWN, [Codec::H264, Codec::H265, Codec::AV1]);
+        assert_eq!(Codec::from_code(4), Codec::Unknown(4));
+        assert_eq!(serde_json::to_value(Codec::AV1High).unwrap(), "av1High");
     }
 
     /// 对方版本新增的编码格式、结束原因：认识的照用，不认识的留着原值，由收的一方决定怎么办
