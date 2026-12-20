@@ -1,57 +1,44 @@
 #!/usr/bin/env bash
-# 将 Airhand 网页控制台（airhand-web，主服务）+ 可选本机中转服务器（airhand-server）打包为飞牛 fnOS 应用（.fpk）。
+# 基于上游 sqlpxc/airhand 官方预编译产物组装飞牛 fnOS 应用安装包（.fpk，x86）。
 #
-# 用法示例：
-#   ./feiniu/build-fpk.sh                         # 自动按当前机器架构打包（已导入证书则自动签名）
-#   ./feiniu/build-fpk.sh --arch x86              # 构建 x86_64 飞牛安装包（platform=x86）
-#   ./feiniu/build-fpk.sh --arch arm              # 构建 ARM64 飞牛安装包（platform=arm）
-#   ./feiniu/build-fpk.sh --arch all              # 同时打包 x86_64 + ARM64 双架构（platform=all）
-#   ./feiniu/build-fpk.sh --sign                  # 强制使用 fnpack 已导入的开发者证书正式签名
-#   ./feiniu/build-fpk.sh --nosign                # 跳过签名（仅限本地调试）
-#   ./feiniu/build-fpk.sh --key k.key --cert c.crt # 指定私钥和证书签名打包
+# 上游产物来源：
+#   - airhand-server：https://github.com/sqlpxc/airhand/releases/download/v<version>/airhand-server_<version>_linux-x64.tar.gz（校验 SHA256SUMS.txt）
+#   - airhand-web + www：ghcr.io/sqlpxc/airhand-web:<version>（或通过 --web-binary / --www-dir 传入）
 
 set -euo pipefail
 
-export PATH="${HOME}/.cargo/bin:${HOME}/.local/bin:${PATH}"
+export PATH="${HOME}/.local/bin:${PATH}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 APP_NAME="cloud.skyp.airhand"
 APP_SRC_DIR="${SCRIPT_DIR}/${APP_NAME}"
 CACHE_DIR="${SCRIPT_DIR}/.cache"
 OUT_DIR="${SCRIPT_DIR}/dist"
-for zig_dir in "${CACHE_DIR}"/zig-*; do
-  if [ -d "$zig_dir" ] && [ -x "${zig_dir}/zig" ]; then
-    export PATH="${zig_dir}:${PATH}"
-  fi
-done
 
 FNPACK_VERSION="${FNPACK_VERSION:-1.3.4}"
 RELEASE_REPO="${AIRHAND_RELEASE_REPO:-sqlpxc/airhand}"
+WEB_IMAGE_REPO="${AIRHAND_WEB_IMAGE:-ghcr.io/sqlpxc/airhand-web}"
 
-ARCH=""
-RELAY_SOURCE="auto"  # auto | cargo | release | binary
+ARCH="x86"
+APP_VERSION=""
 CUSTOM_RELAY_BIN=""
 CUSTOM_WEB_BIN=""
+CUSTOM_WWW_DIR=""
 SIGN_MODE="auto"     # auto | nosign | sign
 SIGN_KEY=""
 SIGN_CERT=""
-APP_VERSION=""
-SKIP_UI_BUILD=0
 
 usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
 Options:
-  --arch <x86|arm|all>     目标飞牛硬件架构（默认按当前机器自动识别）
-  --version <X.Y.Z>        指定飞牛应用包版本号（默认读取 feiniu/cloud.skyp.airhand/manifest，独立于 Airhand 主版本）
-  --from-cargo             强制从本地源码编译 airhand-server（默认优先本地或官方 Release 预编译包）
-  --from-release           从 GitHub Releases (${RELEASE_REPO}) 下载 airhand-server 并校验 SHA-256
-  --web-binary <path>      使用已编译好的单架构 airhand-web 二进制文件
-  --relay-binary <path>    使用已编译好的单架构 airhand-server 二进制文件
-  --skip-ui-build          复用已构建的 client/dist 前端产物
-  --sign                   强制使用 fnpack 已导入的开发者证书正式签名（上架使用）
+  --arch <x86>             目标飞牛硬件架构（当前仅支持 x86）
+  --version <X.Y.Z>        上游及飞牛应用包版本号（默认读取 manifest）
+  --relay-binary <path>    使用本地已有的 airhand-server 二进制文件
+  --web-binary <path>      使用本地已有的 airhand-web 二进制文件
+  --www-dir <dir>          使用本地已有的前端静态目录（含 index.html）
+  --sign                   强制使用 fnpack 已导入的开发者证书正式签名
   --nosign                 跳过证书签名（仅限本地调试）
   --key <developer.key>    指定签名私钥路径（自动启用正式签名）
   --cert <developer.crt>   指定签名证书路径（自动启用正式签名）
@@ -70,26 +57,17 @@ while [ $# -gt 0 ]; do
       APP_VERSION="${2:-}"
       shift 2
       ;;
-    --from-cargo)
-      RELAY_SOURCE="cargo"
-      shift
-      ;;
-    --from-release)
-      RELAY_SOURCE="release"
-      shift
+    --relay-binary)
+      CUSTOM_RELAY_BIN="${2:-}"
+      shift 2
       ;;
     --web-binary)
       CUSTOM_WEB_BIN="${2:-}"
       shift 2
       ;;
-    --relay-binary|--binary)
-      RELAY_SOURCE="binary"
-      CUSTOM_RELAY_BIN="${2:-}"
+    --www-dir)
+      CUSTOM_WWW_DIR="${2:-}"
       shift 2
-      ;;
-    --skip-ui-build)
-      SKIP_UI_BUILD=1
-      shift
       ;;
     --sign)
       SIGN_MODE="sign"
@@ -125,40 +103,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-host_fn_arch() {
-  case "$(uname -m)" in
-    x86_64|amd64) echo "x86" ;;
-    aarch64|arm64) echo "arm" ;;
-    *)
-      echo "无法自动识别当前 CPU 架构 ($(uname -m))，请通过 --arch x86 或 --arch arm 指定。" >&2
-      exit 1
-      ;;
-  esac
-}
-
-if [ -z "$ARCH" ]; then
-  ARCH="$(host_fn_arch)"
+if [ "$ARCH" != "x86" ]; then
+  echo "错误：当前仅支持 --arch x86（传入: ${ARCH}）。" >&2
+  exit 1
 fi
-
-case "$ARCH" in
-  x86|arm|all) ;;
-  *)
-    echo "--arch 仅支持 x86、arm 或 all（当前传入: ${ARCH}）" >&2
-    exit 1
-    ;;
-esac
-
-CARGO_VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/Cargo.toml" | head -n 1)"
-RELAY_RELEASE_VERSION="${AIRHAND_RELAY_VERSION:-${CARGO_VERSION}}"
 
 if [ -z "$APP_VERSION" ]; then
   APP_VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p' "${APP_SRC_DIR}/manifest" | head -n 1)"
 fi
 if [ -z "$APP_VERSION" ]; then
-  APP_VERSION="$CARGO_VERSION"
-fi
-if [ -z "$APP_VERSION" ]; then
-  echo "无法从 manifest 或 Cargo.toml 解析版本号，请通过 --version 指定。" >&2
+  echo "无法从 manifest 解析版本号，请通过 --version 指定。" >&2
   exit 1
 fi
 
@@ -181,7 +135,7 @@ ensure_fnpack() {
     Darwin:x86_64) asset_suffix="darwin-amd64" ;;
     Darwin:arm64|Darwin:aarch64) asset_suffix="darwin-arm64" ;;
     *)
-      echo "未找到 fnpack，且当前平台 (${os_name}/${arch_name}) 不支持自动下载，请先手动安装 fnpack。" >&2
+      echo "未找到 fnpack，且当前平台 (${os_name}/${arch_name}) 不支持自动下载。" >&2
       return 1
       ;;
   esac
@@ -191,13 +145,9 @@ ensure_fnpack() {
   if [ ! -x "$cached" ]; then
     local url="https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VERSION}-${asset_suffix}"
     echo "==> 下载飞牛官方打包工具 fnpack (${FNPACK_VERSION}, ${asset_suffix})..." >&2
-    if ! curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors "$url" -o "${cached}.tmp"; then
-      rm -f "${cached}.tmp"
-      echo "错误：下载 fnpack 失败 (${url})" >&2
-      return 1
-    fi
-    chmod +x "${cached}.tmp" || return 1
-    mv -f "${cached}.tmp" "$cached" || return 1
+    curl -fsSL --retry 3 --retry-delay 2 "$url" -o "${cached}.tmp"
+    chmod +x "${cached}.tmp"
+    mv -f "${cached}.tmp" "$cached"
   fi
   printf '%s' "$cached"
 }
@@ -212,140 +162,29 @@ sha256_file() {
   fi
 }
 
-build_client_ui() {
-  local dest_www="$1"
-  if [ "$SKIP_UI_BUILD" -eq 0 ] || [ ! -f "${REPO_ROOT}/client/dist/index.html" ]; then
-    echo "==> 构建 Airhand 前端网页控制台 (client/)..." >&2
-    if [ ! -d "${REPO_ROOT}/client/node_modules" ]; then
-      (cd "${REPO_ROOT}/client" && npm ci --no-audit --no-fund)
-    fi
-    (cd "${REPO_ROOT}/client" && npm run build)
-  fi
-  mkdir -p "$dest_www"
-  cp -R "${REPO_ROOT}/client/dist/." "$dest_www/"
-}
-
-build_web_binary() {
-  local target_arch="$1" # x86 | arm
-  local dest_bin="$2"
-
-  if [ -n "$CUSTOM_WEB_BIN" ]; then
-    if [ "$ARCH" = "all" ]; then
-      echo "错误：--web-binary 仅适用于单架构打包。" >&2
-      exit 1
-    fi
-    cp "$CUSTOM_WEB_BIN" "$dest_bin"
+fetch_upstream_relay() {
+  local dest_bin="$1"
+  if [ -n "$CUSTOM_RELAY_BIN" ]; then
+    cp "$CUSTOM_RELAY_BIN" "$dest_bin"
     chmod 755 "$dest_bin"
     return 0
   fi
 
-  local rust_target zig_target env_upper env_lower
-  case "$target_arch" in
-    x86)
-      rust_target="x86_64-unknown-linux-gnu"
-      zig_target="x86_64-linux-gnu.2.31"
-      env_upper="X86_64_UNKNOWN_LINUX_GNU"
-      env_lower="x86_64_unknown_linux_gnu"
-      ;;
-    arm)
-      rust_target="aarch64-unknown-linux-gnu"
-      zig_target="aarch64-linux-gnu.2.31"
-      env_upper="AARCH64_UNKNOWN_LINUX_GNU"
-      env_lower="aarch64_unknown_linux_gnu"
-      ;;
-    *)
-      echo "内部错误: 未知架构 ${target_arch}" >&2
-      exit 1
-      ;;
-  esac
-
-  if command -v zig >/dev/null 2>&1; then
-    if command -v rustup >/dev/null 2>&1; then
-      rustup target add "${rust_target}" >/dev/null 2>&1 || true
-    fi
-    local wrap_base="${CACHE_DIR}/zig-cc"
-    mkdir -p "${wrap_base}/x86" "${wrap_base}/arm"
-    cat > "${wrap_base}/x86/cc" <<'EOF'
-#!/usr/bin/env bash
-args=()
-for a in "$@"; do
-  case "$a" in
-    --target=*|-Wl,--as-needed|-Wl,-Bdynamic|-Wl,-Bstatic|-Wl,--eh-frame-hdr|-Wl,--fix-cortex-a53-843419) ;;
-    *) args+=("$a") ;;
-  esac
-done
-exec zig cc -target x86_64-linux-gnu.2.31 "${args[@]}"
-EOF
-    cat > "${wrap_base}/arm/cc" <<'EOF'
-#!/usr/bin/env bash
-args=()
-for a in "$@"; do
-  case "$a" in
-    --target=*|-Wl,--as-needed|-Wl,-Bdynamic|-Wl,-Bstatic|-Wl,--eh-frame-hdr|-Wl,--fix-cortex-a53-843419) ;;
-    *) args+=("$a") ;;
-  esac
-done
-exec zig cc -target aarch64-linux-gnu.2.31 "${args[@]}"
-EOF
-    cat > "${wrap_base}/ar" <<'EOF'
-#!/usr/bin/env bash
-exec zig ar "$@"
-EOF
-    chmod +x "${wrap_base}/x86/cc" "${wrap_base}/arm/cc" "${wrap_base}/ar"
-
-    echo "==> 编译 airhand-web (${rust_target}, glibc 2.31)..." >&2
-    (
-      cd "${REPO_ROOT}/web"
-      env \
-        "CC_x86_64_unknown_linux_gnu=${wrap_base}/x86/cc" \
-        "AR_x86_64_unknown_linux_gnu=${wrap_base}/ar" \
-        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=${wrap_base}/x86/cc" \
-        "CC_aarch64_unknown_linux_gnu=${wrap_base}/arm/cc" \
-        "AR_aarch64_unknown_linux_gnu=${wrap_base}/ar" \
-        "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=${wrap_base}/arm/cc" \
-        cargo build --release --locked --target "${rust_target}"
-    )
-    cp "${REPO_ROOT}/web/target/${rust_target}/release/airhand-web" "$dest_bin"
-    chmod 755 "$dest_bin"
-    return 0
-  fi
-
-  if [ "$(uname -s)" != "Linux" ] || [ "$target_arch" != "$(host_fn_arch)" ]; then
-    echo "错误：跨平台/跨架构编译 Linux 版 airhand-web (${target_arch}) 需要安装 zig（例如 brew install zig 或 npm i -g @ziglang/cli），或使用 --web-binary 传入已编译的 Linux ELF 二进制。" >&2
-    exit 1
-  fi
-
-  echo "==> 使用本机 cargo 编译 airhand-web (--release)..." >&2
-  (cd "${REPO_ROOT}/web" && cargo build --release --locked)
-  cp "${REPO_ROOT}/web/target/release/airhand-web" "$dest_bin"
-  chmod 755 "$dest_bin"
-}
-
-fetch_release_relay_binary() {
-  local target_arch="$1" # x86 | arm
-  local dest_bin="$2"
-  local rel_arch
-  case "$target_arch" in
-    x86) rel_arch="x64" ;;
-    arm) rel_arch="arm64" ;;
-    *) echo "内部错误: 未知架构 ${target_arch}" >&2; exit 1 ;;
-  esac
-
-  mkdir -p "${CACHE_DIR}/releases/v${RELAY_RELEASE_VERSION}"
-  local tarball_name="airhand-server_${RELAY_RELEASE_VERSION}_linux-${rel_arch}.tar.gz"
-  local tarball_path="${CACHE_DIR}/releases/v${RELAY_RELEASE_VERSION}/${tarball_name}"
-  local sums_path="${CACHE_DIR}/releases/v${RELAY_RELEASE_VERSION}/SHA256SUMS.txt"
-  local base_url="https://github.com/${RELEASE_REPO}/releases/download/v${RELAY_RELEASE_VERSION}"
+  mkdir -p "${CACHE_DIR}/releases/v${APP_VERSION}"
+  local tarball_name="airhand-server_${APP_VERSION}_linux-x64.tar.gz"
+  local tarball_path="${CACHE_DIR}/releases/v${APP_VERSION}/${tarball_name}"
+  local sums_path="${CACHE_DIR}/releases/v${APP_VERSION}/SHA256SUMS.txt"
+  local base_url="https://github.com/${RELEASE_REPO}/releases/download/v${APP_VERSION}"
 
   if [ ! -f "$sums_path" ]; then
     echo "==> 下载校验文件 ${base_url}/SHA256SUMS.txt ..." >&2
-    curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors "${base_url}/SHA256SUMS.txt" -o "${sums_path}.tmp"
+    curl -fsSL --retry 3 --retry-delay 2 "${base_url}/SHA256SUMS.txt" -o "${sums_path}.tmp"
     mv -f "${sums_path}.tmp" "$sums_path"
   fi
 
   if [ ! -f "$tarball_path" ]; then
-    echo "==> 下载预编译中转服务器 ${base_url}/${tarball_name} ..." >&2
-    curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors "${base_url}/${tarball_name}" -o "${tarball_path}.tmp"
+    echo "==> 下载上游中转服务器 ${base_url}/${tarball_name} ..." >&2
+    curl -fsSL --retry 3 --retry-delay 2 "${base_url}/${tarball_name}" -o "${tarball_path}.tmp"
     mv -f "${tarball_path}.tmp" "$tarball_path"
   fi
 
@@ -361,11 +200,12 @@ fetch_release_relay_binary() {
     rm -f "$tarball_path"
     exit 1
   fi
+  echo "==> 已通过 SHA-256 校验: ${tarball_name} (${actual_sha})" >&2
 
   local extract_dir
   extract_dir="$(mktemp -d)"
   tar -xzf "$tarball_path" -C "$extract_dir"
-  local extracted_bin="${extract_dir}/airhand-server_${RELAY_RELEASE_VERSION}_linux-${rel_arch}/airhand-server"
+  local extracted_bin="${extract_dir}/airhand-server_${APP_VERSION}_linux-x64/airhand-server"
   if [ ! -f "$extracted_bin" ]; then
     rm -rf "$extract_dir"
     echo "错误：压缩包内未找到 airhand-server 二进制文件。" >&2
@@ -376,45 +216,82 @@ fetch_release_relay_binary() {
   rm -rf "$extract_dir"
 }
 
-prepare_relay_binary() {
-  local target_arch="$1" # x86 | arm
-  local dest_bin="$2"
+fetch_upstream_clients() {
+  local dest_dir="$1"
+  local rel_dir="${CACHE_DIR}/releases/v${APP_VERSION}"
+  local sums_path="${rel_dir}/SHA256SUMS.txt"
+  local base_url="https://github.com/${RELEASE_REPO}/releases/download/v${APP_VERSION}"
 
-  if [ "$RELAY_SOURCE" = "binary" ]; then
-    if [ "$ARCH" = "all" ]; then
-      echo "错误：--relay-binary 仅适用于单架构打包。" >&2
-      exit 1
-    fi
-    cp "$CUSTOM_RELAY_BIN" "$dest_bin"
+  mkdir -p "$rel_dir" "$dest_dir"
+  if [ ! -f "$sums_path" ]; then
+    echo "==> 下载校验文件 ${base_url}/SHA256SUMS.txt ..." >&2
+    curl -fsSL --retry 3 --retry-delay 2 "${base_url}/SHA256SUMS.txt" -o "${sums_path}.tmp"
+    mv -f "${sums_path}.tmp" "$sums_path"
+  fi
+
+  local count=0
+  while read -r expected_sha filename; do
+    filename="${filename#\*}"
+    case "$filename" in
+      Airhand_*)
+        local file_path="${rel_dir}/${filename}"
+        if [ ! -f "$file_path" ]; then
+          echo "==> 下载上游客户端 ${base_url}/${filename} ..." >&2
+          curl -fsSL --retry 3 --retry-delay 2 "${base_url}/${filename}" -o "${file_path}.tmp"
+          mv -f "${file_path}.tmp" "$file_path"
+        fi
+        local actual_sha
+        actual_sha="$(sha256_file "$file_path")"
+        if [ "$expected_sha" != "$actual_sha" ]; then
+          echo "错误：${filename} SHA-256 校验失败（期望 ${expected_sha}，实际 ${actual_sha}）。" >&2
+          rm -f "$file_path"
+          exit 1
+        fi
+        echo "==> 已通过 SHA-256 校验: ${filename}" >&2
+        cp "$file_path" "${dest_dir}/${filename}"
+        count=$((count + 1))
+        ;;
+    esac
+  done < "$sums_path"
+
+  if [ "$count" -eq 0 ]; then
+    echo "错误：在 SHA256SUMS.txt 中未找到任何 Airhand_* 客户端产物。" >&2
+    exit 1
+  fi
+  cp "$sums_path" "${dest_dir}/SHA256SUMS.txt"
+  echo "==> 已集成 ${count} 个全平台客户端安装包到 app/www/downloads/" >&2
+}
+
+fetch_upstream_web() {
+  local dest_bin="$1"
+  local dest_www="$2"
+
+  if [ -n "$CUSTOM_WEB_BIN" ] && [ -n "$CUSTOM_WWW_DIR" ]; then
+    cp "$CUSTOM_WEB_BIN" "$dest_bin"
     chmod 755 "$dest_bin"
+    mkdir -p "$dest_www"
+    cp -R "${CUSTOM_WWW_DIR}/." "$dest_www/"
     return 0
   fi
 
-  if [ "$RELAY_SOURCE" = "cargo" ]; then
-    if [ "$(uname -s)" != "Linux" ] || [ "$target_arch" != "$(host_fn_arch)" ]; then
-      echo "错误：--from-cargo 当前仅支持在 Linux 同架构下直接编译 airhand-server，跨平台/跨架构请使用默认 Release 预编译包。" >&2
-      exit 1
-    fi
-    echo "==> 使用 cargo 编译 airhand-server (--release)..." >&2
-    (cd "$REPO_ROOT" && cargo build --release --locked -p airhand-server)
-    cp "${REPO_ROOT}/target/release/airhand-server" "$dest_bin"
-    chmod 755 "$dest_bin"
-    return 0
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "错误：未安装 docker，无法自动从 ${WEB_IMAGE_REPO}:${APP_VERSION} 提取 airhand-web；请使用 --web-binary 和 --www-dir。" >&2
+    exit 1
   fi
 
-  if [ "$RELAY_SOURCE" = "release" ]; then
-    fetch_release_relay_binary "$target_arch" "$dest_bin"
-    return 0
-  fi
+  local image="${WEB_IMAGE_REPO}:${APP_VERSION}"
+  echo "==> 从上游镜像提取 airhand-web 与前端控制台: ${image} (linux/amd64)..." >&2
+  docker pull --platform linux/amd64 "$image"
+  local cid
+  cid="$(docker create --platform linux/amd64 "$image")"
+  trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' RETURN
 
-  if [ "$(uname -s)" = "Linux" ] && [ "$target_arch" = "$(host_fn_arch)" ] && [ -x "${REPO_ROOT}/target/release/airhand-server" ]; then
-    echo "==> 使用本地已编译二进制 target/release/airhand-server" >&2
-    cp "${REPO_ROOT}/target/release/airhand-server" "$dest_bin"
-    chmod 755 "$dest_bin"
-    return 0
-  fi
-
-  fetch_release_relay_binary "$target_arch" "$dest_bin"
+  docker cp "${cid}:/usr/local/bin/airhand-web" "$dest_bin"
+  chmod 755 "$dest_bin"
+  mkdir -p "$dest_www"
+  docker cp "${cid}:/usr/share/airhand/www/." "$dest_www/"
+  docker rm -f "$cid" >/dev/null 2>&1 || true
+  trap - RETURN
 }
 
 FNPACK="$(ensure_fnpack)"
@@ -430,20 +307,15 @@ rm -f "${STAGE_APP}/app/bin/.gitkeep" "${STAGE_APP}/app/www/.gitkeep"
 find "$STAGE_APP" \( -name '.DS_Store' -o -name '*.pyc' \) -delete
 find "$STAGE_APP" -type d -name '__pycache__' -exec rm -rf {} +
 
-build_client_ui "${STAGE_APP}/app/www"
 chmod 755 "${STAGE_APP}/cmd/"*
 
-if [ "$ARCH" = "x86" ]; then
-  build_web_binary "x86" "${STAGE_APP}/app/bin/airhand-web"
-  prepare_relay_binary "x86" "${STAGE_APP}/app/bin/airhand-server"
-elif [ "$ARCH" = "arm" ]; then
-  build_web_binary "arm" "${STAGE_APP}/app/bin/airhand-web"
-  prepare_relay_binary "arm" "${STAGE_APP}/app/bin/airhand-server"
-else
-  build_web_binary "x86" "${STAGE_APP}/app/bin/airhand-web-x86_64"
-  build_web_binary "arm" "${STAGE_APP}/app/bin/airhand-web-aarch64"
-  prepare_relay_binary "x86" "${STAGE_APP}/app/bin/airhand-server-x86_64"
-  prepare_relay_binary "arm" "${STAGE_APP}/app/bin/airhand-server-aarch64"
+fetch_upstream_relay "${STAGE_APP}/app/bin/airhand-server"
+fetch_upstream_web "${STAGE_APP}/app/bin/airhand-web" "${STAGE_APP}/app/www"
+fetch_upstream_clients "${STAGE_APP}/app/www/downloads"
+
+if [ ! -f "${STAGE_APP}/app/www/index.html" ]; then
+  echo "错误：缺少前端静态文件 ${STAGE_APP}/app/www/index.html" >&2
+  exit 1
 fi
 
 python3 - "${STAGE_APP}/manifest" "$APP_VERSION" "$ARCH" <<'PY'

@@ -1,7 +1,7 @@
 appname=cloud.skyp.airhand
-version=0.1.4
+version=0.4.7
 display_name=Airhand
-desc=Airhand 高性能低延迟远程桌面网页控制台（内置并默认启用本机 QUIC 中转服务器）。在浏览器中直接远程控制电脑与手机，会话全程端到端加密；可在「设置 → 服务器」中随时开关中继并配置外部域名或 IP。
+desc=Airhand 远程桌面网页控制台与本机 QUIC 中转服务器（基于上游 sqlpxc/airhand v0.4.7 官方预编译产物独立打包）。默认使用 TCP 4433（HTTP/HTTPS）与 UDP 4433（中转）。注意：浏览器直连远程控制需要 HTTPS（WebCodecs）。
 platform=x86
 source=thirdparty
 maintainer=Airhand Contributors
@@ -15,4 +15,4 @@ service_port=${wizard_web_port}
 checkport=true
 ctl_stop=true
 disable_authorization_path=true
-changelog=同步至 Airhand v0.4.7（协议 v10、多中转服务器、双栈打洞直连与软件光标），支持 HTTP/HTTPS 双协议网页控制台及内置本机中继开关。
+changelog=基于上游 sqlpxc/airhand v0.4.7 官方预编译产物独立打包（x86）：airhand-server 取自 GitHub Release（经 SHA256SUMS 校验），airhand-web 与前端控制台取自 ghcr.io/sqlpxc/airhand-web。
