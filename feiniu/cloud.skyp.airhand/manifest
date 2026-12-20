@@ -1,7 +1,7 @@
 appname=cloud.skyp.airhand
 version=0.5.4
 display_name=Airhand
-desc=Airhand 远程桌面网页控制台（基于上游 sqlpxc/airhand v0.5.4 重新构建打包）。默认使用 TCP 4433（HTTP/HTTPS）并连接官方中继，内置全平台客户端下载；可选手动开启本机 QUIC 中继（UDP 4433）。
+desc=Airhand 远程桌面网页控制台（基于上游 sqlpxc/airhand v0.5.4 构建打包）。<br><br>核心功能：<br>1. 浏览器免客户端远控：通过网页端直接连接和控制远端设备<br>2. 内置全平台客户端下载：提供 Windows / macOS / Linux / Android / iOS 全部 7 个安装包本地下载<br>3. 官方中继开箱即用：默认连接官方中继（39.105.40.56:4433，内置证书指纹校验），支持手动开启飞牛本机中继（UDP 4433）<br>4. 内置排查指南：在「设置 → FAQ」中直接查看常见安装与连接问题解答<br><br>提示：默认使用 TCP 4433（同时支持 HTTP 与 HTTPS），安装时可自定义端口；浏览器直连远控（H.264/WebCodecs 解码）请使用 HTTPS 地址访问。
 platform=x86
 source=thirdparty
 maintainer=sqlpxc
@@ -15,4 +15,4 @@ service_port=${wizard_web_port}
 checkport=true
 ctl_stop=true
 disable_authorization_path=true
-changelog=飞牛适配（x86）：同步上游 v0.5.4，内置全平台客户端下载与设置 → FAQ 页面，兼容局域网 HTTP 访问，默认关闭本机中继并直连官方中继，修复安装向导开关默认值与动态端口桌面入口。上游功能更新（v0.5.0–v0.5.4）：【v0.5.0】支持被控端禁用虚拟 USB 键鼠（Windows）；按设备记住虚拟显示器设置和视图样式；支持转发摄像头并将远端屏幕映射为 USB 摄像头；桌面端和网页端支持屏幕标注；iOS 远程菜单对齐 Android（标签页侧边面板与边缘条）；统一 Liquid Glass 界面并支持自定义壁纸；新增远程声音默认选项与按设备自动隐私模式。【v0.5.1】远程应用可像本地窗口一样打开（Windows）。【v0.5.2】可按所选设备自动静音被控端扬声器。【v0.5.4】新增可选 4:4:4 真彩模式（改善细小文字和线条）；支持选择扩展桌面摆放方向（桌面端 / 移动端）；关于页新增 GitHub 链接。
+changelog=飞牛适配（x86）：<br>1. 同步上游 v0.5.4，内置全平台客户端下载与「设置 → FAQ」页面<br>2. 默认关闭本机中继，自动连接官方中继（39.105.40.56:4433）<br>3. 修复安装向导中继开关默认状态与自定义端口桌面入口<br><br>上游功能更新（v0.5.0–v0.5.4）：<br>v0.5.0：<br>- 支持被控端禁用虚拟 USB 键鼠（Windows）<br>- 按设备记住虚拟显示器设置和视图样式<br>- 支持转发摄像头并将远端屏幕映射为 USB 摄像头<br>- 桌面端和网页端支持屏幕标注<br>- iOS 远程菜单对齐 Android（标签页侧边面板与边缘条）<br>- 统一 Liquid Glass 界面并支持自定义壁纸<br>- 新增远程声音默认选项与按设备自动隐私模式<br>v0.5.1：<br>- 远程应用可像本地窗口一样打开（Windows）<br>v0.5.2：<br>- 可按所选设备自动静音被控端扬声器<br>v0.5.4：<br>- 新增可选 4:4:4 真彩模式（改善细小文字和线条）<br>- 支持选择扩展桌面摆放方向（桌面端 / 移动端）<br>- 关于页新增 GitHub 链接
