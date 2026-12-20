@@ -1,0 +1,214 @@
+name: fnOS Release
+
+on:
+  push:
+    tags:
+      - "fn-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and release (e.g. fn-0.1.5)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: feiniu-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Parse tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          if [[ ! "$tag" =~ ^fn-([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$tag' must match fn-X.Y.Z or fn-X.Y.Z-prerelease (e.g. fn-0.1.5)"
+            exit 1
+          fi
+          version="${tag#fn-}"
+          if [ -n "${BASH_REMATCH[2]}" ]; then
+            prerelease=true
+          else
+            prerelease=false
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Airhand fnOS $version"
+            echo "- Tag: \`$tag\`"
+            echo "- Pre-release: $prerelease"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-ui:
+    name: Build Web UI
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Build client UI
+        working-directory: client
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: client-dist
+          path: client/dist
+          if-no-files-found: error
+
+  build-fpk:
+    name: Build fnOS fpk (${{ matrix.arch }})
+    needs: [prepare, build-ui]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            runner: ubuntu-24.04
+          - arch: arm
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # Build in Ubuntu 20.04 (glibc 2.31) for broad fnOS / Debian compatibility
+    container: ubuntu:20.04
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential python3
+
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: client-dist
+          path: client/dist
+
+      - name: Configure fnpack signing certificates
+        env:
+          FNPACK_CRT: ${{ secrets.FNPACK_CRT }}
+          FNPACK_KEY: ${{ secrets.FNPACK_KEY }}
+        run: |
+          if [ -z "$FNPACK_CRT" ] || [ -z "$FNPACK_KEY" ]; then
+            echo "::error::Secrets FNPACK_CRT and FNPACK_KEY must be configured"
+            exit 1
+          fi
+          cert_dir="${HOME}/.config/fnpack/certificates"
+          install -d -m 700 "$cert_dir"
+          printf '%s' "$FNPACK_CRT" > "${cert_dir}/developer.crt"
+          printf '%s' "$FNPACK_KEY" > "${cert_dir}/developer.key"
+          chmod 644 "${cert_dir}/developer.crt"
+          chmod 600 "${cert_dir}/developer.key"
+
+      - name: Build signed fpk
+        run: |
+          ./feiniu/build-fpk.sh \
+            --arch "${{ matrix.arch }}" \
+            --version "$VERSION" \
+            --skip-ui-build \
+            --sign
+          ls -lh feiniu/dist
+
+      - name: Clean up signing certificates
+        if: always()
+        run: rm -rf "${HOME}/.config/fnpack/certificates"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fpk-${{ matrix.arch }}
+          path: feiniu/dist/cloud.skyp.airhand_*_${{ matrix.arch }}.fpk
+          if-no-files-found: error
+
+  release:
+    name: Publish fnOS Release
+    needs: [prepare, build-fpk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: fpk-*
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum *.fpk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Release notes
+        run: |
+          v="$VERSION"
+          url="https://github.com/$GH_REPO/releases/download/$TAG"
+          link() { echo "[$1]($url/$1)"; }
+          cat > notes.md <<EOF
+          ## Airhand fnOS App ($TAG)
+
+          Signed fnOS \`.fpk\` packages for Airhand web console + integrated QUIC relay server.
+
+          | Architecture | File |
+          |---|---|
+          | fnOS x86_64 | $(link "cloud.skyp.airhand_${v}_x86.fpk") |
+          | fnOS ARM64 | $(link "cloud.skyp.airhand_${v}_arm.fpk") |
+
+          - Checksums: $(link SHA256SUMS.txt)
+          EOF
+          cat notes.md
+
+      - name: Publish
+        run: |
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            pre=()
+            [ "$PRERELEASE" = true ] && pre=(--prerelease)
+            gh release create "$TAG" --draft --verify-tag --title "Airhand fnOS $TAG" \
+              --notes-file notes.md "${pre[@]}"
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          if [ "$PRERELEASE" = true ]; then latest=false; else latest=true; fi
+          gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" --latest="$latest"
