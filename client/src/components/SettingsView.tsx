@@ -38,6 +38,7 @@ import {
   IconTrash,
   IconWarn,
 } from "./Icons";
+import { ClientsPage } from "./ClientDownloads";
 import { Logo } from "./Logo";
 import { PairingCode } from "./PairingCode";
 import { ToolbarPositionPicker } from "./SessionToolbar";
@@ -49,6 +50,7 @@ const SECTIONS: { id: SettingsSection; label: MsgKey; icon: typeof IconSettings 
   { id: "general", label: "settings.general", icon: IconSettings },
   { id: "host", label: "settings.host", icon: IconMonitor },
   { id: "server", label: "settings.server", icon: IconServer },
+  { id: "clients", label: "settings.clients", icon: IconDownload },
   { id: "updates", label: "settings.updates", icon: IconDownload },
   { id: "about", label: "settings.about", icon: IconInfo },
 ];
@@ -60,7 +62,10 @@ export function SettingsView() {
   const update = useStore((s) => s.update);
   const hasHost = !!api.host && !!host?.available;
   const hasUpdates = !!api.updates && !!update?.enabled;
-  const shown = SECTIONS.filter((s) => (s.id === "host" ? hasHost : s.id === "updates" ? hasUpdates : true));
+  const isWeb = api.kind === "web";
+  const shown = SECTIONS.filter((s) =>
+    s.id === "host" ? hasHost : s.id === "updates" ? hasUpdates : s.id === "clients" ? isWeb : true,
+  );
   // 这一部分没有了（例如网页版没有本机）：显示第一部分
   const section = shown.some((s) => s.id === current) ? current : "general";
   const nav = useGlassNav(section);
@@ -111,6 +116,7 @@ export function SettingsView() {
           {section === "general" && <GeneralPage />}
           {section === "host" && host && <HostPage host={host} />}
           {section === "server" && <ServerPage />}
+          {section === "clients" && <ClientsPage />}
           {section === "updates" && update && <UpdatesPage u={update} />}
           {section === "about" && <AboutPage />}
         </div>

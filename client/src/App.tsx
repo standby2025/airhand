@@ -7,7 +7,7 @@ import { SessionView } from "./components/SessionView";
 import { SettingsView } from "./components/SettingsView";
 import { TitleBar } from "./components/TitleBar";
 import { WallpaperProvider } from "./components/Wallpaper";
-import { WebUnsupported, webUnsupported } from "./components/WebUnsupported";
+import { webUnsupported } from "./components/WebUnsupported";
 import { allowClose, applyFullscreen, closeTab, loadDevices, reopenLast } from "./lib/actions";
 import { api } from "./lib/api";
 import { supportedWebDecoders } from "./lib/codec";
@@ -24,9 +24,9 @@ const TerminalView = lazy(() => import("./components/TerminalView").then((m) => 
 export function App() {
   // 语言切换时整个界面重新渲染
   useLang();
-  // 网页版：不是安全页面（HTTPS / localhost）或浏览器太旧，没有视频解码可用
-  const unsupported = webUnsupported();
-  return unsupported ? <WebUnsupported reason={unsupported} /> : <Main />;
+  // 网页版：不再因局域网 HTTP 或缺少 WebCodecs 硬阻断整个控制台（客户端下载与设置仍可正常使用）。
+  void webUnsupported;
+  return <Main />;
 }
 
 /**

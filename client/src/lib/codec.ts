@@ -151,18 +151,20 @@ let probeCache: Promise<Codec[]> | null = null;
 export function supportedWebDecoders(): Promise<Codec[]> {
   probeCache ??= (async () => {
     const out: Codec[] = [];
-    for (const c of CODEC_CHOICES) {
-      try {
-        const r = await VideoDecoder.isConfigSupported({
-          codec: PROBE[c],
-          codedWidth: 1920,
-          codedHeight: 1080,
-          hardwareAcceleration: c === "av1High" ? "prefer-software" : c === "h264" ? "no-preference" : "prefer-hardware",
-          optimizeForLatency: true,
-        });
-        if (r.supported) out.push(c);
-      } catch {
-        /* 不支持 */
+    if (typeof VideoDecoder !== "undefined") {
+      for (const c of CODEC_CHOICES) {
+        try {
+          const r = await VideoDecoder.isConfigSupported({
+            codec: PROBE[c],
+            codedWidth: 1920,
+            codedHeight: 1080,
+            hardwareAcceleration: c === "av1High" ? "prefer-software" : c === "h264" ? "no-preference" : "prefer-hardware",
+            optimizeForLatency: true,
+          });
+          if (r.supported) out.push(c);
+        } catch {
+          /* 不支持 */
+        }
       }
     }
     if (!out.includes("h264")) out.unshift("h264");

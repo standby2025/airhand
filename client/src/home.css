@@ -3,11 +3,15 @@
   flex: 1;
   min-height: 0;
   display: flex;
+  flex-direction: column;
+  gap: clamp(10px, 1.8vh, 16px);
   padding: var(--frame) var(--gutter);
   --space: clamp(14px, 3vh, 26px);
   --inset: clamp(16px, min(1.9vw, 3vh), 26px);
 }
 .home-inner {
+  flex: 1;
+  min-height: 0;
   width: min(100%, 1340px);
   margin-inline: auto;
   display: grid;
@@ -706,4 +710,103 @@
   .connect-form :is(.choices, .code-entry, .glass-select, .connect-button) { -webkit-backdrop-filter: none; backdrop-filter: none; }
   .connect-form .choices, .code-entry { background: var(--surface); }
   .choices .choice-lens { background: var(--seg-active); outline: 1px solid var(--primary); }
+}
+
+/* ── 首页底部「客户端下载」条 & 设置「客户端」页 ── */
+.client-dl-bar {
+  flex: none;
+  width: min(100%, 1340px);
+  margin-inline: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 18px;
+  border-radius: var(--r-md);
+}
+.client-dl-left {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.client-dl-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--type-body);
+  font-weight: 600;
+  color: var(--text);
+}
+.client-dl-heading svg {
+  color: var(--primary);
+  flex: none;
+}
+.client-dl-version {
+  font-family: var(--mono);
+  font-size: var(--type-caption);
+  font-weight: 500;
+}
+.client-dl-sub {
+  font-size: var(--type-caption);
+  color: var(--text-2);
+  line-height: 1.4;
+}
+.client-dl-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: none;
+}
+.client-dl-btn {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.client-dl-all {
+  white-space: nowrap;
+  font-size: var(--type-caption);
+  padding-inline: 6px;
+}
+.clients-intro {
+  margin: -6px 0 18px;
+}
+.client-row-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.client-row-title svg {
+  color: var(--text-2);
+  flex: none;
+}
+.client-row-arch {
+  font-size: var(--type-caption);
+  font-weight: 400;
+  color: var(--text-2);
+}
+.client-row-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  word-break: break-all;
+}
+.client-row-dot {
+  opacity: 0.5;
+}
+@media (width < 920px) {
+  .client-dl-bar {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .client-dl-actions {
+    justify-content: flex-start;
+  }
 }
