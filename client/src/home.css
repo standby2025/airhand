@@ -810,3 +810,135 @@
     justify-content: flex-start;
   }
 }
+
+/* ── 设置「FAQ」页 ── */
+.faq-intro {
+  margin: -6px 0 18px;
+}
+.faq-entry-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: var(--type-body);
+  font-weight: 600;
+  color: var(--text);
+  text-transform: none;
+  letter-spacing: 0;
+  line-height: 1.45;
+}
+.faq-number {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 22px;
+  padding-inline: 6px;
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  color: var(--primary);
+  font-size: var(--type-caption);
+  font-weight: 650;
+  line-height: 1;
+}
+.faq-block {
+  gap: 8px;
+}
+.faq-section-label {
+  font-size: var(--type-ui);
+  font-weight: 600;
+  color: var(--text);
+}
+.faq-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--type-ui);
+  line-height: 1.55;
+  color: var(--text-2);
+}
+.faq-code-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+}
+.faq-code {
+  display: block;
+  padding: 8px 12px;
+  border-radius: var(--r-sm);
+  background: var(--well);
+  border: 1px solid var(--border);
+  font-size: var(--type-caption);
+  line-height: 1.45;
+  color: var(--text);
+  overflow-x: auto;
+  user-select: text;
+}
+.faq-solutions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.faq-solution {
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--well);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.faq-solution.recommended {
+  border-color: color-mix(in oklab, var(--primary) 35%, var(--border));
+  background: color-mix(in oklab, var(--accent-soft) 40%, var(--well));
+}
+.faq-solution-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.faq-solution-index {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--press);
+  color: var(--text);
+  font-size: var(--type-caption);
+  font-weight: 600;
+}
+.faq-solution.recommended .faq-solution-index {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+.faq-solution-title {
+  font-size: var(--type-ui);
+  font-weight: 600;
+  color: var(--text);
+}
+.faq-solution .badge.good {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.faq-solution-steps {
+  padding-left: 26px;
+}
+.faq-note {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--text);
+}
+.faq-note svg {
+  flex: none;
+  margin-top: 3px;
+  color: var(--primary);
+}

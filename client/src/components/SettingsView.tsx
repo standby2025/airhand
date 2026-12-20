@@ -24,6 +24,7 @@ import {
   IconCopy,
   IconCpu,
   IconDownload,
+  IconHelp,
   IconImage,
   IconInfo,
   IconLogOut,
@@ -39,6 +40,7 @@ import {
   IconWarn,
 } from "./Icons";
 import { ClientsPage } from "./ClientDownloads";
+import { FaqPage } from "./FaqPage";
 import { Logo } from "./Logo";
 import { PairingCode } from "./PairingCode";
 import { ToolbarPositionPicker } from "./SessionToolbar";
@@ -51,6 +53,7 @@ const SECTIONS: { id: SettingsSection; label: MsgKey; icon: typeof IconSettings 
   { id: "host", label: "settings.host", icon: IconMonitor },
   { id: "server", label: "settings.server", icon: IconServer },
   { id: "clients", label: "settings.clients", icon: IconDownload },
+  { id: "faq", label: "settings.faq", icon: IconHelp },
   { id: "updates", label: "settings.updates", icon: IconDownload },
   { id: "about", label: "settings.about", icon: IconInfo },
 ];
@@ -64,7 +67,7 @@ export function SettingsView() {
   const hasUpdates = !!api.updates && !!update?.enabled;
   const isWeb = api.kind === "web";
   const shown = SECTIONS.filter((s) =>
-    s.id === "host" ? hasHost : s.id === "updates" ? hasUpdates : s.id === "clients" ? isWeb : true,
+    s.id === "host" ? hasHost : s.id === "updates" ? hasUpdates : s.id === "clients" || s.id === "faq" ? isWeb : true,
   );
   // 这一部分没有了（例如网页版没有本机）：显示第一部分
   const section = shown.some((s) => s.id === current) ? current : "general";
@@ -117,6 +120,7 @@ export function SettingsView() {
           {section === "host" && host && <HostPage host={host} />}
           {section === "server" && <ServerPage />}
           {section === "clients" && <ClientsPage />}
+          {section === "faq" && <FaqPage />}
           {section === "updates" && update && <UpdatesPage u={update} />}
           {section === "about" && <AboutPage />}
         </div>
