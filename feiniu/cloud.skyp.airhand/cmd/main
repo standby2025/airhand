@@ -148,7 +148,7 @@ EOF
   local ui_cfg="${APPDEST}/ui/config"
   if [ -f "$ui_cfg" ] && [ -w "$ui_cfg" ]; then
     local tmp_ui="${ui_cfg}.tmp.$$"
-    if sed "s/\"port\"[[:space:]]*:[[:space:]]*\"[0-9]*\"/\"port\": \"${WEB_PORT}\"/" "$ui_cfg" > "$tmp_ui" 2>/dev/null; then
+    if sed "s/\"port\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"port\": \"${WEB_PORT}\"/" "$ui_cfg" > "$tmp_ui" 2>/dev/null; then
       chmod 644 "$tmp_ui" 2>/dev/null || true
       mv -f "$tmp_ui" "$ui_cfg" 2>/dev/null || rm -f "$tmp_ui" 2>/dev/null || true
     else
