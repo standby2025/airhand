@@ -14,6 +14,9 @@ WEB_PID_FILE="${PKGVAR}/web.pid"
 RELAY_LOG="${PKGVAR}/relay.log"
 RELAY_PID_FILE="${PKGVAR}/relay.pid"
 
+OFFICIAL_RELAY_SERVER="39.105.40.56:4433"
+OFFICIAL_RELAY_FP="5c1e5ad85089bfa938b8b7f5008076c42ad6dfe3aee5e623300ef93d0efa8fbe"
+
 fail_user() {
   local msg="$1"
   if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
@@ -68,6 +71,7 @@ load_and_validate_config() {
   WEB_PASSWORD=""
   ENABLE_LOCAL_RELAY="false"
   AIRHAND_SERVER=""
+  AIRHAND_SERVER_FP=""
 
   if [ -f "$CONFIG_FILE" ]; then
     while IFS='=' read -r key val || [ -n "$key" ]; do
@@ -80,6 +84,7 @@ load_and_validate_config() {
         LOG_LEVEL) [ -n "$val" ] && LOG_LEVEL="$val" ;;
         ENABLE_LOCAL_RELAY) [ -n "$val" ] && ENABLE_LOCAL_RELAY="$val" ;;
         AIRHAND_SERVER) [ -n "$val" ] && AIRHAND_SERVER="$val" ;;
+        AIRHAND_SERVER_FP) [ -n "$val" ] && AIRHAND_SERVER_FP="$val" ;;
         AIRHAND_WEB_PASSWORD) WEB_PASSWORD="$val" ;;
       esac
     done < "$CONFIG_FILE"
@@ -135,6 +140,7 @@ CLIENT_NAME=${CLIENT_NAME}
 LOG_LEVEL=${LOG_LEVEL}
 ENABLE_LOCAL_RELAY=${ENABLE_LOCAL_RELAY}
 AIRHAND_SERVER=${AIRHAND_SERVER}
+AIRHAND_SERVER_FP=${AIRHAND_SERVER_FP}
 EOF
   chmod 644 "$tmp_cfg" 2>/dev/null || true
   mv -f "$tmp_cfg" "$CONFIG_FILE" || fail_user "无法写入配置文件：${CONFIG_FILE}"
@@ -257,16 +263,21 @@ start_app() {
   fi
 
   local target_server="${AIRHAND_SERVER}"
+  local target_fp="${AIRHAND_SERVER_FP}"
   if [ "$ENABLE_LOCAL_RELAY" = "true" ]; then
     start_relay
     [ -z "$target_server" ] && target_server="127.0.0.1:${RELAY_PORT}"
+  else
+    if [ -z "$target_server" ]; then
+      target_server="${OFFICIAL_RELAY_SERVER}"
+      target_fp="${OFFICIAL_RELAY_FP}"
+    fi
   fi
 
   local log_lines_before=0
   [ -f "$WEB_LOG" ] && log_lines_before="$(wc -l < "$WEB_LOG" 2>/dev/null || echo 0)"
 
-  local relay_desc="${target_server:-official default}"
-  log_msg "$WEB_LOG" "Starting airhand-web on 0.0.0.0:${WEB_PORT} (relay=${relay_desc})..."
+  log_msg "$WEB_LOG" "Starting airhand-web on 0.0.0.0:${WEB_PORT} (relay=${target_server}, pinned=$([ -n "$target_fp" ] && echo yes || echo no))..."
   local web_env=(
     "NO_COLOR=1"
     "AIRHAND_NAME=${CLIENT_NAME}"
@@ -277,9 +288,10 @@ start_app() {
     "AIRHAND_WEB_IDENTITY=${PKGVAR}/web/controller-key.txt"
     "AIRHAND_SERVER_TRUST=${PKGVAR}/web/server-trust.txt"
     "AIRHAND_WEB_PASSWORD=${WEB_PASSWORD}"
+    "AIRHAND_SERVER=${target_server}"
     "RUST_LOG=${LOG_LEVEL},quinn=warn,quinn_proto=warn"
   )
-  [ -n "$target_server" ] && web_env+=("AIRHAND_SERVER=${target_server}")
+  [ -n "$target_fp" ] && web_env+=("AIRHAND_SERVER_FP=${target_fp}")
   env "${web_env[@]}" "$web_bin" >> "$WEB_LOG" 2>&1 &
   local web_pid="$!"
   printf '%s\n' "$web_pid" > "$WEB_PID_FILE"
