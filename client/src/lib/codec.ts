@@ -1,5 +1,6 @@
 // WebCodecs 解码配置：根据码流生成 codec 字符串，并探测本机支持的解码格式。
 import type { Codec } from "./api";
+import { mseFallbackDecoders, shouldUseMseFallback } from "./fnnas-mse-patch";
 import { rivBackend } from "./riv-module.ts";
 
 /** 在 Annex-B 码流中找到第一个指定类型的 NAL，返回 NAL 头之后的字节 */
@@ -154,19 +155,25 @@ let probeCache: Promise<Codec[]> | null = null;
 export function supportedWebDecoders(): Promise<Codec[]> {
   probeCache ??= (async () => {
     const out: Codec[] = [];
-    for (const c of CODEC_CHOICES) {
-      if (c === "riv") continue;
-      try {
-        const r = await VideoDecoder.isConfigSupported({
-          codec: PROBE[c],
-          codedWidth: 1920,
-          codedHeight: 1080,
-          hardwareAcceleration: c === "av1High" ? "prefer-software" : c === "h264" ? "no-preference" : "prefer-hardware",
-          optimizeForLatency: true,
-        });
-        if (r.supported) out.push(c);
-      } catch {
-        /* 不支持 */
+    if (shouldUseMseFallback()) {
+      // 策略切换：HTTP 非安全上下文走独立 MSE 补丁包
+      out.push(...mseFallbackDecoders());
+    } else if (typeof VideoDecoder !== "undefined") {
+      // 安全上下文（HTTPS / localhost）：保持上游原生 WebCodecs 探测逻辑
+      for (const c of CODEC_CHOICES) {
+        if (c === "riv") continue;
+        try {
+          const r = await VideoDecoder.isConfigSupported({
+            codec: PROBE[c],
+            codedWidth: 1920,
+            codedHeight: 1080,
+            hardwareAcceleration: c === "av1High" ? "prefer-software" : c === "h264" ? "no-preference" : "prefer-hardware",
+            optimizeForLatency: true,
+          });
+          if (r.supported) out.push(c);
+        } catch {
+          /* 不支持 */
+        }
       }
     }
     if (await rivBackend) out.push("riv");
