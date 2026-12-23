@@ -21,6 +21,7 @@ WEB_IMAGE_REPO="${AIRHAND_WEB_IMAGE:-ghcr.io/sqlpxc/airhand-web}"
 
 ARCH="x86"
 APP_VERSION=""
+UPSTREAM_VERSION=""
 CUSTOM_RELAY_BIN=""
 CUSTOM_WEB_BIN=""
 CUSTOM_WWW_DIR=""
@@ -34,7 +35,8 @@ Usage: $(basename "$0") [options]
 
 Options:
   --arch <x86>             目标飞牛硬件架构（当前仅支持 x86）
-  --version <X.Y.Z>        上游及飞牛应用包版本号（默认读取 manifest）
+  --version <X.Y.Z>        飞牛应用包版本号（默认读取 manifest）
+  --upstream-version <ver> 上游 sqlpxc/airhand Release 版本号（默认与 --version 相同）
   --relay-binary <path>    使用本地已有的 airhand-server 二进制文件
   --web-binary <path>      使用本地已有的 airhand-web 二进制文件
   --www-dir <dir>          使用本地已有的前端静态目录（含 index.html）
@@ -55,6 +57,10 @@ while [ $# -gt 0 ]; do
       ;;
     --version)
       APP_VERSION="${2:-}"
+      shift 2
+      ;;
+    --upstream-version)
+      UPSTREAM_VERSION="${2:-}"
       shift 2
       ;;
     --relay-binary)
@@ -115,6 +121,9 @@ if [ -z "$APP_VERSION" ]; then
   echo "无法从 manifest 解析版本号，请通过 --version 指定。" >&2
   exit 1
 fi
+if [ -z "$UPSTREAM_VERSION" ]; then
+  UPSTREAM_VERSION="$APP_VERSION"
+fi
 
 ensure_fnpack() {
   if [ -n "${FNPACK_BIN:-}" ] && [ -x "${FNPACK_BIN}" ]; then
@@ -170,11 +179,11 @@ fetch_upstream_relay() {
     return 0
   fi
 
-  mkdir -p "${CACHE_DIR}/releases/v${APP_VERSION}"
-  local tarball_name="airhand-server_${APP_VERSION}_linux-x64.tar.gz"
-  local tarball_path="${CACHE_DIR}/releases/v${APP_VERSION}/${tarball_name}"
-  local sums_path="${CACHE_DIR}/releases/v${APP_VERSION}/SHA256SUMS.txt"
-  local base_url="https://github.com/${RELEASE_REPO}/releases/download/v${APP_VERSION}"
+  mkdir -p "${CACHE_DIR}/releases/v${UPSTREAM_VERSION}"
+  local tarball_name="airhand-server_${UPSTREAM_VERSION}_linux-x64.tar.gz"
+  local tarball_path="${CACHE_DIR}/releases/v${UPSTREAM_VERSION}/${tarball_name}"
+  local sums_path="${CACHE_DIR}/releases/v${UPSTREAM_VERSION}/SHA256SUMS.txt"
+  local base_url="https://github.com/${RELEASE_REPO}/releases/download/v${UPSTREAM_VERSION}"
 
   if [ ! -f "$sums_path" ]; then
     echo "==> 下载校验文件 ${base_url}/SHA256SUMS.txt ..." >&2
@@ -205,7 +214,7 @@ fetch_upstream_relay() {
   local extract_dir
   extract_dir="$(mktemp -d)"
   tar -xzf "$tarball_path" -C "$extract_dir"
-  local extracted_bin="${extract_dir}/airhand-server_${APP_VERSION}_linux-x64/airhand-server"
+  local extracted_bin="${extract_dir}/airhand-server_${UPSTREAM_VERSION}_linux-x64/airhand-server"
   if [ ! -f "$extracted_bin" ]; then
     rm -rf "$extract_dir"
     echo "错误：压缩包内未找到 airhand-server 二进制文件。" >&2
@@ -218,9 +227,9 @@ fetch_upstream_relay() {
 
 fetch_upstream_clients() {
   local dest_dir="$1"
-  local rel_dir="${CACHE_DIR}/releases/v${APP_VERSION}"
+  local rel_dir="${CACHE_DIR}/releases/v${UPSTREAM_VERSION}"
   local sums_path="${rel_dir}/SHA256SUMS.txt"
-  local base_url="https://github.com/${RELEASE_REPO}/releases/download/v${APP_VERSION}"
+  local base_url="https://github.com/${RELEASE_REPO}/releases/download/v${UPSTREAM_VERSION}"
 
   mkdir -p "$rel_dir" "$dest_dir"
   if [ ! -f "$sums_path" ]; then
