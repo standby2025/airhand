@@ -527,6 +527,8 @@
 }
 .device-sub { gap: 5px; color: var(--text-2); white-space: nowrap; font-size: var(--type-caption); font-variant-numeric: tabular-nums; }
 .device-sub span:not(.ellipsis) { flex-shrink: 0; }
+.device-sub .dot.online { background: var(--good-dot); }
+.device-sub .dot.offline { background: transparent; border: 2px solid GrayText; }
 .device-pref-icon { display: inline-flex; color: var(--primary); }
 .device-preferences, .device-modes { grid-column: 1 / -1; min-width: 0; }
 .device-preferences { border-block: 1px solid var(--border); }
@@ -682,8 +684,24 @@
   .with-host .devices-empty img { display: none; }
 }
 @media (width < 760px) {
-  .home { overflow-y: auto; padding: 12px 14px 24px; --space: 19px; --inset: 21px; }
-  .home-inner { width: min(540px, 100%); display: flex; flex-direction: column; align-self: flex-start; gap: 24px; }
+  .home {
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    padding: 12px 14px 28px;
+    --space: 19px;
+    --inset: 21px;
+  }
+  .home-inner {
+    flex: none;
+    min-height: auto;
+    width: min(540px, 100%);
+    margin-inline: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
   .device-pane { flex: none; }
   .device-scroll, .connect-scroll { overflow: visible; }
   .connect-scroll { padding-inline: 1px; }
@@ -714,6 +732,7 @@
 
 /* ── 首页底部「客户端下载」条 & 设置「客户端」页 ── */
 .client-dl-bar {
+  position: static;
   flex: none;
   width: min(100%, 1340px);
   margin-inline: auto;
@@ -738,20 +757,9 @@
   font-weight: 600;
   color: var(--text);
 }
-.client-dl-heading svg {
-  color: var(--primary);
-  flex: none;
-}
-.client-dl-version {
-  font-family: var(--mono);
-  font-size: var(--type-caption);
-  font-weight: 500;
-}
-.client-dl-sub {
-  font-size: var(--type-caption);
-  color: var(--text-2);
-  line-height: 1.4;
-}
+.client-dl-heading svg { color: var(--primary); flex: none; }
+.client-dl-version { font-family: var(--mono); font-size: var(--type-caption); font-weight: 500; }
+.client-dl-sub { font-size: var(--type-caption); color: var(--text-2); line-height: 1.4; }
 .client-dl-actions {
   display: flex;
   align-items: center;
@@ -767,178 +775,179 @@
   gap: 5px;
   white-space: nowrap;
 }
-.client-dl-all {
-  white-space: nowrap;
-  font-size: var(--type-caption);
-  padding-inline: 6px;
-}
-.clients-intro {
-  margin: -6px 0 18px;
-}
-.client-row-title {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.client-row-title svg {
-  color: var(--text-2);
-  flex: none;
-}
-.client-row-arch {
-  font-size: var(--type-caption);
-  font-weight: 400;
-  color: var(--text-2);
-}
-.client-row-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  word-break: break-all;
-}
-.client-row-dot {
-  opacity: 0.5;
-}
-@media (width < 920px) {
+.client-dl-all { white-space: nowrap; font-size: var(--type-caption); padding-inline: 6px; }
+.clients-intro { margin: -6px 0 18px; }
+.client-row .row-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.client-row-title { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.client-row-title svg { color: var(--text-2); flex: none; }
+.client-row-arch { font-size: var(--type-caption); color: var(--text-2); font-weight: 400; }
+.client-row-meta { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.client-row-dot { opacity: 0.5; }
+@media (width < 760px) {
   .client-dl-bar {
+    position: static;
+    flex: none;
+    width: min(540px, 100%);
     flex-direction: column;
-    align-items: flex-start;
-    gap: 10px;
+    align-items: stretch;
+    gap: 12px;
+    padding: 14px 16px;
   }
-  .client-dl-actions {
-    justify-content: flex-start;
-  }
+  .client-dl-actions { justify-content: flex-start; flex: none; }
 }
 
 /* ── 设置「FAQ」页 ── */
-.faq-intro {
-  margin: -6px 0 18px;
-}
+.faq-intro { margin: -6px 0 18px; }
 .faq-entry-title {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
+  text-transform: none;
+  letter-spacing: 0;
   font-size: var(--type-body);
   font-weight: 600;
   color: var(--text);
-  text-transform: none;
-  letter-spacing: 0;
-  line-height: 1.45;
 }
 .faq-number {
-  flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 28px;
-  height: 22px;
-  padding-inline: 6px;
-  border-radius: var(--r-sm);
-  background: var(--accent-soft);
-  color: var(--primary);
+  padding: 1px 7px;
+  border-radius: 999px;
   font-size: var(--type-caption);
-  font-weight: 650;
-  line-height: 1;
-}
-.faq-block {
-  gap: 8px;
-}
-.faq-section-label {
-  font-size: var(--type-ui);
   font-weight: 600;
-  color: var(--text);
+  font-family: var(--mono);
+  background: var(--primary-soft, rgba(56, 130, 246, 0.14));
+  color: var(--primary);
+  flex: none;
 }
-.faq-list {
-  margin: 0;
-  padding-left: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  font-size: var(--type-ui);
-  line-height: 1.55;
-  color: var(--text-2);
-}
-.faq-code-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 2px;
-}
+.faq-block { gap: 8px; }
+.faq-section-label { font-size: var(--type-caption); color: var(--text-2); text-transform: uppercase; letter-spacing: 0.04em; }
+.faq-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; font-size: var(--type-ui); color: var(--text); line-height: 1.55; }
+.faq-code-list { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
 .faq-code {
   display: block;
-  padding: 8px 12px;
+  padding: 8px 10px;
   border-radius: var(--r-sm);
-  background: var(--well);
-  border: 1px solid var(--border);
-  font-size: var(--type-caption);
+  background: var(--surface-2, rgba(127, 127, 127, 0.12));
+  font-size: 12px;
   line-height: 1.45;
-  color: var(--text);
   overflow-x: auto;
-  user-select: text;
+  word-break: break-all;
 }
-.faq-solutions {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
+.faq-solutions { display: flex; flex-direction: column; gap: 10px; }
 .faq-solution {
-  padding: 12px 14px;
-  border-radius: var(--r-md);
-  background: var(--well);
-  border: 1px solid var(--border);
+  padding: 11px 13px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  background: var(--surface-2, rgba(127, 127, 127, 0.05));
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
-.faq-solution.recommended {
-  border-color: color-mix(in oklab, var(--primary) 35%, var(--border));
-  background: color-mix(in oklab, var(--accent-soft) 40%, var(--well));
-}
-.faq-solution-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
+.faq-solution.recommended { border-color: color-mix(in srgb, var(--good, #22c55e) 40%, transparent); }
+.faq-solution-head { display: flex; align-items: center; gap: 8px; font-size: var(--type-ui); font-weight: 600; color: var(--text); }
 .faq-solution-index {
-  flex: none;
   width: 20px;
   height: 20px;
   border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--press);
-  color: var(--text);
-  font-size: var(--type-caption);
-  font-weight: 600;
+  font-size: 12px;
+  background: var(--surface, rgba(127, 127, 127, 0.18));
+  flex: none;
 }
-.faq-solution.recommended .faq-solution-index {
-  background: var(--primary);
-  color: var(--on-primary);
+.faq-solution-title { flex: 1; min-width: 0; }
+.faq-note { display: inline-flex; align-items: flex-start; gap: 6px; color: var(--text-2); }
+.faq-note svg { flex: none; margin-top: 3px; }
+
+/* ── 设置「服务器」飞牛中继管理 ── */
+.fnnas-relay-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
 }
-.faq-solution-title {
-  font-size: var(--type-ui);
-  font-weight: 600;
-  color: var(--text);
-}
-.faq-solution .badge.good {
+.fnnas-relay-head .group-title {
+  margin: 0;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-}
-.faq-solution-steps {
-  padding-left: 26px;
-}
-.faq-note {
-  display: inline-flex;
-  align-items: flex-start;
   gap: 6px;
-  color: var(--text);
 }
-.faq-note svg {
-  flex: none;
-  margin-top: 3px;
-  color: var(--primary);
+.fnnas-relay-head-actions { display: inline-flex; align-items: center; gap: 8px; }
+.fnnas-mode-choices {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2, rgba(127, 127, 127, 0.1));
+}
+.fnnas-mode-choices label {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 10px;
+  border-radius: calc(var(--r-sm) - 2px);
+  font-size: var(--type-ui);
+  cursor: pointer;
+  color: var(--text-2);
+  transition: background .18s, color .18s;
+}
+.fnnas-mode-choices label.active {
+  background: var(--seg-active, var(--surface));
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+}
+.fnnas-mode-choices input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+.fnnas-copy-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.fnnas-code-box {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2, rgba(127, 127, 127, 0.12));
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.fnnas-fp-box {
+  white-space: normal;
+  word-break: break-all;
+}
+.fnnas-copy-btn { flex: none; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.fnnas-copy-btn.copied { color: var(--good, #22c55e); }
+.fnnas-ip-list { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.fnnas-ip-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2, rgba(127, 127, 127, 0.08));
+}
+.fnnas-ip-meta { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.fnnas-ip-actions { display: inline-flex; align-items: center; gap: 8px; }
+.fnnas-relay-notice { display: flex; align-items: center; gap: 8px; font-size: var(--type-ui); }
+.fnnas-relay-notice.good { color: var(--good, #22c55e); }
+.fnnas-relay-notice.bad { color: var(--bad, #ef4444); }
+.fnnas-relay-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+@media (width < 560px) {
+  .fnnas-mode-choices { grid-template-columns: 1fr; }
 }

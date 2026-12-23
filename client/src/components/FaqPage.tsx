@@ -19,7 +19,7 @@ export interface FaqEntry {
   id: string;
   number: number;
   title: FaqText;
-  symptoms: {
+  symptoms?: {
     zh: string[];
     en: string[];
   };
@@ -29,6 +29,7 @@ export interface FaqEntry {
     en: string[];
   };
   solutions: FaqSolution[];
+  commands?: string[];
 }
 
 /**
@@ -119,6 +120,67 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
       },
     ],
   },
+  {
+    id: "client-unsigned-warning",
+    number: 2,
+    title: {
+      zh: "macOS / iOS / Windows 客户端下载后提示「已损坏」「无法验证」或需要重签",
+      en: 'macOS / iOS / Windows client shows "damaged", "unverified", or requires re-signing',
+    },
+    causes: {
+      zh: [
+        "上游官方发布的桌面端和移动端安装包目前均未使用商业认证签名（macOS 为临时自签且未公证，iOS 为未签名包，Windows 安装包未做代码签名）。",
+      ],
+      en: [
+        "Upstream official desktop and mobile packages are currently released without commercial code signing (macOS is ad-hoc signed and unnotarized, iOS is unsigned, and Windows is unsigned).",
+      ],
+    },
+    solutions: [
+      {
+        title: {
+          zh: "macOS（.dmg）",
+          en: "macOS (.dmg)",
+        },
+        steps: {
+          zh: [
+            "将 Airhand.app 拖入「应用程序」文件夹后，在终端执行一次以下命令解除隔离属性，即可正常打开：",
+          ],
+          en: [
+            "After dragging Airhand.app into Applications, run the following command once in Terminal to remove the quarantine attribute:",
+          ],
+        },
+      },
+      {
+        title: {
+          zh: "iOS / iPadOS（ios-unsigned.ipa）",
+          en: "iOS / iPadOS (ios-unsigned.ipa)",
+        },
+        steps: {
+          zh: [
+            "官方包未正式签名，需使用 Sideloadly、AltStore 或自有开发者证书重签后安装。",
+          ],
+          en: [
+            "The official IPA is unsigned. Re-sign and install it with Sideloadly, AltStore, or your own developer certificate.",
+          ],
+        },
+      },
+      {
+        title: {
+          zh: "Windows（.exe）",
+          en: "Windows (.exe)",
+        },
+        steps: {
+          zh: [
+            "如弹出 SmartScreen「未知发布者」提示，点击「更多信息 → 仍要运行」即可。",
+          ],
+          en: [
+            'If Windows SmartScreen warns about an unknown publisher, click "More info → Run anyway".',
+          ],
+        },
+      },
+    ],
+    commands: ["xattr -dr com.apple.quarantine /Applications/Airhand.app"],
+  },
 ];
 
 /** 「设置 → FAQ」页面（位于「客户端」与「关于」之间，仅网页版显示）。 */
@@ -137,23 +199,25 @@ export function FaqPage() {
             <span>{entry.title[lang]}</span>
           </h2>
           <div className="rows">
-            <div className="row stack faq-block">
-              <div className="row-title faq-section-label">{t("faq.section.symptom")}</div>
-              <ul className="faq-list">
-                {entry.symptoms[lang].map((line, i) => (
-                  <li key={i}>{line}</li>
-                ))}
-              </ul>
-              {entry.consoleErrors && entry.consoleErrors.length > 0 && (
-                <div className="faq-code-list">
-                  {entry.consoleErrors.map((err) => (
-                    <code className="faq-code mono" key={err}>
-                      {err}
-                    </code>
+            {entry.symptoms && entry.symptoms[lang].length > 0 && (
+              <div className="row stack faq-block">
+                <div className="row-title faq-section-label">{t("faq.section.symptom")}</div>
+                <ul className="faq-list">
+                  {entry.symptoms[lang].map((line, i) => (
+                    <li key={i}>{line}</li>
                   ))}
-                </div>
-              )}
-            </div>
+                </ul>
+                {entry.consoleErrors && entry.consoleErrors.length > 0 && (
+                  <div className="faq-code-list">
+                    {entry.consoleErrors.map((err) => (
+                      <code className="faq-code mono" key={err}>
+                        {err}
+                      </code>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="row stack faq-block">
               <div className="row-title faq-section-label">{t("faq.section.cause")}</div>
@@ -196,6 +260,15 @@ export function FaqPage() {
                         </li>
                       ))}
                     </ul>
+                    {entry.commands && idx === 0 && entry.commands.length > 0 && (
+                      <div className="faq-code-list">
+                        {entry.commands.map((cmd) => (
+                          <code className="faq-code mono" key={cmd}>
+                            {cmd}
+                          </code>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

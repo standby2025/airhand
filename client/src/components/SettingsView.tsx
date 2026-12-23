@@ -8,7 +8,9 @@
 // * 关于：版本、GitHub 仓库、配置文件、快捷键、卸载（macOS）、退出 Airhand。
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api, toProblem, type HostState, type PrivacyChange, type Problem, type Relay, type ServerConfig, type UpdateChannel, type UpdateStatus } from "../lib/api";
-import { hostAction, trackAppearanceSave } from "../lib/actions";
+import { hostAction, loadDevices, trackAppearanceSave } from "../lib/actions";
+import { copyText } from "../lib/clipboard";
+import { fetchFnnasIdentity, loadTrustFnosDevices, saveTrustFnosDevices, type FnnasIdentity } from "../lib/fnnas";
 import { setLang, t, useLang, useT, type Lang, type MsgKey } from "../lib/i18n";
 import { problemText, updateProblemText } from "../lib/messages";
 import { localImage } from "../lib/local-image";
@@ -41,6 +43,7 @@ import {
 } from "./Icons";
 import { ClientsPage } from "./ClientDownloads";
 import { FaqPage } from "./FaqPage";
+import { FnnasRelayGroup } from "./FnnasRelayGroup";
 import { Logo } from "./Logo";
 import { PairingCode } from "./PairingCode";
 import { ToolbarPositionPicker } from "./SessionToolbar";
@@ -67,7 +70,13 @@ export function SettingsView() {
   const hasUpdates = !!api.updates && !!update?.enabled;
   const isWeb = api.kind === "web";
   const shown = SECTIONS.filter((s) =>
-    s.id === "host" ? hasHost : s.id === "updates" ? hasUpdates : s.id === "clients" || s.id === "faq" ? isWeb : true,
+    s.id === "host"
+      ? hasHost
+      : s.id === "updates"
+        ? hasUpdates
+        : s.id === "clients" || s.id === "faq"
+          ? isWeb
+          : true,
   );
   // 这一部分没有了（例如网页版没有本机）：显示第一部分
   const section = shown.some((s) => s.id === current) ? current : "general";
@@ -119,8 +128,8 @@ export function SettingsView() {
           {section === "general" && <GeneralPage />}
           {section === "host" && host && <HostPage host={host} />}
           {section === "server" && <ServerPage />}
-          {section === "clients" && <ClientsPage />}
-          {section === "faq" && <FaqPage />}
+          {section === "clients" && isWeb && <ClientsPage />}
+          {section === "faq" && isWeb && <FaqPage />}
           {section === "updates" && update && <UpdatesPage u={update} />}
           {section === "about" && <AboutPage />}
         </div>
@@ -226,10 +235,9 @@ function CopyButton({ text }: { text: string }) {
     <button
       className={`ghost-btn small ${done ? "done" : ""}`}
       onClick={() =>
-        void navigator.clipboard?.writeText(text).then(
-          () => setDone(true),
-          () => {},
-        )
+        void copyText(text).then((ok) => {
+          if (ok) setDone(true);
+        })
       }
     >
       {done ? <IconCheck size={14} /> : <IconCopy size={14} />}
@@ -246,6 +254,30 @@ function GeneralPage() {
   const playRemoteSound = useStore((s) => s.playRemoteSound);
   const soundSaveFailed = useStore((s) => s.soundSaveFailed);
   const web = api.kind === "web";
+  const [trustDevices, setTrustDevices] = useState<boolean>(() => loadTrustFnosDevices());
+  const [identity, setIdentity] = useState<FnnasIdentity | null>(null);
+
+  useEffect(() => {
+    if (!web) return;
+    let live = true;
+    void fetchFnnasIdentity().then((id) => {
+      if (live) setIdentity(id);
+    });
+    return () => {
+      live = false;
+    };
+  }, [web]);
+
+  const handleToggleTrustDevices = (next: boolean) => {
+    setTrustDevices(next);
+    saveTrustFnosDevices(next);
+    if (next) {
+      void loadDevices();
+    } else {
+      store.setDevices(store.get().devices, false);
+    }
+  };
+
   return (
     <>
       <h1 className="page-title">{t("settings.general")}</h1>
@@ -274,6 +306,20 @@ function GeneralPage() {
           </span>
         </Row>
       </Group>
+      {web && (
+        <Group title={t("fnnas.trustDevices.group")}>
+          <ToggleRow
+            title={t("fnnas.trustDevices.title")}
+            desc={
+              identity?.authenticated
+                ? t("fnnas.trustDevices.descAuthed", { user: identity.username || identity.userId })
+                : t("fnnas.trustDevices.desc")
+            }
+            checked={trustDevices}
+            onChange={handleToggleTrustDevices}
+          />
+        </Group>
+      )}
     </>
   );
 }
@@ -809,6 +855,7 @@ function ServerPage() {
   return (
     <>
       <h1 className="page-title">{t("settings.server")}</h1>
+      {api.kind === "web" && <FnnasRelayGroup />}
       <Group
         title={t("server.title")}
         foot={
@@ -1082,6 +1129,75 @@ function ServerForm({ original, onCancel, onSaved }: {
 // ───────────────────────── 更新 ─────────────────────────
 
 const CHANNELS: UpdateChannel[] = ["stable", "prerelease"];
+const GH_PROXY = "https://gh-proxy.org/";
+
+/** 自定义前缀保存后才生效。选中的按钮始终反映实际使用的来源，校验和规范化由 Rust 做。 */
+function UpdateProxy({ value, disabled }: { value: string; disabled: boolean }) {
+  const t = useT();
+  const id = useId();
+  const input = useRef<HTMLInputElement>(null);
+  const custom = value !== "" && value !== GH_PROXY;
+  const [editing, setEditing] = useState(false);
+  const [invalid, setInvalid] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const busy = disabled || saving;
+  useEffect(() => {
+    if (invalid) input.current?.focus();
+  }, [invalid]);
+
+  async function save(prefix: string) {
+    setSaving(true);
+    try {
+      await api.updates!.setProxy(prefix);
+      setEditing(false);
+      setInvalid(false);
+    } catch {
+      setInvalid(true);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <Group foot={t("update.proxyHint")}>
+      <Row title={t("update.proxy")} desc={value || undefined}>
+        <div className="segmented wrap" role="group" aria-label={t("update.proxy")}>
+          {["", GH_PROXY].map((prefix) => (
+            <button key={prefix} type="button" disabled={busy} className={value === prefix ? "active" : ""}
+              aria-pressed={value === prefix} onClick={() => void save(prefix)}>
+              {prefix ? "GH-Proxy" : t("update.direct")}
+            </button>
+          ))}
+          <button type="button" disabled={busy} className={custom ? "active" : ""} aria-pressed={custom}
+            aria-expanded={editing} aria-controls={editing ? `${id}-form` : undefined}
+            onClick={() => { setEditing(!editing); setInvalid(false); }}>
+            {t("update.custom")}
+          </button>
+        </div>
+      </Row>
+      {editing && (
+        <form id={`${id}-form`} className="row stack" aria-label={t("update.proxy")} onSubmit={(e) => {
+          e.preventDefault();
+          if (!busy && input.current?.value.trim()) void save(input.current.value.trim());
+        }}>
+          <div className="field">
+            <label className="field-label" htmlFor={id}>{t("update.prefix")}</label>
+            <div id={`${id}-hint`} className="field-hint">{t("update.prefixHint")}</div>
+            <input ref={input} id={id} name="updateProxy" type="url" required maxLength={512} autoFocus
+              className={`text-input mono ${invalid ? "invalid" : ""}`} defaultValue={custom ? value : ""}
+              placeholder="https://proxy.example.com/" autoComplete="off" autoCapitalize="off" spellCheck={false}
+              disabled={busy} aria-invalid={invalid} aria-describedby={invalid ? `${id}-error` : `${id}-hint`}
+              onChange={() => setInvalid(false)} />
+            {invalid && <div id={`${id}-error`} role="alert" className="field-error">{t("update.invalidProxy")}</div>}
+          </div>
+          <div className="form-actions">
+            <button type="button" className="ghost-btn" onClick={() => setEditing(false)}>{t("confirm.cancel")}</button>
+            <button type="submit" className="primary-btn" disabled={busy}>{t("server.save")}</button>
+          </div>
+        </form>
+      )}
+    </Group>
+  );
+}
 
 /**
  * 自动更新（桌面版，有更新源的构建才有）：现在怎么样、一个按钮（检查 / 更新 / 重试）、更新通道、自动检查。
@@ -1093,6 +1209,7 @@ function UpdatesPage({ u }: { u: UpdateStatus }) {
   const release = "release" in u ? u.release : null;
   const pct = u.state === "downloading" && u.total > 0 ? Math.min(100, Math.floor((u.received * 100) / u.total)) : 0;
   const showRestartHint = u.canInstall && (u.state === "available" || (u.state === "failed" && release));
+  const installing = u.state === "downloading" || u.state === "installing";
   return (
     <>
       <h1 className="page-title">{t("settings.updates")}</h1>
@@ -1129,6 +1246,7 @@ function UpdatesPage({ u }: { u: UpdateStatus }) {
               <button
                 key={c}
                 className={u.channel === c ? "active" : ""}
+                disabled={installing}
                 aria-pressed={u.channel === c}
                 onClick={() => void updates.setChannel(c)}
               >
@@ -1144,6 +1262,7 @@ function UpdatesPage({ u }: { u: UpdateStatus }) {
           onChange={(on) => void updates.setAutoCheck(on)}
         />
       </Group>
+      {u.proxy != null && <UpdateProxy value={u.proxy} disabled={installing} />}
     </>
   );
 }

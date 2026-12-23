@@ -4,10 +4,14 @@
       "title": "Airhand",
       "icon": "images/icon_{0}.png",
       "type": "url",
-      "protocol": "http",
-      "port": "${wizard_web_port}",
-      "url": "/",
-      "allUsers": true
+      "protocol": "",
+      "gatewayPrefix": "/app/airhand",
+      "gatewaySocket": "app.sock",
+      "url": "/app/airhand/",
+      "allUsers": false,
+      "control": {
+        "accessPerm": "readonly"
+      }
     }
   }
 }

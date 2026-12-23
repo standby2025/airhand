@@ -3,8 +3,9 @@
 // 会话和桌面版一样走 WebSocket（console.ts），连的是同一个端口的 `/ws`。网页版自己的：
 // * 剪贴板在浏览器里同步（navigator.clipboard），规则与桌面版相同：只同步连接之后的变化，并抑制回声；
 // * 没有被控端、托盘和窗口；"我的设备"不保存。
-import type { AppInfo, Backend, Command, ConnectOptions, Problem, SessionEvent, SessionInfo } from "../api";
+import type { AppInfo, Backend, Command, ConnectOptions, Problem, SavedDevice, SessionEvent, SessionInfo } from "../api";
 import { ConsoleLink, type MediaView } from "../console";
+import { fetchFnnasDevices, loadTrustFnosDevices, saveFnnasDevices } from "../fnnas";
 import { getLang } from "../i18n";
 import { THEME_KEY, type ThemePref } from "../theme";
 import { browserWallpaper, type Wallpaper } from "../wallpaper";
@@ -227,11 +228,17 @@ class WebConsole extends ConsoleLink implements Backend {
   onWindowFullscreenExit() {
     return () => {};
   }
-  // 网页版不保存"我的设备"（不写浏览器的存储）：只在本页面的内存里，刷新后清空
+  // 飞牛授权保存：开启时通过网关中间层按 X-Trim-Userid 持久化到应用私有目录；关闭时仅当前页面内存保留。
   async loadDevices() {
-    return null;
+    if (!loadTrustFnosDevices()) return null;
+    const res = await fetchFnnasDevices();
+    return res.supported ? res.devices : null;
   }
-  async saveDevices() {}
+  async saveDevices(devices: SavedDevice[]) {
+    if (!loadTrustFnosDevices()) return;
+    const ok = await saveFnnasDevices(devices);
+    if (!ok) throw new Error("failed to save devices to fnOS backend");
+  }
 }
 
 export function webBackend(): Backend {
