@@ -329,7 +329,7 @@ start_app() {
       --data-dir "${PKGVAR}/fnnas" \
       --relay-bin "${APPDEST}/bin/airhand-server" \
       --relay-data-dir "${PKGVAR}/relay" \
-      --prefix "/app/airhand" >> "$GATEWAY_LOG" 2>&1 &
+      --prefix "/app/cloud.skyp.airhand" >> "$GATEWAY_LOG" 2>&1 &
     local gw_pid="$!"
     printf '%s\n' "$gw_pid" > "$GATEWAY_PID_FILE"
     local j=0

@@ -46,7 +46,7 @@ func newTestServer(t *testing.T) (*Server, *httptest.Server) {
 	proxy := httputil.NewSingleHostReverseProxy(u)
 
 	srv := &Server{
-		prefix:       "/app/airhand",
+		prefix:       "/app/cloud.skyp.airhand",
 		dataDir:      data,
 		wwwDir:       www,
 		proxy:        proxy,
@@ -67,16 +67,16 @@ func TestGatewayPrefixedAndStrippedRoutes(t *testing.T) {
 		wantBody string
 		headers  map[string]string
 	}{
-		{"prefixed no slash", "/app/airhand", 200, "Airhand Test", nil},
-		{"prefixed with slash", "/app/airhand/", 200, "Airhand Test", nil},
+		{"prefixed no slash", "/app/cloud.skyp.airhand", 200, "Airhand Test", nil},
+		{"prefixed with slash", "/app/cloud.skyp.airhand/", 200, "Airhand Test", nil},
 		{"stripped root", "/", 200, "Airhand Test", nil},
-		{"prefixed asset", "/app/airhand/assets/app.js", 200, "console.log('ok');", nil},
+		{"prefixed asset", "/app/cloud.skyp.airhand/assets/app.js", 200, "console.log('ok');", nil},
 		{"stripped asset", "/assets/app.js", 200, "console.log('ok');", nil},
-		{"prefixed download", "/app/airhand/downloads/Airhand.exe", 200, "MZTEST", nil},
+		{"prefixed download", "/app/cloud.skyp.airhand/downloads/Airhand.exe", 200, "MZTEST", nil},
 		{"stripped download", "/downloads/Airhand.exe", 200, "MZTEST", nil},
-		{"prefixed ws", "/app/airhand/ws", 200, "UPSTREAM:/ws", nil},
+		{"prefixed ws", "/app/cloud.skyp.airhand/ws", 200, "UPSTREAM:/ws", nil},
 		{"stripped ws", "/ws", 200, "UPSTREAM:/ws", nil},
-		{"prefixed identity", "/app/airhand/api/fnnas/identity", 200, `"userId":"1000"`, map[string]string{
+		{"prefixed identity", "/app/cloud.skyp.airhand/api/fnnas/identity", 200, `"userId":"1000"`, map[string]string{
 			"X-Trim-Userid":   "1000",
 			"X-Trim-Username": "alice",
 			"X-Trim-Isadmin":  "true",
@@ -86,8 +86,8 @@ func TestGatewayPrefixedAndStrippedRoutes(t *testing.T) {
 			"X-Trim-Username": "bob",
 			"X-Trim-Isadmin":  "false",
 		}},
-		{"healthz", "/app/airhand/healthz", 200, "ok", nil},
-		{"traversal blocked", "/app/airhand/../../etc/passwd", 400, "invalid path", nil},
+		{"healthz", "/app/cloud.skyp.airhand/healthz", 200, "ok", nil},
+		{"traversal blocked", "/app/cloud.skyp.airhand/../../etc/passwd", 400, "invalid path", nil},
 	}
 
 	for _, tc := range cases {
@@ -113,14 +113,14 @@ func TestDevicesRequireTrustedHeader(t *testing.T) {
 	srv, _ := newTestServer(t)
 	h := srv.routes()
 
-	req := httptest.NewRequest(http.MethodGet, "/app/airhand/api/fnnas/devices", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/cloud.skyp.airhand/api/fnnas/devices", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without X-Trim-Userid, got %d", rr.Code)
 	}
 
-	req2 := httptest.NewRequest(http.MethodGet, "/app/airhand/api/fnnas/devices", nil)
+	req2 := httptest.NewRequest(http.MethodGet, "/app/cloud.skyp.airhand/api/fnnas/devices", nil)
 	req2.Header.Set("X-Trim-Userid", "1000")
 	rr2 := httptest.NewRecorder()
 	h.ServeHTTP(rr2, req2)

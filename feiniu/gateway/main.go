@@ -111,7 +111,7 @@ func main() {
 		dataDir      = flag.String("data-dir", "./data", "Private app data directory")
 		relayBin     = flag.String("relay-bin", "", "Path to airhand-server binary")
 		relayDataDir = flag.String("relay-data-dir", "", "Directory containing airhand-server cert.pem")
-		prefix       = flag.String("prefix", "/app/airhand", "fnOS gateway URL prefix to strip")
+		prefix       = flag.String("prefix", "/app/cloud.skyp.airhand", "fnOS gateway URL prefix to strip")
 		allowAnonDev = flag.Bool("allow-anon-dev", false, "Allow anonymous local testing without X-Trim-Userid")
 	)
 	flag.Parse()
