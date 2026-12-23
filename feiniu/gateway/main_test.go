@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -46,7 +45,7 @@ func newTestServer(t *testing.T) (*Server, *httptest.Server) {
 	proxy := httputil.NewSingleHostReverseProxy(u)
 
 	srv := &Server{
-		prefix:       "/app/airhand",
+		prefix:       "/app/cloud.skyp.airhand",
 		dataDir:      data,
 		wwwDir:       www,
 		proxy:        proxy,
@@ -67,27 +66,27 @@ func TestGatewayPrefixedAndStrippedRoutes(t *testing.T) {
 		wantBody string
 		headers  map[string]string
 	}{
-		{"prefixed no slash", "/app/airhand", 200, "Airhand Test", nil},
-		{"prefixed with slash", "/app/airhand/", 200, "Airhand Test", nil},
+		{"prefixed no slash", "/app/cloud.skyp.airhand", 200, "Airhand Test", nil},
+		{"prefixed with slash", "/app/cloud.skyp.airhand/", 200, "Airhand Test", nil},
 		{"stripped root", "/", 200, "Airhand Test", nil},
-		{"prefixed asset", "/app/airhand/assets/app.js", 200, "console.log('ok');", nil},
+		{"prefixed asset", "/app/cloud.skyp.airhand/assets/app.js", 200, "console.log('ok');", nil},
 		{"stripped asset", "/assets/app.js", 200, "console.log('ok');", nil},
-		{"prefixed download", "/app/airhand/downloads/Airhand.exe", 200, "MZTEST", nil},
+		{"prefixed download", "/app/cloud.skyp.airhand/downloads/Airhand.exe", 200, "MZTEST", nil},
 		{"stripped download", "/downloads/Airhand.exe", 200, "MZTEST", nil},
-		{"prefixed ws", "/app/airhand/ws", 200, "UPSTREAM:/ws", nil},
+		{"prefixed ws", "/app/cloud.skyp.airhand/ws", 200, "UPSTREAM:/ws", nil},
 		{"stripped ws", "/ws", 200, "UPSTREAM:/ws", nil},
-		{"prefixed identity", "/app/airhand/api/fnnas/identity", 200, `"userId":"1000"`, map[string]string{
+		{"prefixed identity disabled", "/app/cloud.skyp.airhand/api/fnnas/identity", 404, "404", map[string]string{
 			"X-Trim-Userid":   "1000",
 			"X-Trim-Username": "alice",
 			"X-Trim-Isadmin":  "true",
 		}},
-		{"stripped identity", "/api/fnnas/identity", 200, `"username":"bob"`, map[string]string{
+		{"stripped identity disabled", "/api/fnnas/identity", 404, "404", map[string]string{
 			"X-Trim-Userid":   "1001",
 			"X-Trim-Username": "bob",
 			"X-Trim-Isadmin":  "false",
 		}},
-		{"healthz", "/app/airhand/healthz", 200, "ok", nil},
-		{"traversal blocked", "/app/airhand/../../etc/passwd", 400, "invalid path", nil},
+		{"healthz", "/app/cloud.skyp.airhand/healthz", 200, "ok", nil},
+		{"traversal blocked", "/app/cloud.skyp.airhand/../../etc/passwd", 400, "invalid path", nil},
 	}
 
 	for _, tc := range cases {
@@ -109,26 +108,65 @@ func TestGatewayPrefixedAndStrippedRoutes(t *testing.T) {
 	}
 }
 
-func TestDevicesRequireTrustedHeader(t *testing.T) {
+func TestDevicesEndpointDisabledWithoutGateway(t *testing.T) {
 	srv, _ := newTestServer(t)
 	h := srv.routes()
 
-	req := httptest.NewRequest(http.MethodGet, "/app/airhand/api/fnnas/devices", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/fnnas/devices", nil)
+	req.Header.Set("X-Trim-Userid", "1000")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without X-Trim-Userid, got %d", rr.Code)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for disabled gateway endpoint, got %d", rr.Code)
+	}
+}
+
+func TestDirectTCPStripsSpoofedTrimHeaders(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := withTrustedGateway(srv.routes(), false)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/fnnas/identity", nil)
+	req.Header.Set("X-Trim-Userid", "1000")
+	req.Header.Set("X-Trim-Username", "admin")
+	req.Header.Set("X-Trim-Isadmin", "true")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for disabled identity endpoint, got %d", rr.Code)
+	}
+}
+
+func TestActiveRelayTargetModes(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	addr, fp := srv.activeRelayTargetLocked()
+	if addr != officialRelayAddress || fp != officialRelayFingerprint {
+		t.Fatalf("official mismatch: %s / %s", addr, fp)
 	}
 
-	req2 := httptest.NewRequest(http.MethodGet, "/app/airhand/api/fnnas/devices", nil)
-	req2.Header.Set("X-Trim-Userid", "1000")
-	rr2 := httptest.NewRecorder()
-	h.ServeHTTP(rr2, req2)
-	if rr2.Code != http.StatusOK {
-		t.Fatalf("expected 200 with X-Trim-Userid, got %d", rr2.Code)
+	srv.relayCfg.Mode = "local"
+	srv.relayCfg.Port = 5433
+	addr, _ = srv.activeRelayTargetLocked()
+	if addr != "127.0.0.1:5433" {
+		t.Fatalf("local mismatch: %s", addr)
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(rr2.Body.Bytes(), &payload); err != nil {
-		t.Fatalf("invalid json: %v", err)
+
+	srv.relayCfg.Mode = "custom"
+	srv.relayCfg.CustomAddress = "192.168.89.111:4433"
+	srv.relayCfg.CustomFingerprint = "712af7a041356f06dc219648e2f0c7349691d7f39bf53f58dccf7e06b5a5c856"
+	addr, fp = srv.activeRelayTargetLocked()
+	if addr != "192.168.89.111:4433" || fp != "712af7a041356f06dc219648e2f0c7349691d7f39bf53f58dccf7e06b5a5c856" {
+		t.Fatalf("custom mismatch: %s / %s", addr, fp)
+	}
+}
+
+func TestStatusRecorderImplementsHijacker(t *testing.T) {
+	rr := httptest.NewRecorder()
+	var w http.ResponseWriter = &statusRecorder{ResponseWriter: rr, status: http.StatusOK}
+	if _, ok := w.(http.Hijacker); !ok {
+		t.Fatal("statusRecorder must implement http.Hijacker for WebSocket upgrades")
+	}
+	if _, ok := w.(http.Flusher); !ok {
+		t.Fatal("statusRecorder must implement http.Flusher")
 	}
 }

@@ -8,6 +8,8 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -83,6 +85,13 @@ type Server struct {
 	dataDir      string
 	relayBin     string
 	relayDataDir string
+	webBin       string
+	webListen    string
+	webRoot      string
+	webVarDir    string
+	webName      string
+	webPassword  string
+	webLogLevel  string
 	wwwDir       string
 	proxy        *httputil.ReverseProxy
 	allowAnonDev bool
@@ -91,6 +100,7 @@ type Server struct {
 	relayCfg   RelayConfig
 	relayCmd   *exec.Cmd
 	relayError string
+	webCmd     *exec.Cmd
 }
 
 func defaultRelayConfig() RelayConfig {
@@ -111,7 +121,12 @@ func main() {
 		dataDir      = flag.String("data-dir", "./data", "Private app data directory")
 		relayBin     = flag.String("relay-bin", "", "Path to airhand-server binary")
 		relayDataDir = flag.String("relay-data-dir", "", "Directory containing airhand-server cert.pem")
-		prefix       = flag.String("prefix", "/app/airhand", "fnOS gateway URL prefix to strip")
+		webBin       = flag.String("web-bin", "", "Path to airhand-web binary (managed & restarted on relay switch)")
+		webListen    = flag.String("web-listen", "", "Internal listen addr for managed airhand-web (e.g. 127.0.0.1:14433)")
+		webVarDir    = flag.String("web-var-dir", "", "Directory for airhand-web cert/key/identity/trust")
+		webName      = flag.String("web-name", "Airhand (fnOS)", "AIRHAND_NAME for managed airhand-web")
+		webLogLevel  = flag.String("web-log-level", "info", "RUST_LOG level for managed airhand-web")
+		prefix       = flag.String("prefix", "/app/cloud.skyp.airhand", "fnOS gateway URL prefix to strip")
 		allowAnonDev = flag.Bool("allow-anon-dev", false, "Allow anonymous local testing without X-Trim-Userid")
 	)
 	flag.Parse()
@@ -143,6 +158,13 @@ func main() {
 		dataDir:      *dataDir,
 		relayBin:     *relayBin,
 		relayDataDir: *relayDataDir,
+		webBin:       *webBin,
+		webListen:    *webListen,
+		webRoot:      *wwwDir,
+		webVarDir:    *webVarDir,
+		webName:      *webName,
+		webPassword:  os.Getenv("AIRHAND_WEB_PASSWORD"),
+		webLogLevel:  *webLogLevel,
 		wwwDir:       *wwwDir,
 		proxy:        proxy,
 		allowAnonDev: *allowAnonDev,
@@ -153,6 +175,12 @@ func main() {
 		if err := srv.startLocalRelayLocked(); err != nil {
 			srv.relayError = err.Error()
 			log.Printf("warning: failed to start local relay: %v", err)
+		}
+	}
+	if srv.webBin != "" && srv.webListen != "" {
+		if err := srv.restartWebLocked(); err != nil {
+			srv.relayError = err.Error()
+			log.Printf("warning: failed to start managed airhand-web: %v", err)
 		}
 	}
 
@@ -173,18 +201,25 @@ func main() {
 			log.Printf("warning: chmod 0666 %s: %v", *socketPath, err)
 		}
 		listeners = append(listeners, ln)
-		log.Printf("listening on unix:%s (mode=0666)", *socketPath)
-		go func() { errCh <- http.Serve(ln, handler) }()
+		log.Printf("listening on unix:%s (mode=0666, trustedGateway=true)", *socketPath)
+		go func() { errCh <- http.Serve(ln, withTrustedGateway(handler, true)) }()
 	}
 
 	if *listenAddr != "" {
-		ln, err := net.Listen("tcp", *listenAddr)
+		rawLn, err := net.Listen("tcp", *listenAddr)
 		if err != nil {
 			log.Fatalf("listen tcp %s: %v", *listenAddr, err)
 		}
-		listeners = append(listeners, ln)
-		log.Printf("listening on http://%s", *listenAddr)
-		go func() { errCh <- http.Serve(ln, handler) }()
+		var tcpLn net.Listener = rawLn
+		certPath, keyPath := resolveTLSPairPaths(*webVarDir)
+		if certPath != "" && keyPath != "" {
+			tcpLn = newDualProtoListener(rawLn, certPath, keyPath)
+			log.Printf("listening on http+https://%s (trustedGateway=false, cert=%s)", *listenAddr, certPath)
+		} else {
+			log.Printf("listening on http://%s (trustedGateway=false)", *listenAddr)
+		}
+		listeners = append(listeners, tcpLn)
+		go func() { errCh <- http.Serve(tcpLn, withTrustedGateway(handler, false)) }()
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -200,6 +235,7 @@ func main() {
 	}
 
 	srv.mu.Lock()
+	srv.stopWebLocked()
 	srv.stopLocalRelayLocked()
 	srv.mu.Unlock()
 	for _, ln := range listeners {
@@ -218,6 +254,24 @@ type statusRecorder struct {
 func (sr *statusRecorder) WriteHeader(code int) {
 	sr.status = code
 	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (sr *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := sr.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("underlying ResponseWriter does not implement http.Hijacker")
+	}
+	return h.Hijack()
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
 }
 
 func stripPrefix(rawPath, prefix string) string {
@@ -271,6 +325,11 @@ func (s *Server) routes() http.Handler {
 			return
 		}
 
+		if r.TLS != nil {
+			r.Header.Set("X-Forwarded-Proto", "https")
+		} else {
+			r.Header.Set("X-Forwarded-Proto", "http")
+		}
 		path := stripPrefix(origPath, s.prefix)
 		if !strings.HasPrefix(path, "/") {
 			path = "/" + path
@@ -284,12 +343,21 @@ func (s *Server) routes() http.Handler {
 			r2 = cloned
 		}
 
+		// WebSocket upgrade requests must pass directly through the reverse proxy
+		// without ResponseWriter wrapping so Hijack succeeds reliably.
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || path == "/ws" || strings.HasPrefix(path, "/ws/") {
+			if s.proxy != nil {
+				log.Printf("%s %s -> %s (ws-proxy)", r.Method, origPath, path)
+				s.proxy.ServeHTTP(w, r2)
+				return
+			}
+			http.NotFound(w, r2)
+			return
+		}
+
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		defer func() {
-			// Skip noisy WebSocket hijack logs when status already changed.
-			if r.Header.Get("Upgrade") == "" {
-				log.Printf("%s %s -> %s (%d)", r.Method, origPath, path, rec.status)
-			}
+			log.Printf("%s %s -> %s (%d)", r.Method, origPath, path, rec.status)
 		}()
 
 		switch path {
@@ -298,14 +366,11 @@ func (s *Server) routes() http.Handler {
 			rec.WriteHeader(http.StatusOK)
 			_, _ = rec.Write([]byte("ok"))
 			return
-		case "/api/fnnas/identity":
-			s.handleIdentity(rec, r2)
-			return
-		case "/api/fnnas/devices":
-			s.handleDevices(rec, r2)
-			return
 		case "/api/fnnas/relay":
 			s.handleRelay(rec, r2)
+			return
+		case "/api/fnnas/identity", "/api/fnnas/devices":
+			http.NotFound(rec, r2)
 			return
 		}
 
@@ -344,7 +409,38 @@ func (s *Server) routes() http.Handler {
 	})
 }
 
+type ctxKey string
+
+const trustedGatewayKey ctxKey = "trustedGateway"
+
+func withTrustedGateway(h http.Handler, trusted bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !trusted {
+			// Direct TCP traffic is NOT behind the fnOS unified gateway;
+			// strip client-supplied identity headers to prevent spoofing.
+			r = r.Clone(context.WithValue(r.Context(), trustedGatewayKey, false))
+			r.Header.Del("X-Trim-Userid")
+			r.Header.Del("X-Trim-Username")
+			r.Header.Del("X-Trim-Isadmin")
+		} else {
+			r = r.Clone(context.WithValue(r.Context(), trustedGatewayKey, true))
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+func isTrustedGateway(r *http.Request) bool {
+	v, ok := r.Context().Value(trustedGatewayKey).(bool)
+	if !ok {
+		return true
+	}
+	return v
+}
+
 func extractIdentity(r *http.Request) Identity {
+	if !isTrustedGateway(r) {
+		return Identity{Authenticated: false}
+	}
 	userID := strings.TrimSpace(r.Header.Get("X-Trim-Userid"))
 	username := strings.TrimSpace(r.Header.Get("X-Trim-Username"))
 	isAdminRaw := strings.TrimSpace(strings.ToLower(r.Header.Get("X-Trim-Isadmin")))
@@ -614,11 +710,16 @@ func (s *Server) startLocalRelayLocked() error {
 	}
 	args := []string{
 		"--listen", "0.0.0.0:" + strconv.Itoa(s.relayCfg.Port),
-		"--data-dir", s.relayDataDir,
-		"--max-sessions", strconv.Itoa(s.relayCfg.MaxSessions),
-		"--max-file-size", s.relayCfg.MaxFileSize,
 	}
 	cmd := exec.Command(s.relayBin, args...)
+	cmd.Env = append(os.Environ(),
+		"NO_COLOR=1",
+		"AIRHAND_LISTEN=[::]:"+strconv.Itoa(s.relayCfg.Port),
+		"AIRHAND_CERT="+filepath.Join(s.relayDataDir, "cert.pem"),
+		"AIRHAND_KEY="+filepath.Join(s.relayDataDir, "key.pem"),
+		"AIRHAND_DB="+filepath.Join(s.relayDataDir, "airhand.db"),
+	)
+	cmd.Args = []string{s.relayBin}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -629,8 +730,105 @@ func (s *Server) startLocalRelayLocked() error {
 	go func(c *exec.Cmd) {
 		_ = c.Wait()
 	}(cmd)
-	time.Sleep(150 * time.Millisecond)
+	certPath := filepath.Join(s.relayDataDir, "cert.pem")
+	for i := 0; i < 20; i++ {
+		if _, err := os.Stat(certPath); err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	return nil
+}
+
+func (s *Server) activeRelayTargetLocked() (string, string) {
+	switch s.relayCfg.Mode {
+	case "local":
+		fp := ""
+		if p := s.readLocalFingerprint(); p != nil {
+			fp = *p
+		}
+		return fmt.Sprintf("127.0.0.1:%d", s.relayCfg.Port), fp
+	case "custom":
+		return strings.TrimSpace(s.relayCfg.CustomAddress), strings.TrimSpace(s.relayCfg.CustomFingerprint)
+	default:
+		return officialRelayAddress, officialRelayFingerprint
+	}
+}
+
+func (s *Server) stopWebLocked() {
+	if s.webCmd == nil || s.webCmd.Process == nil {
+		s.webCmd = nil
+		return
+	}
+	_ = s.webCmd.Process.Signal(syscall.SIGTERM)
+	done := make(chan struct{})
+	go func(c *exec.Cmd) {
+		_, _ = c.Process.Wait()
+		close(done)
+	}(s.webCmd)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		_ = s.webCmd.Process.Kill()
+	}
+	s.webCmd = nil
+}
+
+func (s *Server) restartWebLocked() error {
+	if s.webBin == "" || s.webListen == "" {
+		return nil
+	}
+	if _, err := os.Stat(s.webBin); err != nil {
+		return fmt.Errorf("airhand-web not found: %w", err)
+	}
+	s.stopWebLocked()
+	if s.webVarDir != "" {
+		_ = os.MkdirAll(s.webVarDir, 0o700)
+	}
+	targetAddr, targetFp := s.activeRelayTargetLocked()
+	logLevel := s.webLogLevel
+	if logLevel == "" {
+		logLevel = "info"
+	}
+	cmd := exec.Command(s.webBin)
+	env := append(os.Environ(),
+		"NO_COLOR=1",
+		"AIRHAND_NAME="+s.webName,
+		"AIRHAND_WEB_LISTEN="+s.webListen,
+		"AIRHAND_WEB_ROOT="+s.webRoot,
+		"AIRHAND_WEB_PASSWORD="+s.webPassword,
+		"AIRHAND_SERVER="+targetAddr,
+		"AIRHAND_SERVER_FP="+targetFp,
+		"RUST_LOG="+logLevel+",quinn=warn,quinn_proto=warn",
+	)
+	if s.webVarDir != "" {
+		env = append(env,
+			"AIRHAND_WEB_CERT="+filepath.Join(s.webVarDir, "cert.pem"),
+			"AIRHAND_WEB_KEY="+filepath.Join(s.webVarDir, "key.pem"),
+			"AIRHAND_WEB_IDENTITY="+filepath.Join(s.webVarDir, "controller-key.txt"),
+			"AIRHAND_SERVER_TRUST="+filepath.Join(s.webVarDir, "server-trust.txt"),
+		)
+	}
+	cmd.Env = env
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	log.Printf("starting managed airhand-web on %s (mode=%s, relay=%s, pinned=%v)", s.webListen, s.relayCfg.Mode, targetAddr, targetFp != "")
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	s.webCmd = cmd
+	go func(c *exec.Cmd) {
+		_ = c.Wait()
+	}(cmd)
+	for i := 0; i < 30; i++ {
+		conn, err := net.DialTimeout("tcp", s.webListen, 100*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("airhand-web did not start listening on %s in time", s.webListen)
 }
 
 func (s *Server) stopLocalRelayLocked() {
@@ -677,6 +875,10 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid relay mode"})
 			return
 		}
+		if req.Mode == "custom" && strings.TrimSpace(req.CustomAddress) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "custom relay address is required"})
+			return
+		}
 		s.mu.Lock()
 		s.relayCfg.Mode = req.Mode
 		if req.Port >= 1 && req.Port <= 65535 {
@@ -705,6 +907,11 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			s.stopLocalRelayLocked()
+		}
+		if s.webBin != "" && s.webListen != "" {
+			if err := s.restartWebLocked(); err != nil {
+				s.relayError = err.Error()
+			}
 		}
 		status := s.buildRelayStatusLocked()
 		s.mu.Unlock()

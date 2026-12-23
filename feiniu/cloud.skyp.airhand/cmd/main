@@ -206,10 +206,11 @@ stop_app() {
 }
 
 status_app() {
-  read_pid_alive "$WEB_PID_FILE" "airhand-web" >/dev/null || return 1
   if [ -x "${APPDEST}/bin/fnnas-gateway" ]; then
     read_pid_alive "$GATEWAY_PID_FILE" "fnnas-gateway" >/dev/null || return 1
+    return 0
   fi
+  read_pid_alive "$WEB_PID_FILE" "airhand-web" >/dev/null || return 1
   return 0
 }
 
@@ -282,6 +283,59 @@ start_app() {
     fi
   fi
 
+  local gw_bin="${APPDEST}/bin/fnnas-gateway"
+  if [ -f "$gw_bin" ]; then
+    [ -x "$gw_bin" ] || chmod +x "$gw_bin" 2>/dev/null || true
+    mkdir -p "${PKGVAR}/fnnas" "${PKGVAR}/web" "${PKGVAR}/relay" 2>/dev/null || true
+    # Stop any stale standalone airhand-web before gateway takes ownership.
+    stop_proc "$WEB_PID_FILE" "airhand-web" "$WEB_LOG"
+    stop_proc "$RELAY_PID_FILE" "airhand-server" "$RELAY_LOG"
+    rm -f "$GATEWAY_SOCK" 2>/dev/null || true
+
+    local internal_web_port=14433
+    if [ "$WEB_PORT" -le 55535 ]; then
+      internal_web_port=$((WEB_PORT + 10000))
+    else
+      internal_web_port=$((WEB_PORT - 10000))
+    fi
+
+    # Seed relay.json only if not yet created, respecting wizard toggle.
+    if [ ! -f "${PKGVAR}/fnnas/relay.json" ]; then
+      local init_mode="official"
+      [ "$ENABLE_LOCAL_RELAY" = "true" ] && init_mode="local"
+      printf '{\n  "mode": "%s",\n  "port": %s,\n  "externalHost": "",\n  "customAddress": "",\n  "customFingerprint": "",\n  "maxSessions": 4,\n  "maxFileSize": "50MiB"\n}\n' "$init_mode" "$RELAY_PORT" > "${PKGVAR}/fnnas/relay.json"
+    fi
+
+    log_msg "$GATEWAY_LOG" "Starting fnnas-gateway on http+https://0.0.0.0:${WEB_PORT} (managed airhand-web on 127.0.0.1:${internal_web_port})..."
+    AIRHAND_WEB_PASSWORD="${WEB_PASSWORD}" \
+    "$gw_bin" \
+      --listen "0.0.0.0:${WEB_PORT}" \
+      --upstream "http://127.0.0.1:${internal_web_port}" \
+      --www "${APPDEST}/www" \
+      --data-dir "${PKGVAR}/fnnas" \
+      --relay-bin "${APPDEST}/bin/airhand-server" \
+      --relay-data-dir "${PKGVAR}/relay" \
+      --web-bin "$web_bin" \
+      --web-listen "127.0.0.1:${internal_web_port}" \
+      --web-var-dir "${PKGVAR}/web" \
+      --web-name "${CLIENT_NAME}" \
+      --web-log-level "${LOG_LEVEL}" >> "$GATEWAY_LOG" 2>&1 &
+    local gw_pid="$!"
+    printf '%s\n' "$gw_pid" > "$GATEWAY_PID_FILE"
+    local j=0
+    while [ "$j" -lt 25 ]; do
+      sleep 0.2
+      if ! check_pid "$gw_pid" "fnnas-gateway"; then
+        rm -f "$GATEWAY_PID_FILE" 2>/dev/null || true
+        local gw_reason=""
+        [ -f "$GATEWAY_LOG" ] && gw_reason="$(tail -n 5 "$GATEWAY_LOG" 2>/dev/null | tr '\n' ' ')"
+        fail_user "启动失败：飞牛中继管理服务（fnnas-gateway）退出。${gw_reason:+详情：${gw_reason}}"
+      fi
+      j=$((j + 1))
+    done
+    return 0
+  fi
+
   local log_lines_before=0
   [ -f "$WEB_LOG" ] && log_lines_before="$(wc -l < "$WEB_LOG" 2>/dev/null || echo 0)"
 
@@ -315,42 +369,6 @@ start_app() {
     fi
     i=$((i + 1))
   done
-
-  local gw_bin="${APPDEST}/bin/fnnas-gateway"
-  if [ -f "$gw_bin" ]; then
-    [ -x "$gw_bin" ] || chmod +x "$gw_bin" 2>/dev/null || true
-    mkdir -p "${PKGVAR}/fnnas" 2>/dev/null || true
-    rm -f "$GATEWAY_SOCK" 2>/dev/null || true
-    log_msg "$GATEWAY_LOG" "Starting fnnas-gateway on unix:${GATEWAY_SOCK} -> http://127.0.0.1:${WEB_PORT}..."
-    "$gw_bin" \
-      --socket "$GATEWAY_SOCK" \
-      --upstream "http://127.0.0.1:${WEB_PORT}" \
-      --www "${APPDEST}/www" \
-      --data-dir "${PKGVAR}/fnnas" \
-      --relay-bin "${APPDEST}/bin/airhand-server" \
-      --relay-data-dir "${PKGVAR}/relay" \
-      --prefix "/app/airhand" >> "$GATEWAY_LOG" 2>&1 &
-    local gw_pid="$!"
-    printf '%s\n' "$gw_pid" > "$GATEWAY_PID_FILE"
-    local j=0
-    while [ "$j" -lt 15 ]; do
-      sleep 0.2
-      if ! check_pid "$gw_pid" "fnnas-gateway"; then
-        rm -f "$GATEWAY_PID_FILE" 2>/dev/null || true
-        local gw_reason=""
-        [ -f "$GATEWAY_LOG" ] && gw_reason="$(tail -n 5 "$GATEWAY_LOG" 2>/dev/null | tr '\n' ' ')"
-        fail_user "启动失败：飞牛统一网关中间层（fnnas-gateway）退出。${gw_reason:+详情：${gw_reason}}"
-      fi
-      if [ -S "$GATEWAY_SOCK" ]; then
-        chmod 666 "$GATEWAY_SOCK" 2>/dev/null || true
-        break
-      fi
-      j=$((j + 1))
-    done
-    if [ ! -S "$GATEWAY_SOCK" ]; then
-      fail_user "启动失败：飞牛统一网关 Socket（${GATEWAY_SOCK}）未就绪。"
-    fi
-  fi
 }
 
 case "${1:-}" in

@@ -8,8 +8,25 @@ import type { AvSync } from "./avsync";
 import { annexBToAvc, avcC, codecString, h264NeedsAvc, markH264NeedsAvc } from "./codec.ts";
 import { enhance as enhanceFrame, renderPlan, type Area, type EnhanceLevel } from "./enhance.ts";
 import { imageSize, type VideoImage } from "./fit.ts";
+import { patchSpsZeroReorder } from "./fnnas-mse-patch/index.ts";
 import type { VideoHeader } from "./media.ts";
 import { RivDecoder } from "./riv.ts";
+
+export interface ExternalDecodePacket {
+  gen: number;
+  key: boolean;
+  seq: number;
+  codec: string;
+  width: number;
+  height: number;
+  avcC?: Uint8Array;
+  data: Uint8Array;
+}
+
+export interface ExternalVideoDecoder {
+  decode(pkt: ExternalDecodePacket): void;
+  reset(): void;
+}
 
 interface PendingVideo {
   key: boolean;
@@ -34,6 +51,8 @@ interface VideoOptions {
   presented?(): void;
   /** 增强（默认用 enhance.ts 的；测试里换掉）：返回画好的 canvas，null 时照原来的方法画 */
   enhance?: typeof enhanceFrame;
+  /** HTTP（无 WebCodecs VideoDecoder）时委托给主线程 MSE 补丁包解码 */
+  external?: ExternalVideoDecoder;
 }
 
 // macOS 上 AV1 硬解可能把整个缓冲区（例如 1920×1088）当成可见画面，桌面在左上角（#198）。
@@ -83,6 +102,15 @@ export class VideoPlayer {
   private level: EnhanceLevel = "off";
   /** 增强的结果画不上去（浏览器不支持把 WebGL 的 canvas 画到 2D canvas 上）：之后不再增强 */
   private enhanceBroken = false;
+  private extGen = 0;
+  private lastSps: Uint8Array | undefined;
+  private lastPps: Uint8Array | undefined;
+  private chunks = 0;
+  private configuredAt = 0;
+
+  private get useExternal(): boolean {
+    return typeof VideoDecoder === "undefined" && this.options.external !== undefined;
+  }
 
   constructor(options: VideoOptions) { this.options = options; }
 
@@ -112,7 +140,12 @@ export class VideoPlayer {
     this.closeDecoder();
     this.closeRiv();
     this.rivSoftware = false;
+    this.extGen++;
+    if (this.useExternal) this.options.external!.reset();
     this.configKey = "";
+    this.lastSps = undefined;
+    this.lastPps = undefined;
+    this.chunks = 0;
     this.waitKey = true;
     clearTimeout(this.timer);
     this.timer = undefined;
@@ -233,6 +266,10 @@ export class VideoPlayer {
   }
 
   private decode(v: PendingVideo) {
+    if (this.useExternal) {
+      this.decodeExternal(v);
+      return;
+    }
     const started = performance.now();
     if (v.codec === "riv") {
       try {
@@ -394,6 +431,86 @@ export class VideoPlayer {
       this.unsupported(kind);
       return false;
     }
+  }
+
+  private decodeExternal(v: PendingVideo) {
+    if (v.codec !== "h264") {
+      this.options.unsupported(v.codec);
+      this.options.requestKeyframe();
+      return;
+    }
+    const conv = annexBToAvc(v.data);
+    if (conv.sps) this.lastSps = patchSpsZeroReorder(conv.sps);
+    if (conv.pps) this.lastPps = conv.pps;
+    let desc: Uint8Array | undefined;
+    let codec = "";
+    if (v.key) {
+      if (!this.lastSps || !this.lastPps) {
+        this.waitKey = true;
+        this.options.requestKeyframe();
+        return;
+      }
+      desc = avcC(this.lastSps, this.lastPps);
+      const sps = this.lastSps;
+      const hex2 = (n: number) => n.toString(16).padStart(2, "0");
+      codec = sps.length >= 4 ? `avc1.${hex2(sps[1])}${hex2(sps[2])}${hex2(sps[3])}` : codecString("h264", v.data);
+      const key = `${codec}/${v.width}x${v.height}/${desc.join(",")}`;
+      if (key !== this.configKey) {
+        this.configKey = key;
+        this.codec = v.codec;
+        this.extGen++;
+        this.pending.clear();
+        this.chunks = this.decoded = 0;
+        this.configuredAt = performance.now();
+      }
+    } else if (!this.configKey) {
+      this.waitKey = true;
+      this.options.requestKeyframe();
+      return;
+    }
+    if (conv.data.byteLength === 0) return;
+    if (this.decoded === 0 && this.chunks >= 30 && performance.now() - this.configuredAt > 3000) {
+      this.options.unsupported(this.codec);
+      this.reset();
+      this.options.requestKeyframe();
+      return;
+    }
+    this.chunks++;
+    const timestamp = v.seq * 1000;
+    this.pending.set(timestamp, performance.now());
+    this.options.external!.decode({
+      gen: this.extGen,
+      key: v.key,
+      seq: v.seq,
+      codec,
+      width: v.width,
+      height: v.height,
+      avcC: desc,
+      data: conv.data,
+    });
+  }
+
+  /** 主线程 MSE 解出了一帧 */
+  onExternalFrame(gen: number, seq: number, frame: ImageBitmap) {
+    if (gen !== this.extGen || !this.configKey) {
+      frame.close();
+      return;
+    }
+    const timestamp = seq * 1000;
+    if (!("timestamp" in frame)) {
+      Object.defineProperty(frame, "timestamp", { value: timestamp, configurable: true });
+    }
+    if (this.decoded++ === 0) this.options.recovered();
+    this.draw(frame as unknown as VideoImage, timestamp);
+  }
+
+  /** 主线程 MSE 解码出错 */
+  onExternalError(gen: number, fatal: boolean) {
+    if (gen !== this.extGen) return;
+    const codec = this.codec;
+    this.reset();
+    if (fatal) this.options.unsupported(codec);
+    this.options.requestKeyframe();
   }
 
   private draw(frame: VideoImage, timestamp: number) {

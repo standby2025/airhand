@@ -6,9 +6,9 @@
 //
 // 每次跟进上游新 tag 时先检查上游是否已原生支持非 HTTPS 解码；若已支持即可整体移除本目录。
 import type { Codec } from "../api";
-import { MseOpusPlayer, MseVideoDecoder, mseOpusSupported, mseVideoSupported } from "./mse-video";
+import { MseOpusPlayer, MseVideoDecoder, mseOpusSupported, mseVideoSupported, patchSpsZeroReorder } from "./mse-video";
 
-export { MseOpusPlayer, MseVideoDecoder, mseOpusSupported, mseVideoSupported };
+export { MseOpusPlayer, MseVideoDecoder, mseOpusSupported, mseVideoSupported, patchSpsZeroReorder };
 export type { MseDecodeInput } from "./mse-video";
 
 /** 当前页面是否处于非安全上下文且缺少 WebCodecs VideoDecoder，需要切入 MSE 补丁。 */
