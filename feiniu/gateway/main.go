@@ -206,13 +206,20 @@ func main() {
 	}
 
 	if *listenAddr != "" {
-		ln, err := net.Listen("tcp", *listenAddr)
+		rawLn, err := net.Listen("tcp", *listenAddr)
 		if err != nil {
 			log.Fatalf("listen tcp %s: %v", *listenAddr, err)
 		}
-		listeners = append(listeners, ln)
-		log.Printf("listening on http://%s (trustedGateway=false)", *listenAddr)
-		go func() { errCh <- http.Serve(ln, withTrustedGateway(handler, false)) }()
+		var tcpLn net.Listener = rawLn
+		certPath, keyPath := resolveTLSPairPaths(*webVarDir)
+		if certPath != "" && keyPath != "" {
+			tcpLn = newDualProtoListener(rawLn, certPath, keyPath)
+			log.Printf("listening on http+https://%s (trustedGateway=false, cert=%s)", *listenAddr, certPath)
+		} else {
+			log.Printf("listening on http://%s (trustedGateway=false)", *listenAddr)
+		}
+		listeners = append(listeners, tcpLn)
+		go func() { errCh <- http.Serve(tcpLn, withTrustedGateway(handler, false)) }()
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -318,6 +325,11 @@ func (s *Server) routes() http.Handler {
 			return
 		}
 
+		if r.TLS != nil {
+			r.Header.Set("X-Forwarded-Proto", "https")
+		} else {
+			r.Header.Set("X-Forwarded-Proto", "http")
+		}
 		path := stripPrefix(origPath, s.prefix)
 		if !strings.HasPrefix(path, "/") {
 			path = "/" + path
