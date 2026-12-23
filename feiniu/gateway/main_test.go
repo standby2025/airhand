@@ -162,3 +162,27 @@ func TestDirectTCPStripsSpoofedTrimHeaders(t *testing.T) {
 		t.Fatalf("expected 401 over untrusted TCP even with spoofed X-Trim-Userid, got %d", rr2.Code)
 	}
 }
+
+func TestActiveRelayTargetModes(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	addr, fp := srv.activeRelayTargetLocked()
+	if addr != officialRelayAddress || fp != officialRelayFingerprint {
+		t.Fatalf("official mismatch: %s / %s", addr, fp)
+	}
+
+	srv.relayCfg.Mode = "local"
+	srv.relayCfg.Port = 5433
+	addr, _ = srv.activeRelayTargetLocked()
+	if addr != "127.0.0.1:5433" {
+		t.Fatalf("local mismatch: %s", addr)
+	}
+
+	srv.relayCfg.Mode = "custom"
+	srv.relayCfg.CustomAddress = "192.168.89.111:4433"
+	srv.relayCfg.CustomFingerprint = "712af7a041356f06dc219648e2f0c7349691d7f39bf53f58dccf7e06b5a5c856"
+	addr, fp = srv.activeRelayTargetLocked()
+	if addr != "192.168.89.111:4433" || fp != "712af7a041356f06dc219648e2f0c7349691d7f39bf53f58dccf7e06b5a5c856" {
+		t.Fatalf("custom mismatch: %s / %s", addr, fp)
+	}
+}

@@ -84,6 +84,13 @@ type Server struct {
 	dataDir      string
 	relayBin     string
 	relayDataDir string
+	webBin       string
+	webListen    string
+	webRoot      string
+	webVarDir    string
+	webName      string
+	webPassword  string
+	webLogLevel  string
 	wwwDir       string
 	proxy        *httputil.ReverseProxy
 	allowAnonDev bool
@@ -92,6 +99,7 @@ type Server struct {
 	relayCfg   RelayConfig
 	relayCmd   *exec.Cmd
 	relayError string
+	webCmd     *exec.Cmd
 }
 
 func defaultRelayConfig() RelayConfig {
@@ -112,6 +120,11 @@ func main() {
 		dataDir      = flag.String("data-dir", "./data", "Private app data directory")
 		relayBin     = flag.String("relay-bin", "", "Path to airhand-server binary")
 		relayDataDir = flag.String("relay-data-dir", "", "Directory containing airhand-server cert.pem")
+		webBin       = flag.String("web-bin", "", "Path to airhand-web binary (managed & restarted on relay switch)")
+		webListen    = flag.String("web-listen", "", "Internal listen addr for managed airhand-web (e.g. 127.0.0.1:14433)")
+		webVarDir    = flag.String("web-var-dir", "", "Directory for airhand-web cert/key/identity/trust")
+		webName      = flag.String("web-name", "Airhand (fnOS)", "AIRHAND_NAME for managed airhand-web")
+		webLogLevel  = flag.String("web-log-level", "info", "RUST_LOG level for managed airhand-web")
 		prefix       = flag.String("prefix", "/app/cloud.skyp.airhand", "fnOS gateway URL prefix to strip")
 		allowAnonDev = flag.Bool("allow-anon-dev", false, "Allow anonymous local testing without X-Trim-Userid")
 	)
@@ -144,6 +157,13 @@ func main() {
 		dataDir:      *dataDir,
 		relayBin:     *relayBin,
 		relayDataDir: *relayDataDir,
+		webBin:       *webBin,
+		webListen:    *webListen,
+		webRoot:      *wwwDir,
+		webVarDir:    *webVarDir,
+		webName:      *webName,
+		webPassword:  os.Getenv("AIRHAND_WEB_PASSWORD"),
+		webLogLevel:  *webLogLevel,
 		wwwDir:       *wwwDir,
 		proxy:        proxy,
 		allowAnonDev: *allowAnonDev,
@@ -154,6 +174,12 @@ func main() {
 		if err := srv.startLocalRelayLocked(); err != nil {
 			srv.relayError = err.Error()
 			log.Printf("warning: failed to start local relay: %v", err)
+		}
+	}
+	if srv.webBin != "" && srv.webListen != "" {
+		if err := srv.restartWebLocked(); err != nil {
+			srv.relayError = err.Error()
+			log.Printf("warning: failed to start managed airhand-web: %v", err)
 		}
 	}
 
@@ -201,6 +227,7 @@ func main() {
 	}
 
 	srv.mu.Lock()
+	srv.stopWebLocked()
 	srv.stopLocalRelayLocked()
 	srv.mu.Unlock()
 	for _, ln := range listeners {
@@ -676,6 +703,97 @@ func (s *Server) startLocalRelayLocked() error {
 	return nil
 }
 
+func (s *Server) activeRelayTargetLocked() (string, string) {
+	switch s.relayCfg.Mode {
+	case "local":
+		fp := ""
+		if p := s.readLocalFingerprint(); p != nil {
+			fp = *p
+		}
+		return fmt.Sprintf("127.0.0.1:%d", s.relayCfg.Port), fp
+	case "custom":
+		return strings.TrimSpace(s.relayCfg.CustomAddress), strings.TrimSpace(s.relayCfg.CustomFingerprint)
+	default:
+		return officialRelayAddress, officialRelayFingerprint
+	}
+}
+
+func (s *Server) stopWebLocked() {
+	if s.webCmd == nil || s.webCmd.Process == nil {
+		s.webCmd = nil
+		return
+	}
+	_ = s.webCmd.Process.Signal(syscall.SIGTERM)
+	done := make(chan struct{})
+	go func(c *exec.Cmd) {
+		_, _ = c.Process.Wait()
+		close(done)
+	}(s.webCmd)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		_ = s.webCmd.Process.Kill()
+	}
+	s.webCmd = nil
+}
+
+func (s *Server) restartWebLocked() error {
+	if s.webBin == "" || s.webListen == "" {
+		return nil
+	}
+	if _, err := os.Stat(s.webBin); err != nil {
+		return fmt.Errorf("airhand-web not found: %w", err)
+	}
+	s.stopWebLocked()
+	if s.webVarDir != "" {
+		_ = os.MkdirAll(s.webVarDir, 0o700)
+	}
+	targetAddr, targetFp := s.activeRelayTargetLocked()
+	logLevel := s.webLogLevel
+	if logLevel == "" {
+		logLevel = "info"
+	}
+	cmd := exec.Command(s.webBin)
+	env := append(os.Environ(),
+		"NO_COLOR=1",
+		"AIRHAND_NAME="+s.webName,
+		"AIRHAND_WEB_LISTEN="+s.webListen,
+		"AIRHAND_WEB_ROOT="+s.webRoot,
+		"AIRHAND_WEB_PASSWORD="+s.webPassword,
+		"AIRHAND_SERVER="+targetAddr,
+		"AIRHAND_SERVER_FP="+targetFp,
+		"RUST_LOG="+logLevel+",quinn=warn,quinn_proto=warn",
+	)
+	if s.webVarDir != "" {
+		env = append(env,
+			"AIRHAND_WEB_CERT="+filepath.Join(s.webVarDir, "cert.pem"),
+			"AIRHAND_WEB_KEY="+filepath.Join(s.webVarDir, "key.pem"),
+			"AIRHAND_WEB_IDENTITY="+filepath.Join(s.webVarDir, "controller-key.txt"),
+			"AIRHAND_SERVER_TRUST="+filepath.Join(s.webVarDir, "server-trust.txt"),
+		)
+	}
+	cmd.Env = env
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	log.Printf("starting managed airhand-web on %s (mode=%s, relay=%s, pinned=%v)", s.webListen, s.relayCfg.Mode, targetAddr, targetFp != "")
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	s.webCmd = cmd
+	go func(c *exec.Cmd) {
+		_ = c.Wait()
+	}(cmd)
+	for i := 0; i < 30; i++ {
+		conn, err := net.DialTimeout("tcp", s.webListen, 100*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("airhand-web did not start listening on %s in time", s.webListen)
+}
+
 func (s *Server) stopLocalRelayLocked() {
 	if s.relayCmd == nil || s.relayCmd.Process == nil {
 		s.relayCmd = nil
@@ -748,6 +866,11 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			s.stopLocalRelayLocked()
+		}
+		if s.webBin != "" && s.webListen != "" {
+			if err := s.restartWebLocked(); err != nil {
+				s.relayError = err.Error()
+			}
 		}
 		status := s.buildRelayStatusLocked()
 		s.mu.Unlock()
