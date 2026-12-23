@@ -214,26 +214,30 @@ export function FnnasRelayGroup() {
           <p className="row-desc">{modes.find((m) => m.id === mode)?.desc}</p>
         </div>
 
-        <div className="row stack">
-          <div className="row-title">{t("fnnas.relay.activeAddress")}</div>
-          <div className="fnnas-copy-row">
-            <code className="mono fnnas-code-box">
-              {displayAddress || t("fnnas.relay.notConfigured")}
-            </code>
-            <CopyValueButton text={displayAddress} />
-          </div>
-        </div>
+        {mode !== "custom" && (
+          <>
+            <div className="row stack">
+              <div className="row-title">{t("fnnas.relay.activeAddress")}</div>
+              <div className="fnnas-copy-row">
+                <code className="mono fnnas-code-box">
+                  {displayAddress || t("fnnas.relay.notConfigured")}
+                </code>
+                <CopyValueButton text={displayAddress} />
+              </div>
+            </div>
 
-        <div className="row stack">
-          <div className="row-title">{t("fnnas.relay.fingerprint")}</div>
-          <div className="fnnas-copy-row">
-            <code className="mono fnnas-code-box fnnas-fp-box">
-              {displayFingerprint || t("fnnas.relay.fingerprintMissing")}
-            </code>
-            <CopyValueButton text={displayFingerprint} />
-          </div>
-          <p className="row-desc">{t("fnnas.relay.fingerprintHint")}</p>
-        </div>
+            <div className="row stack">
+              <div className="row-title">{t("fnnas.relay.fingerprint")}</div>
+              <div className="fnnas-copy-row">
+                <code className="mono fnnas-code-box fnnas-fp-box">
+                  {displayFingerprint || t("fnnas.relay.fingerprintMissing")}
+                </code>
+                <CopyValueButton text={displayFingerprint} />
+              </div>
+              <p className="row-desc">{t("fnnas.relay.fingerprintHint")}</p>
+            </div>
+          </>
+        )}
 
         {mode === "local" && (
           <>
@@ -276,58 +280,55 @@ export function FnnasRelayGroup() {
               <label className="row-title" htmlFor="fnnas-relay-custom-addr">
                 {t("fnnas.relay.customAddress")}
               </label>
-              <input
-                id="fnnas-relay-custom-addr"
-                type="text"
-                className="text-input mono"
-                placeholder="relay.example.com:4433"
-                value={customAddress}
-                onChange={(e) => setCustomAddress(e.target.value)}
-                autoComplete="off"
-                spellCheck={false}
-              />
+              <div className="fnnas-copy-row">
+                <input
+                  id="fnnas-relay-custom-addr"
+                  type="text"
+                  className="text-input mono"
+                  placeholder="relay.example.com:4433"
+                  value={customAddress}
+                  onChange={(e) => setCustomAddress(e.target.value)}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <CopyValueButton text={customAddress.trim()} />
+              </div>
             </div>
             <div className="row stack">
               <label className="row-title" htmlFor="fnnas-relay-custom-fp">
                 {t("fnnas.relay.customFingerprint")}
               </label>
-              <input
-                id="fnnas-relay-custom-fp"
-                type="text"
-                className="text-input mono"
-                placeholder="SHA-256 hex (64 chars)"
-                value={customFingerprint}
-                onChange={(e) => setCustomFingerprint(e.target.value)}
-                autoComplete="off"
-                spellCheck={false}
-              />
+              <div className="fnnas-copy-row">
+                <input
+                  id="fnnas-relay-custom-fp"
+                  type="text"
+                  className="text-input mono"
+                  placeholder="SHA-256 hex (64 chars)"
+                  value={customFingerprint}
+                  onChange={(e) => setCustomFingerprint(e.target.value)}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <CopyValueButton text={customFingerprint.trim()} />
+              </div>
             </div>
           </>
         )}
 
-        <div className="row stack">
-          <div className="row-title">{t("fnnas.relay.hostIpsTitle")}</div>
-          {hostAddresses.length > 0 ? (
-            <div className="fnnas-ip-list">
-              {hostAddresses.map((entry) => {
-                const combined = `${entry.family === "ipv6" ? `[${entry.ip}]` : entry.ip}:${parsedPort}`;
-                return (
-                  <div className="fnnas-ip-item" key={`${entry.interfaceName}-${entry.ip}`}>
-                    <div className="fnnas-ip-meta">
-                      <span className="badge">{entry.interfaceName}</span>
-                      <code className="mono">{combined}</code>
-                    </div>
-                    <div className="fnnas-ip-actions">
-                      {mode === "custom" && (
-                        <button
-                          type="button"
-                          className="text-btn"
-                          onClick={() => setCustomAddress(combined)}
-                        >
-                          {t("fnnas.relay.useAddress")}
-                        </button>
-                      )}
-                      {mode === "local" && (
+        {mode === "local" && (
+          <div className="row stack">
+            <div className="row-title">{t("fnnas.relay.hostIpsTitle")}</div>
+            {hostAddresses.length > 0 ? (
+              <div className="fnnas-ip-list">
+                {hostAddresses.map((entry) => {
+                  const combined = `${entry.family === "ipv6" ? `[${entry.ip}]` : entry.ip}:${parsedPort}`;
+                  return (
+                    <div className="fnnas-ip-item" key={`${entry.interfaceName}-${entry.ip}`}>
+                      <div className="fnnas-ip-meta">
+                        <span className="badge">{entry.interfaceName}</span>
+                        <code className="mono">{combined}</code>
+                      </div>
+                      <div className="fnnas-ip-actions">
                         <button
                           type="button"
                           className="text-btn"
@@ -335,17 +336,17 @@ export function FnnasRelayGroup() {
                         >
                           {t("fnnas.relay.useHost")}
                         </button>
-                      )}
-                      <CopyValueButton text={combined} />
+                        <CopyValueButton text={combined} />
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <p className="row-desc">{t("fnnas.relay.hostIpsEmpty")}</p>
-          )}
-        </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="row-desc">{t("fnnas.relay.hostIpsEmpty")}</p>
+            )}
+          </div>
+        )}
 
         {(status.error || notice) && (
           <div className={`row fnnas-relay-notice ${notice?.tone === "good" ? "good" : "bad"}`} role="status">
