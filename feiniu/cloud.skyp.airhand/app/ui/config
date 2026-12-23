@@ -4,6 +4,7 @@
       "title": "Airhand",
       "icon": "images/icon_{0}.png",
       "type": "url",
+      "protocol": "",
       "gatewayPrefix": "/app/airhand",
       "gatewaySocket": "app.sock",
       "url": "/app/airhand/",

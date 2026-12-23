@@ -169,9 +169,11 @@ func main() {
 		if err != nil {
 			log.Fatalf("listen unix %s: %v", *socketPath, err)
 		}
-		_ = os.Chmod(*socketPath, 0o660)
+		if err := os.Chmod(*socketPath, 0o666); err != nil {
+			log.Printf("warning: chmod 0666 %s: %v", *socketPath, err)
+		}
 		listeners = append(listeners, ln)
-		log.Printf("listening on unix:%s", *socketPath)
+		log.Printf("listening on unix:%s (mode=0666)", *socketPath)
 		go func() { errCh <- http.Serve(ln, handler) }()
 	}
 
@@ -208,46 +210,137 @@ func main() {
 	}
 }
 
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func stripPrefix(rawPath, prefix string) string {
+	p := prefix
+	if p == "" {
+		return rawPath
+	}
+	p = strings.TrimSuffix(p, "/")
+	if rawPath == p {
+		return "/"
+	}
+	if strings.HasPrefix(rawPath, p+"/") {
+		stripped := strings.TrimPrefix(rawPath, p)
+		if stripped == "" {
+			return "/"
+		}
+		return stripped
+	}
+	return rawPath
+}
+
+func (s *Server) safeStaticPath(reqPath string) (string, bool) {
+	if s.wwwDir == "" {
+		return "", false
+	}
+	if strings.Contains(reqPath, "\x00") || strings.Contains(reqPath, "..") {
+		return "", false
+	}
+	clean := filepath.Clean("/" + reqPath)
+	rel := strings.TrimPrefix(clean, "/")
+	base, err := filepath.Abs(s.wwwDir)
+	if err != nil {
+		return "", false
+	}
+	target := filepath.Join(base, filepath.FromSlash(rel))
+	targetAbs, err := filepath.Abs(target)
+	if err != nil {
+		return "", false
+	}
+	if targetAbs != base && !strings.HasPrefix(targetAbs, base+string(filepath.Separator)) {
+		return "", false
+	}
+	return targetAbs, true
+}
+
 func (s *Server) routes() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-		if s.prefix != "" && (path == s.prefix || strings.HasPrefix(path, s.prefix+"/")) {
-			stripped := strings.TrimPrefix(path, s.prefix)
-			if stripped == "" {
-				stripped = "/"
-			}
-			r2 := r.Clone(r.Context())
-			r2.URL.Path = stripped
-			r = r2
-			path = stripped
+		origPath := r.URL.Path
+		if strings.Contains(origPath, "..") || strings.Contains(r.URL.RawPath, "..") {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
 		}
 
-		switch path {
-		case "/api/fnnas/identity":
-			s.handleIdentity(w, r)
-		case "/api/fnnas/devices":
-			s.handleDevices(w, r)
-		case "/api/fnnas/relay":
-			s.handleRelay(w, r)
-		default:
-			if s.wwwDir != "" && (strings.HasPrefix(path, "/assets/") || strings.HasPrefix(path, "/downloads/") || path == "/" || path == "/index.html" || !strings.HasPrefix(path, "/ws") && !strings.HasPrefix(path, "/api/")) {
-				fileServer := http.FileServer(http.Dir(s.wwwDir))
-				target := filepath.Join(s.wwwDir, filepath.Clean(path))
-				if st, err := os.Stat(target); err == nil && !st.IsDir() {
-					fileServer.ServeHTTP(w, r)
-					return
-				}
-				if path == "/" || path == "/index.html" || !strings.Contains(filepath.Base(path), ".") {
-					http.ServeFile(w, r, filepath.Join(s.wwwDir, "index.html"))
-					return
-				}
+		path := stripPrefix(origPath, s.prefix)
+		if !strings.HasPrefix(path, "/") {
+			path = "/" + path
+		}
+
+		r2 := r
+		if path != origPath {
+			cloned := r.Clone(r.Context())
+			cloned.URL.Path = path
+			cloned.URL.RawPath = ""
+			r2 = cloned
+		}
+
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		defer func() {
+			// Skip noisy WebSocket hijack logs when status already changed.
+			if r.Header.Get("Upgrade") == "" {
+				log.Printf("%s %s -> %s (%d)", r.Method, origPath, path, rec.status)
 			}
+		}()
+
+		switch path {
+		case "/healthz":
+			rec.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			rec.WriteHeader(http.StatusOK)
+			_, _ = rec.Write([]byte("ok"))
+			return
+		case "/api/fnnas/identity":
+			s.handleIdentity(rec, r2)
+			return
+		case "/api/fnnas/devices":
+			s.handleDevices(rec, r2)
+			return
+		case "/api/fnnas/relay":
+			s.handleRelay(rec, r2)
+			return
+		}
+
+		// WebSocket and non-fnnas API requests always go to upstream airhand-web.
+		if path == "/ws" || strings.HasPrefix(path, "/ws/") || strings.HasPrefix(path, "/api/") {
 			if s.proxy != nil {
-				s.proxy.ServeHTTP(w, r)
+				s.proxy.ServeHTTP(rec, r2)
 				return
 			}
-			http.NotFound(w, r)
+			http.NotFound(rec, r2)
+			return
 		}
+
+		// Serve built frontend static assets (handles /, /index.html, /assets/*, /downloads/*, SPA fallback).
+		if s.wwwDir != "" {
+			if target, ok := s.safeStaticPath(path); ok {
+				if st, err := os.Stat(target); err == nil && !st.IsDir() {
+					http.ServeFile(rec, r2, target)
+					return
+				}
+			}
+			if path == "/" || path == "/index.html" || !strings.Contains(filepath.Base(path), ".") {
+				indexPath := filepath.Join(s.wwwDir, "index.html")
+				if _, err := os.Stat(indexPath); err == nil {
+					http.ServeFile(rec, r2, indexPath)
+					return
+				}
+			}
+		}
+
+		if s.proxy != nil {
+			s.proxy.ServeHTTP(rec, r2)
+			return
+		}
+		http.NotFound(rec, r2)
 	})
 }
 

@@ -337,11 +337,19 @@ start_app() {
       sleep 0.2
       if ! check_pid "$gw_pid" "fnnas-gateway"; then
         rm -f "$GATEWAY_PID_FILE" 2>/dev/null || true
-        fail_user "启动失败：飞牛统一网关中间层（fnnas-gateway）退出。"
+        local gw_reason=""
+        [ -f "$GATEWAY_LOG" ] && gw_reason="$(tail -n 5 "$GATEWAY_LOG" 2>/dev/null | tr '\n' ' ')"
+        fail_user "启动失败：飞牛统一网关中间层（fnnas-gateway）退出。${gw_reason:+详情：${gw_reason}}"
       fi
-      [ -S "$GATEWAY_SOCK" ] && break
+      if [ -S "$GATEWAY_SOCK" ]; then
+        chmod 666 "$GATEWAY_SOCK" 2>/dev/null || true
+        break
+      fi
       j=$((j + 1))
     done
+    if [ ! -S "$GATEWAY_SOCK" ]; then
+      fail_user "启动失败：飞牛统一网关 Socket（${GATEWAY_SOCK}）未就绪。"
+    fi
   fi
 }
 
