@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -76,12 +75,12 @@ func TestGatewayPrefixedAndStrippedRoutes(t *testing.T) {
 		{"stripped download", "/downloads/Airhand.exe", 200, "MZTEST", nil},
 		{"prefixed ws", "/app/cloud.skyp.airhand/ws", 200, "UPSTREAM:/ws", nil},
 		{"stripped ws", "/ws", 200, "UPSTREAM:/ws", nil},
-		{"prefixed identity", "/app/cloud.skyp.airhand/api/fnnas/identity", 200, `"userId":"1000"`, map[string]string{
+		{"prefixed identity disabled", "/app/cloud.skyp.airhand/api/fnnas/identity", 404, "404", map[string]string{
 			"X-Trim-Userid":   "1000",
 			"X-Trim-Username": "alice",
 			"X-Trim-Isadmin":  "true",
 		}},
-		{"stripped identity", "/api/fnnas/identity", 200, `"username":"bob"`, map[string]string{
+		{"stripped identity disabled", "/api/fnnas/identity", 404, "404", map[string]string{
 			"X-Trim-Userid":   "1001",
 			"X-Trim-Username": "bob",
 			"X-Trim-Isadmin":  "false",
@@ -109,27 +108,16 @@ func TestGatewayPrefixedAndStrippedRoutes(t *testing.T) {
 	}
 }
 
-func TestDevicesRequireTrustedHeader(t *testing.T) {
+func TestDevicesEndpointDisabledWithoutGateway(t *testing.T) {
 	srv, _ := newTestServer(t)
 	h := srv.routes()
 
-	req := httptest.NewRequest(http.MethodGet, "/app/cloud.skyp.airhand/api/fnnas/devices", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/fnnas/devices", nil)
+	req.Header.Set("X-Trim-Userid", "1000")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without X-Trim-Userid, got %d", rr.Code)
-	}
-
-	req2 := httptest.NewRequest(http.MethodGet, "/app/cloud.skyp.airhand/api/fnnas/devices", nil)
-	req2.Header.Set("X-Trim-Userid", "1000")
-	rr2 := httptest.NewRecorder()
-	h.ServeHTTP(rr2, req2)
-	if rr2.Code != http.StatusOK {
-		t.Fatalf("expected 200 with X-Trim-Userid, got %d", rr2.Code)
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(rr2.Body.Bytes(), &payload); err != nil {
-		t.Fatalf("invalid json: %v", err)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for disabled gateway endpoint, got %d", rr.Code)
 	}
 }
 
@@ -143,23 +131,8 @@ func TestDirectTCPStripsSpoofedTrimHeaders(t *testing.T) {
 	req.Header.Set("X-Trim-Isadmin", "true")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", rr.Code)
-	}
-	var id Identity
-	if err := json.Unmarshal(rr.Body.Bytes(), &id); err != nil {
-		t.Fatalf("invalid json: %v", err)
-	}
-	if id.Authenticated || id.UserID != "" || id.IsAdmin {
-		t.Fatalf("expected spoofed headers to be stripped over TCP, got %+v", id)
-	}
-
-	req2 := httptest.NewRequest(http.MethodGet, "/api/fnnas/devices", nil)
-	req2.Header.Set("X-Trim-Userid", "1000")
-	rr2 := httptest.NewRecorder()
-	h.ServeHTTP(rr2, req2)
-	if rr2.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 over untrusted TCP even with spoofed X-Trim-Userid, got %d", rr2.Code)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for disabled identity endpoint, got %d", rr.Code)
 	}
 }
 

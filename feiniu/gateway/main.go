@@ -366,14 +366,11 @@ func (s *Server) routes() http.Handler {
 			rec.WriteHeader(http.StatusOK)
 			_, _ = rec.Write([]byte("ok"))
 			return
-		case "/api/fnnas/identity":
-			s.handleIdentity(rec, r2)
-			return
-		case "/api/fnnas/devices":
-			s.handleDevices(rec, r2)
-			return
 		case "/api/fnnas/relay":
 			s.handleRelay(rec, r2)
+			return
+		case "/api/fnnas/identity", "/api/fnnas/devices":
+			http.NotFound(rec, r2)
 			return
 		}
 

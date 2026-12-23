@@ -306,11 +306,10 @@ start_app() {
       printf '{\n  "mode": "%s",\n  "port": %s,\n  "externalHost": "",\n  "customAddress": "",\n  "customFingerprint": "",\n  "maxSessions": 4,\n  "maxFileSize": "50MiB"\n}\n' "$init_mode" "$RELAY_PORT" > "${PKGVAR}/fnnas/relay.json"
     fi
 
-    log_msg "$GATEWAY_LOG" "Starting fnnas-gateway on 0.0.0.0:${WEB_PORT} and unix:${GATEWAY_SOCK} (managed airhand-web on 127.0.0.1:${internal_web_port})..."
+    log_msg "$GATEWAY_LOG" "Starting fnnas-gateway on http+https://0.0.0.0:${WEB_PORT} (managed airhand-web on 127.0.0.1:${internal_web_port})..."
     AIRHAND_WEB_PASSWORD="${WEB_PASSWORD}" \
     "$gw_bin" \
       --listen "0.0.0.0:${WEB_PORT}" \
-      --socket "$GATEWAY_SOCK" \
       --upstream "http://127.0.0.1:${internal_web_port}" \
       --www "${APPDEST}/www" \
       --data-dir "${PKGVAR}/fnnas" \
@@ -320,8 +319,7 @@ start_app() {
       --web-listen "127.0.0.1:${internal_web_port}" \
       --web-var-dir "${PKGVAR}/web" \
       --web-name "${CLIENT_NAME}" \
-      --web-log-level "${LOG_LEVEL}" \
-      --prefix "/app/cloud.skyp.airhand" >> "$GATEWAY_LOG" 2>&1 &
+      --web-log-level "${LOG_LEVEL}" >> "$GATEWAY_LOG" 2>&1 &
     local gw_pid="$!"
     printf '%s\n' "$gw_pid" > "$GATEWAY_PID_FILE"
     local j=0
@@ -331,17 +329,10 @@ start_app() {
         rm -f "$GATEWAY_PID_FILE" 2>/dev/null || true
         local gw_reason=""
         [ -f "$GATEWAY_LOG" ] && gw_reason="$(tail -n 5 "$GATEWAY_LOG" 2>/dev/null | tr '\n' ' ')"
-        fail_user "启动失败：飞牛统一网关中间层（fnnas-gateway）退出。${gw_reason:+详情：${gw_reason}}"
-      fi
-      if [ -S "$GATEWAY_SOCK" ]; then
-        chmod 666 "$GATEWAY_SOCK" 2>/dev/null || true
-        break
+        fail_user "启动失败：飞牛中继管理服务（fnnas-gateway）退出。${gw_reason:+详情：${gw_reason}}"
       fi
       j=$((j + 1))
     done
-    if [ ! -S "$GATEWAY_SOCK" ]; then
-      fail_user "启动失败：飞牛统一网关 Socket（${GATEWAY_SOCK}）未就绪。"
-    fi
     return 0
   fi
 

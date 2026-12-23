@@ -8,9 +8,8 @@
 // * 关于：版本、GitHub 仓库、配置文件、快捷键、卸载（macOS）、退出 Airhand。
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api, toProblem, type HostState, type PrivacyChange, type Problem, type Relay, type ServerConfig, type UpdateChannel, type UpdateStatus } from "../lib/api";
-import { hostAction, loadDevices, trackAppearanceSave } from "../lib/actions";
+import { hostAction, trackAppearanceSave } from "../lib/actions";
 import { copyText } from "../lib/clipboard";
-import { fetchFnnasIdentity, loadTrustFnosDevices, saveTrustFnosDevices, type FnnasIdentity } from "../lib/fnnas";
 import { setLang, t, useLang, useT, type Lang, type MsgKey } from "../lib/i18n";
 import { problemText, updateProblemText } from "../lib/messages";
 import { localImage } from "../lib/local-image";
@@ -254,29 +253,6 @@ function GeneralPage() {
   const playRemoteSound = useStore((s) => s.playRemoteSound);
   const soundSaveFailed = useStore((s) => s.soundSaveFailed);
   const web = api.kind === "web";
-  const [trustDevices, setTrustDevices] = useState<boolean>(() => loadTrustFnosDevices());
-  const [identity, setIdentity] = useState<FnnasIdentity | null>(null);
-
-  useEffect(() => {
-    if (!web) return;
-    let live = true;
-    void fetchFnnasIdentity().then((id) => {
-      if (live) setIdentity(id);
-    });
-    return () => {
-      live = false;
-    };
-  }, [web]);
-
-  const handleToggleTrustDevices = (next: boolean) => {
-    setTrustDevices(next);
-    saveTrustFnosDevices(next);
-    if (next) {
-      void loadDevices();
-    } else {
-      store.setDevices(store.get().devices, false);
-    }
-  };
 
   return (
     <>
@@ -306,20 +282,6 @@ function GeneralPage() {
           </span>
         </Row>
       </Group>
-      {web && (
-        <Group title={t("fnnas.trustDevices.group")}>
-          <ToggleRow
-            title={t("fnnas.trustDevices.title")}
-            desc={
-              identity?.authenticated
-                ? t("fnnas.trustDevices.descAuthed", { user: identity.username || identity.userId })
-                : t("fnnas.trustDevices.desc")
-            }
-            checked={trustDevices}
-            onChange={handleToggleTrustDevices}
-          />
-        </Group>
-      )}
     </>
   );
 }
