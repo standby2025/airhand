@@ -418,6 +418,7 @@ const en: Record<MsgKey, Msg> = {
   "devices.saveFailed": "Couldn't save devices or preferences. Check your privacy and host mute settings next time you open the console.",
   "devices.none": "No connections yet",
   "devices.hintWeb": "This list clears when you reload the page.",
+  "devices.hintWebSaved": "Password protection enabled: recent connections are saved without resume tokens.",
   "devices.empty": "Devices you connect to are saved here for one-click access.",
   "devices.clearSearch": "Clear search",
   "devices.search": "Search by name or code",

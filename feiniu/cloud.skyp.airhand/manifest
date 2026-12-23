@@ -1,7 +1,7 @@
 appname=cloud.skyp.airhand
-version=0.5.7-10
+version=0.5.7-12
 display_name=Airhand
-desc=Airhand 远程桌面网页控制台（基于上游 sqlpxc/airhand v0.5.7 构建打包）。<br><br>核心功能：<br>1. 浏览器免客户端远控：通过网页端直接连接和控制远端设备，支持局域网 HTTP MSE 降级解码<br>2. 内置全平台客户端下载：提供 Windows / macOS / Linux / Android / iOS 全部 7 个安装包本地下载<br>3. 三模式中继管理：默认官方中继（39.105.40.56:4433，内置证书指纹校验），支持切换飞牛本机中继（UDP 4433）或用户自定义中继，完整展示并一键复制证书指纹及本机可用 IP<br>4. 统一网关与账号隔离：接入飞牛统一网关（app.sock），按账号隔离保存最近连接记录（设置中可关闭「信任飞牛授权保存设备登录的记录」）<br>5. 内置排查指南：在「设置 → FAQ」中查看 HTTP 解码及客户端签名提示解决方法<br><br>提示：默认使用 TCP 4433（同时支持 HTTP 与 HTTPS），安装时可自定义端口；如需最佳画质与音频体验，推荐使用 HTTPS 访问。
+desc=Airhand 远程桌面网页控制台（基于上游 sqlpxc/airhand v0.5.7 构建打包）。<br><br>核心功能：<br>1. 浏览器免客户端远控：通过网页端直接连接和控制远端设备，支持局域网 HTTP MSE 降级解码<br>2. 内置全平台客户端下载：提供 Windows / macOS / Linux / Android / iOS 全部 7 个安装包本地下载<br>3. 三模式中继管理：默认官方中继（39.105.40.56:4433，内置证书指纹校验），支持切换飞牛本机中继（UDP 4433）或用户自定义中继，完整展示并一键复制证书指纹及本机可用 IP<br>4. 密码门控的脱敏设备记录：仅当设置访问密码（AIRHAND_WEB_PASSWORD）时持久化最近连接（0600 原子写入，严格剔除 resume 免确认续连凭证）；未设密码时保持仅内存模式<br>5. 内置排查指南：在「设置 → FAQ」中查看 HTTP 解码及客户端签名提示解决方法<br><br>提示：默认使用 TCP 4433（同时支持 HTTP 与 HTTPS），安装时可自定义端口；如需最佳画质与音频体验，推荐使用 HTTPS 访问。
 platform=x86
 source=thirdparty
 maintainer=sqlpxc
@@ -15,4 +15,4 @@ service_port=${wizard_web_port}
 checkport=true
 ctl_stop=true
 disable_authorization_path=true
-changelog=飞牛适配补丁包（x86 v0.5.7-10，基于上游 v0.5.7）：<br>1. 精简「设置 → 服务器 → 飞牛中继管理」界面：仅在「飞牛本机中继」模式展示本机可用网卡 IP 列表；「用户自定义」模式移除重复的只读地址/指纹展示行，仅保留带复制按钮的可编辑输入框；「官方中继」模式仅展示只读地址与指纹（含复制）<br>2. 保留同端口 HTTP/HTTPS 双协议支持、WebSocket 直通、三模式切换自动重启 airhand-web、HTTP MSE 降级解码（390568 实测出画）、移动端布局修复（375×812）、全平台 7 个客户端下载与 FAQ（Q1+Q2）<br><br>上游功能更新（v0.5.5–v0.5.7）：<br>v0.5.5：<br>- 移动端支持保存并切换多个中继服务器<br>- 桌面端与 Android 支持通过代理进行签名更新<br>- 移动端新增远程桌面悬浮鼠标<br>v0.5.6：<br>- 新增可选 RIV 混合桌面串流，并将 RIV 纳入标准桌面端与 Web 端构建<br>v0.5.7：<br>- RIV 升级至 v0.1.1/v0.1.2（支持 NVENC AV1/HEVC 协商及无损模式）<br>- 已保存设备列表显示在线状态
+changelog=飞牛适配补丁包（x86 v0.5.7-12，基于上游 v0.5.7）：<br>1. 同步更新「设置 → FAQ」全部 4 条内容：Q1 补充 HTTP 远程声音不可用提示说明；Q2 保留未签名客户端说明；Q3 新增密码门控最近连接持久化与登录用户名随意填写说明；Q4 新增「飞牛 AirHand 交流群」微信二维码（有效期至 12 月 30 日）<br>2. 完整保留 v0.5.7-11 已验证能力：密码门控的脱敏最近连接持久化（0600 原子写入、严格剔除 resume）、airhand_auth Cookie/Basic Auth 与 airhand-web 鉴权对齐、端口服务模式、同端口 HTTP/HTTPS 双协议嗅探、三模式中继管理精简 UI、HTTP MSE 降级解码、移动端布局修复与 7 平台客户端下载<br><br>上游功能更新（v0.5.5–v0.5.7）：<br>v0.5.5：<br>- 移动端支持保存并切换多个中继服务器<br>- 桌面端与 Android 支持通过代理进行签名更新<br>- 移动端新增远程桌面悬浮鼠标<br>v0.5.6：<br>- 新增可选 RIV 混合桌面串流，并将 RIV 纳入标准桌面端与 Web 端构建<br>v0.5.7：<br>- RIV 升级至 v0.1.1/v0.1.2（支持 NVENC AV1/HEVC 协商及无损模式）<br>- 已保存设备列表显示在线状态
