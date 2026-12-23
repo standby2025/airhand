@@ -11,7 +11,9 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -41,7 +43,29 @@ const (
 	officialRelayPort        = 4433
 	officialRelayAddress     = "39.105.40.56:4433"
 	officialRelayFingerprint = "5c1e5ad85089bfa938b8b7f5008076c42ad6dfe3aee5e623300ef93d0efa8fbe"
+	authCookieName           = "airhand_auth"
+	maxSavedDevices          = 50
 )
+
+// SanitizedDevice stores only non-credential device metadata and preferences.
+// The `resume` token is intentionally omitted so saved records can never bypass
+// host confirmation/PIN. `hostKey` is kept optional for TOFU verification.
+type SanitizedDevice struct {
+	Server          string          `json:"server"`
+	Code            string          `json:"code"`
+	Alias           *string         `json:"alias"`
+	Name            string          `json:"name"`
+	OS              string          `json:"os"`
+	LastUsed        int64           `json:"lastUsed"`
+	Quality         json.RawMessage `json:"quality"`
+	Mouse           json.RawMessage `json:"mouse,omitempty"`
+	SwapCtrlCommand *bool           `json:"swapCtrlCommand,omitempty"`
+	AutoPrivacy     *bool           `json:"autoPrivacy,omitempty"`
+	AutoHostMute    *bool           `json:"autoHostMute,omitempty"`
+	ViewStyle       json.RawMessage `json:"viewStyle,omitempty"`
+	VirtualDisplay  json.RawMessage `json:"virtualDisplay,omitempty"`
+	HostKey         *string         `json:"hostKey,omitempty"`
+}
 
 type Identity struct {
 	Authenticated bool   `json:"authenticated"`
@@ -367,9 +391,15 @@ func (s *Server) routes() http.Handler {
 			_, _ = rec.Write([]byte("ok"))
 			return
 		case "/api/fnnas/relay":
+			if !s.requireWebAuth(rec, r2) {
+				return
+			}
 			s.handleRelay(rec, r2)
 			return
-		case "/api/fnnas/identity", "/api/fnnas/devices":
+		case "/api/fnnas/devices":
+			s.handleDevices(rec, r2)
+			return
+		case "/api/fnnas/identity":
 			http.NotFound(rec, r2)
 			return
 		}
@@ -453,9 +483,111 @@ func extractIdentity(r *http.Request) Identity {
 	}
 }
 
-func (s *Server) deviceFilePath(userID string) string {
-	sum := sha256.Sum256([]byte("fnos-user:" + userID))
-	return filepath.Join(s.dataDir, "devices", hex.EncodeToString(sum[:])+".json")
+func webAuthToken(password string) string {
+	h := sha256.New()
+	h.Write([]byte("airhand-web-session\x00"))
+	h.Write([]byte(password))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func constantTimeSame(a, b string) bool {
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
+}
+
+func (s *Server) isRequestAuthenticated(r *http.Request) bool {
+	if s.webPassword == "" {
+		return true
+	}
+	wantToken := webAuthToken(s.webPassword)
+	for _, rawCookie := range r.Header.Values("Cookie") {
+		for _, part := range strings.Split(rawCookie, ";") {
+			kv := strings.TrimSpace(part)
+			if val, ok := strings.CutPrefix(kv, authCookieName+"="); ok {
+				if constantTimeSame(val, wantToken) {
+					return true
+				}
+			}
+		}
+	}
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		if scheme, encoded, ok := strings.Cut(strings.TrimSpace(auth), " "); ok && strings.EqualFold(scheme, "basic") {
+			if decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded)); err == nil {
+				_, pass, hasColon := strings.Cut(string(decoded), ":")
+				if !hasColon {
+					pass = ""
+				}
+				if constantTimeSame(pass, s.webPassword) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) requireWebAuth(w http.ResponseWriter, r *http.Request) bool {
+	if s.isRequestAuthenticated(r) {
+		return true
+	}
+	w.Header().Set("WWW-Authenticate", `Basic realm="Airhand", charset="UTF-8"`)
+	writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+	return false
+}
+
+func (s *Server) devicesFilePath() string {
+	if s.webVarDir != "" {
+		return filepath.Join(s.webVarDir, "devices.json")
+	}
+	return filepath.Join(s.dataDir, "devices.json")
+}
+
+func sanitizeDevices(raw []SanitizedDevice) []SanitizedDevice {
+	out := make([]SanitizedDevice, 0, len(raw))
+	for _, d := range raw {
+		d.Server = strings.TrimSpace(d.Server)
+		d.Code = strings.TrimSpace(d.Code)
+		if d.Server == "" || d.Code == "" {
+			continue
+		}
+		out = append(out, d)
+		if len(out) >= maxSavedDevices {
+			break
+		}
+	}
+	return out
+}
+
+func writeFileAtomic0600(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -474,55 +606,53 @@ func (s *Server) handleIdentity(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
-	id := extractIdentity(r)
-	userKey := id.UserID
-	if userKey == "" {
-		if !s.allowAnonDev {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "missing trusted gateway X-Trim-Userid header"})
-			return
+	if s.webPassword == "" {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "devices": nil})
+		case http.MethodPut:
+			writeJSON(w, http.StatusForbidden, map[string]any{"enabled": false, "error": "device persistence requires AIRHAND_WEB_PASSWORD"})
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
-		userKey = "local-dev-anonymous"
+		return
 	}
-	file := s.deviceFilePath(userKey)
+	if !s.requireWebAuth(w, r) {
+		return
+	}
+	file := s.devicesFilePath()
 
 	switch r.Method {
 	case http.MethodGet:
 		raw, err := os.ReadFile(file)
 		if err != nil {
-			writeJSON(w, http.StatusOK, map[string]any{"userId": userKey, "devices": []any{}})
+			writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "devices": []SanitizedDevice{}})
 			return
 		}
-		var devices []json.RawMessage
+		var devices []SanitizedDevice
 		if err := json.Unmarshal(raw, &devices); err != nil {
-			devices = []json.RawMessage{}
+			devices = []SanitizedDevice{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"userId": userKey, "devices": devices})
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "devices": sanitizeDevices(devices)})
 	case http.MethodPut:
 		var payload struct {
-			Devices []json.RawMessage `json:"devices"`
+			Devices []SanitizedDevice `json:"devices"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&payload); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json payload"})
 			return
 		}
-		if payload.Devices == nil {
-			payload.Devices = []json.RawMessage{}
-		}
-		data, err := json.MarshalIndent(payload.Devices, "", "  ")
+		clean := sanitizeDevices(payload.Devices)
+		data, err := json.MarshalIndent(clean, "", "  ")
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		tmp := file + ".tmp"
-		if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		if err := writeFileAtomic0600(file, data); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := os.Rename(tmp, file); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(payload.Devices)})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": true, "count": len(clean)})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}

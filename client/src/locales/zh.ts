@@ -425,6 +425,7 @@ export default {
   "devices.offline": "离线",
   "devices.none": "还没有连接记录",
   "devices.hintWeb": "记录仅在当前页面保留，刷新后清空",
+  "devices.hintWebSaved": "已启用访问密码：最近连接仅保存脱敏信息（不含免确认续连凭证）",
   "devices.saveFailed": "未能保存设备或偏好。重新打开控制台后，请检查自动防窥和被控端静音设置。",
   "devices.empty": "连接成功后，设备会自动保存在这里，方便下次连接。",
   "devices.clearSearch": "清除搜索",
