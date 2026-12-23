@@ -8,6 +8,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
@@ -248,6 +249,24 @@ func (sr *statusRecorder) WriteHeader(code int) {
 	sr.ResponseWriter.WriteHeader(code)
 }
 
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (sr *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := sr.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("underlying ResponseWriter does not implement http.Hijacker")
+	}
+	return h.Hijack()
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
 func stripPrefix(rawPath, prefix string) string {
 	p := prefix
 	if p == "" {
@@ -312,12 +331,21 @@ func (s *Server) routes() http.Handler {
 			r2 = cloned
 		}
 
+		// WebSocket upgrade requests must pass directly through the reverse proxy
+		// without ResponseWriter wrapping so Hijack succeeds reliably.
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || path == "/ws" || strings.HasPrefix(path, "/ws/") {
+			if s.proxy != nil {
+				log.Printf("%s %s -> %s (ws-proxy)", r.Method, origPath, path)
+				s.proxy.ServeHTTP(w, r2)
+				return
+			}
+			http.NotFound(w, r2)
+			return
+		}
+
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		defer func() {
-			// Skip noisy WebSocket hijack logs when status already changed.
-			if r.Header.Get("Upgrade") == "" {
-				log.Printf("%s %s -> %s (%d)", r.Method, origPath, path, rec.status)
-			}
+			log.Printf("%s %s -> %s (%d)", r.Method, origPath, path, rec.status)
 		}()
 
 		switch path {
@@ -836,6 +864,10 @@ func (s *Server) handleRelay(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Mode != "official" && req.Mode != "local" && req.Mode != "custom" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid relay mode"})
+			return
+		}
+		if req.Mode == "custom" && strings.TrimSpace(req.CustomAddress) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "custom relay address is required"})
 			return
 		}
 		s.mu.Lock()

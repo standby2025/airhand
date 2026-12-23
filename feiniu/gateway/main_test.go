@@ -186,3 +186,14 @@ func TestActiveRelayTargetModes(t *testing.T) {
 		t.Fatalf("custom mismatch: %s / %s", addr, fp)
 	}
 }
+
+func TestStatusRecorderImplementsHijacker(t *testing.T) {
+	rr := httptest.NewRecorder()
+	var w http.ResponseWriter = &statusRecorder{ResponseWriter: rr, status: http.StatusOK}
+	if _, ok := w.(http.Hijacker); !ok {
+		t.Fatal("statusRecorder must implement http.Hijacker for WebSocket upgrades")
+	}
+	if _, ok := w.(http.Flusher); !ok {
+		t.Fatal("statusRecorder must implement http.Flusher")
+	}
+}
