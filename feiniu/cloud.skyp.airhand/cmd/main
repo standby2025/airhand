@@ -282,14 +282,26 @@ start_app() {
     fi
   fi
 
+  local gw_bin="${APPDEST}/bin/fnnas-gateway"
+  local web_listen="0.0.0.0:${WEB_PORT}"
+  local internal_web_port="${WEB_PORT}"
+  if [ -f "$gw_bin" ]; then
+    if [ "$WEB_PORT" -le 55535 ]; then
+      internal_web_port=$((WEB_PORT + 10000))
+    else
+      internal_web_port=$((WEB_PORT - 10000))
+    fi
+    web_listen="127.0.0.1:${internal_web_port}"
+  fi
+
   local log_lines_before=0
   [ -f "$WEB_LOG" ] && log_lines_before="$(wc -l < "$WEB_LOG" 2>/dev/null || echo 0)"
 
-  log_msg "$WEB_LOG" "Starting airhand-web on 0.0.0.0:${WEB_PORT} (relay=${target_server}, pinned=$([ -n "$target_fp" ] && echo yes || echo no))..."
+  log_msg "$WEB_LOG" "Starting airhand-web on ${web_listen} (relay=${target_server}, pinned=$([ -n "$target_fp" ] && echo yes || echo no))..."
   local web_env=(
     "NO_COLOR=1"
     "AIRHAND_NAME=${CLIENT_NAME}"
-    "AIRHAND_WEB_LISTEN=0.0.0.0:${WEB_PORT}"
+    "AIRHAND_WEB_LISTEN=${web_listen}"
     "AIRHAND_WEB_ROOT=${APPDEST}/www"
     "AIRHAND_WEB_CERT=${PKGVAR}/web/cert.pem"
     "AIRHAND_WEB_KEY=${PKGVAR}/web/key.pem"
@@ -311,20 +323,20 @@ start_app() {
       rm -f "$WEB_PID_FILE" 2>/dev/null || true
       local reason=""
       [ -f "$WEB_LOG" ] && reason="$(tail -n +"$((log_lines_before + 1))" "$WEB_LOG" 2>/dev/null | tail -n 3 | tr '\n' ' ')"
-      fail_user "启动失败：网页控制台退出（请检查 TCP 端口 ${WEB_PORT} 是否被占用）。${reason:+详情：${reason}}"
+      fail_user "启动失败：网页控制台退出（请检查 TCP 端口 ${internal_web_port} 是否被占用）。${reason:+详情：${reason}}"
     fi
     i=$((i + 1))
   done
 
-  local gw_bin="${APPDEST}/bin/fnnas-gateway"
   if [ -f "$gw_bin" ]; then
     [ -x "$gw_bin" ] || chmod +x "$gw_bin" 2>/dev/null || true
     mkdir -p "${PKGVAR}/fnnas" 2>/dev/null || true
     rm -f "$GATEWAY_SOCK" 2>/dev/null || true
-    log_msg "$GATEWAY_LOG" "Starting fnnas-gateway on unix:${GATEWAY_SOCK} -> http://127.0.0.1:${WEB_PORT}..."
+    log_msg "$GATEWAY_LOG" "Starting fnnas-gateway on 0.0.0.0:${WEB_PORT} and unix:${GATEWAY_SOCK} -> http://127.0.0.1:${internal_web_port}..."
     "$gw_bin" \
+      --listen "0.0.0.0:${WEB_PORT}" \
       --socket "$GATEWAY_SOCK" \
-      --upstream "http://127.0.0.1:${WEB_PORT}" \
+      --upstream "http://127.0.0.1:${internal_web_port}" \
       --www "${APPDEST}/www" \
       --data-dir "${PKGVAR}/fnnas" \
       --relay-bin "${APPDEST}/bin/airhand-server" \

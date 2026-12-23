@@ -132,3 +132,33 @@ func TestDevicesRequireTrustedHeader(t *testing.T) {
 		t.Fatalf("invalid json: %v", err)
 	}
 }
+
+func TestDirectTCPStripsSpoofedTrimHeaders(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := withTrustedGateway(srv.routes(), false)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/fnnas/identity", nil)
+	req.Header.Set("X-Trim-Userid", "1000")
+	req.Header.Set("X-Trim-Username", "admin")
+	req.Header.Set("X-Trim-Isadmin", "true")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	var id Identity
+	if err := json.Unmarshal(rr.Body.Bytes(), &id); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	if id.Authenticated || id.UserID != "" || id.IsAdmin {
+		t.Fatalf("expected spoofed headers to be stripped over TCP, got %+v", id)
+	}
+
+	req2 := httptest.NewRequest(http.MethodGet, "/api/fnnas/devices", nil)
+	req2.Header.Set("X-Trim-Userid", "1000")
+	rr2 := httptest.NewRecorder()
+	h.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 over untrusted TCP even with spoofed X-Trim-Userid, got %d", rr2.Code)
+	}
+}

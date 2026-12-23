@@ -8,6 +8,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -173,8 +174,8 @@ func main() {
 			log.Printf("warning: chmod 0666 %s: %v", *socketPath, err)
 		}
 		listeners = append(listeners, ln)
-		log.Printf("listening on unix:%s (mode=0666)", *socketPath)
-		go func() { errCh <- http.Serve(ln, handler) }()
+		log.Printf("listening on unix:%s (mode=0666, trustedGateway=true)", *socketPath)
+		go func() { errCh <- http.Serve(ln, withTrustedGateway(handler, true)) }()
 	}
 
 	if *listenAddr != "" {
@@ -183,8 +184,8 @@ func main() {
 			log.Fatalf("listen tcp %s: %v", *listenAddr, err)
 		}
 		listeners = append(listeners, ln)
-		log.Printf("listening on http://%s", *listenAddr)
-		go func() { errCh <- http.Serve(ln, handler) }()
+		log.Printf("listening on http://%s (trustedGateway=false)", *listenAddr)
+		go func() { errCh <- http.Serve(ln, withTrustedGateway(handler, false)) }()
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -344,7 +345,38 @@ func (s *Server) routes() http.Handler {
 	})
 }
 
+type ctxKey string
+
+const trustedGatewayKey ctxKey = "trustedGateway"
+
+func withTrustedGateway(h http.Handler, trusted bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !trusted {
+			// Direct TCP traffic is NOT behind the fnOS unified gateway;
+			// strip client-supplied identity headers to prevent spoofing.
+			r = r.Clone(context.WithValue(r.Context(), trustedGatewayKey, false))
+			r.Header.Del("X-Trim-Userid")
+			r.Header.Del("X-Trim-Username")
+			r.Header.Del("X-Trim-Isadmin")
+		} else {
+			r = r.Clone(context.WithValue(r.Context(), trustedGatewayKey, true))
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+func isTrustedGateway(r *http.Request) bool {
+	v, ok := r.Context().Value(trustedGatewayKey).(bool)
+	if !ok {
+		return true
+	}
+	return v
+}
+
 func extractIdentity(r *http.Request) Identity {
+	if !isTrustedGateway(r) {
+		return Identity{Authenticated: false}
+	}
 	userID := strings.TrimSpace(r.Header.Get("X-Trim-Userid"))
 	username := strings.TrimSpace(r.Header.Get("X-Trim-Username"))
 	isAdminRaw := strings.TrimSpace(strings.ToLower(r.Header.Get("X-Trim-Isadmin")))
@@ -614,11 +646,16 @@ func (s *Server) startLocalRelayLocked() error {
 	}
 	args := []string{
 		"--listen", "0.0.0.0:" + strconv.Itoa(s.relayCfg.Port),
-		"--data-dir", s.relayDataDir,
-		"--max-sessions", strconv.Itoa(s.relayCfg.MaxSessions),
-		"--max-file-size", s.relayCfg.MaxFileSize,
 	}
 	cmd := exec.Command(s.relayBin, args...)
+	cmd.Env = append(os.Environ(),
+		"NO_COLOR=1",
+		"AIRHAND_LISTEN=[::]:"+strconv.Itoa(s.relayCfg.Port),
+		"AIRHAND_CERT="+filepath.Join(s.relayDataDir, "cert.pem"),
+		"AIRHAND_KEY="+filepath.Join(s.relayDataDir, "key.pem"),
+		"AIRHAND_DB="+filepath.Join(s.relayDataDir, "airhand.db"),
+	)
+	cmd.Args = []string{s.relayBin}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -629,7 +666,13 @@ func (s *Server) startLocalRelayLocked() error {
 	go func(c *exec.Cmd) {
 		_ = c.Wait()
 	}(cmd)
-	time.Sleep(150 * time.Millisecond)
+	certPath := filepath.Join(s.relayDataDir, "cert.pem")
+	for i := 0; i < 20; i++ {
+		if _, err := os.Stat(certPath); err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	return nil
 }
 
