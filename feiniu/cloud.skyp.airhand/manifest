@@ -15,4 +15,4 @@ service_port=${wizard_web_port}
 checkport=true
 ctl_stop=true
 disable_authorization_path=true
-changelog=上游功能更新（v0.5.8）：<br>- Windows/客户端：支持为远程桌面添加多个虚拟显示器（#385）<br>- Android：支持将手机作为远程电脑的麦克风使用（#388）<br>- Android：支持通过外接物理键盘向远程电脑发送系统快捷键（#389）<br><br>飞牛 fnOS 适配要点（x86 v0.5.8）：<br>1. 基于上游 v0.5.8 源码重新构建修改版 Web 前端，内置 7 个全平台 v0.5.8 客户端本地下载<br>2. 完整保留密码门控的脱敏最近连接持久化（0600 原子写入、严格剔除 resume）、airhand_auth Cookie/Basic Auth 鉴权对齐<br>3. 同步「设置 → FAQ」全部 4 条内容（含「飞牛 AirHand 交流群」微信二维码）<br>4. 保持端口服务模式、同端口 HTTP/HTTPS 双协议嗅探（0x16）、三模式中继管理精简 UI、HTTP MSE 降级解码及移动端无遮挡布局
+changelog=上游功能更新（v0.5.8）：<br>- Windows/客户端：支持为远程桌面添加多个虚拟显示器（#385）<br>- Android：支持将手机作为远程电脑的麦克风使用（#388）<br>- Android：支持通过外接物理键盘向远程电脑发送系统快捷键（#389）<br><br>飞牛 fnOS 适配要点（x86 v0.5.8）：<br>1. 基于上游 v0.5.8 源码重新构建修改版 Web 前端，内置 7 个全平台 v0.5.8 客户端本地下载<br>2. 完整保留密码门控的脱敏最近连接持久化（0600 原子写入、严格剔除 resume）、airhand_auth Cookie/Basic Auth 鉴权对齐<br>3. 同步「设置 → FAQ」全部 4 条内容（含「飞牛 AirHand 交流群」微信二维码）<br>4. 保持端口服务模式、同端口 HTTP/HTTPS 双协议嗅探（0x16）、三模式中继管理精简 UI、HTTP MSE 降级解码及移动端无遮挡布局<br>5. 安全合规：网页控制台默认仅监听 IPv4（0.0.0.0:4433），关闭公网/双栈 IPv6 默认监听；安装与设置向导新增「启用 IPv6 监听（默认关闭，高风险）」开关供按需显式开启

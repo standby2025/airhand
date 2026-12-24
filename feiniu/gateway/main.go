@@ -116,6 +116,7 @@ type Server struct {
 	webName      string
 	webPassword  string
 	webLogLevel  string
+	enableIPv6   bool
 	wwwDir       string
 	proxy        *httputil.ReverseProxy
 	allowAnonDev bool
@@ -125,6 +126,74 @@ type Server struct {
 	relayCmd   *exec.Cmd
 	relayError string
 	webCmd     *exec.Cmd
+}
+
+func parseBoolEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+type listenSpec struct {
+	network string
+	address string
+}
+
+// resolveTCPListenSpecs determines which TCP listeners to bind.
+// By default (enableIPv6 == false), the gateway binds IPv4 only ("tcp4") so
+// dual-stack or public IPv6 4433/TCP is never exposed unintentionally.
+// Only when enableIPv6 is explicitly true does a wildcard bind add a "tcp6" listener.
+func resolveTCPListenSpecs(listenAddr string, enableIPv6 bool) ([]listenSpec, error) {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil {
+		return nil, fmt.Errorf("invalid listen address %q: %w", listenAddr, err)
+	}
+	isWildcard := host == "" || host == "0.0.0.0" || host == "::"
+	if isWildcard {
+		specs := []listenSpec{
+			{network: "tcp4", address: net.JoinHostPort("0.0.0.0", port)},
+		}
+		if enableIPv6 {
+			specs = append(specs, listenSpec{network: "tcp6", address: net.JoinHostPort("::", port)})
+		}
+		return specs, nil
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+		if !enableIPv6 {
+			return nil, fmt.Errorf("IPv6 listen address %q rejected because AIRHAND_ENABLE_IPV6 is not enabled", listenAddr)
+		}
+		return []listenSpec{{network: "tcp6", address: net.JoinHostPort(host, port)}}, nil
+	}
+	return []listenSpec{{network: "tcp4", address: net.JoinHostPort(host, port)}}, nil
+}
+
+func openTCPListeners(listenAddr string, enableIPv6 bool) ([]net.Listener, []listenSpec, error) {
+	specs, err := resolveTCPListenSpecs(listenAddr, enableIPv6)
+	if err != nil {
+		return nil, nil, err
+	}
+	var opened []net.Listener
+	for _, spec := range specs {
+		ln, err := net.Listen(spec.network, spec.address)
+		if err != nil {
+			for _, prev := range opened {
+				_ = prev.Close()
+			}
+			return nil, nil, fmt.Errorf("listen %s %s: %w", spec.network, spec.address, err)
+		}
+		opened = append(opened, ln)
+	}
+	return opened, specs, nil
+}
+
+func relayListenAddr(port int, enableIPv6 bool) string {
+	if enableIPv6 {
+		return "[::]:" + strconv.Itoa(port)
+	}
+	return "0.0.0.0:" + strconv.Itoa(port)
 }
 
 func defaultRelayConfig() RelayConfig {
@@ -150,6 +219,7 @@ func main() {
 		webVarDir    = flag.String("web-var-dir", "", "Directory for airhand-web cert/key/identity/trust")
 		webName      = flag.String("web-name", "Airhand (fnOS)", "AIRHAND_NAME for managed airhand-web")
 		webLogLevel  = flag.String("web-log-level", "info", "RUST_LOG level for managed airhand-web")
+		enableIPv6   = flag.Bool("enable-ipv6", parseBoolEnv(os.Getenv("AIRHAND_ENABLE_IPV6")), "Also bind IPv6 listener ([::]:<port>); default false (IPv4 only)")
 		prefix       = flag.String("prefix", "/app/cloud.skyp.airhand", "fnOS gateway URL prefix to strip")
 		allowAnonDev = flag.Bool("allow-anon-dev", false, "Allow anonymous local testing without X-Trim-Userid")
 	)
@@ -189,6 +259,7 @@ func main() {
 		webName:      *webName,
 		webPassword:  os.Getenv("AIRHAND_WEB_PASSWORD"),
 		webLogLevel:  *webLogLevel,
+		enableIPv6:   *enableIPv6,
 		wwwDir:       *wwwDir,
 		proxy:        proxy,
 		allowAnonDev: *allowAnonDev,
@@ -209,7 +280,7 @@ func main() {
 	}
 
 	handler := srv.routes()
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 4)
 	var listeners []net.Listener
 
 	if *socketPath != "" {
@@ -230,20 +301,24 @@ func main() {
 	}
 
 	if *listenAddr != "" {
-		rawLn, err := net.Listen("tcp", *listenAddr)
+		rawListeners, specs, err := openTCPListeners(*listenAddr, *enableIPv6)
 		if err != nil {
-			log.Fatalf("listen tcp %s: %v", *listenAddr, err)
+			log.Fatalf("%v", err)
 		}
-		var tcpLn net.Listener = rawLn
 		certPath, keyPath := resolveTLSPairPaths(*webVarDir)
-		if certPath != "" && keyPath != "" {
-			tcpLn = newDualProtoListener(rawLn, certPath, keyPath)
-			log.Printf("listening on http+https://%s (trustedGateway=false, cert=%s)", *listenAddr, certPath)
-		} else {
-			log.Printf("listening on http://%s (trustedGateway=false)", *listenAddr)
+		for i, rawLn := range rawListeners {
+			spec := specs[i]
+			var tcpLn net.Listener = rawLn
+			if certPath != "" && keyPath != "" {
+				tcpLn = newDualProtoListener(rawLn, certPath, keyPath)
+				log.Printf("listening on http+https://%s (network=%s, ipv6=%v, trustedGateway=false, cert=%s)", spec.address, spec.network, *enableIPv6, certPath)
+			} else {
+				log.Printf("listening on http://%s (network=%s, ipv6=%v, trustedGateway=false)", spec.address, spec.network, *enableIPv6)
+			}
+			listeners = append(listeners, tcpLn)
+			lnCopy := tcpLn
+			go func() { errCh <- http.Serve(lnCopy, withTrustedGateway(handler, false)) }()
 		}
-		listeners = append(listeners, tcpLn)
-		go func() { errCh <- http.Serve(tcpLn, withTrustedGateway(handler, false)) }()
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -838,18 +913,15 @@ func (s *Server) startLocalRelayLocked() error {
 	if err := os.MkdirAll(s.relayDataDir, 0o700); err != nil {
 		return err
 	}
-	args := []string{
-		"--listen", "0.0.0.0:" + strconv.Itoa(s.relayCfg.Port),
-	}
-	cmd := exec.Command(s.relayBin, args...)
+	listen := relayListenAddr(s.relayCfg.Port, s.enableIPv6)
+	cmd := exec.Command(s.relayBin)
 	cmd.Env = append(os.Environ(),
 		"NO_COLOR=1",
-		"AIRHAND_LISTEN=[::]:"+strconv.Itoa(s.relayCfg.Port),
+		"AIRHAND_LISTEN="+listen,
 		"AIRHAND_CERT="+filepath.Join(s.relayDataDir, "cert.pem"),
 		"AIRHAND_KEY="+filepath.Join(s.relayDataDir, "key.pem"),
 		"AIRHAND_DB="+filepath.Join(s.relayDataDir, "airhand.db"),
 	)
-	cmd.Args = []string{s.relayBin}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {

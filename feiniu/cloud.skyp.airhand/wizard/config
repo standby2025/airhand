@@ -41,6 +41,16 @@
         ]
       },
       {
+        "type": "switch",
+        "field": "wizard_enable_ipv6",
+        "label": "启用 IPv6 监听（默认关闭，高风险：仅在明确需要时开启）",
+        "initValue": false
+      },
+      {
+        "type": "tips",
+        "helpText": "安全提示：飞牛应用商店审核要求不得默认监听公网 IPv6 的 4433/TCP 端口，避免远程桌面管理控制台直接暴露到公网。默认仅监听 IPv4（0.0.0.0）；如确有业务需要启用 IPv6，请在确认网络防护后手动开启。"
+      },
+      {
         "type": "select",
         "field": "wizard_log_level",
         "label": "日志级别",

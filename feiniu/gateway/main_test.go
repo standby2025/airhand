@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -316,5 +317,146 @@ func TestStatusRecorderImplementsHijacker(t *testing.T) {
 	}
 	if _, ok := w.(http.Flusher); !ok {
 		t.Fatal("statusRecorder must implement http.Flusher")
+	}
+}
+
+func TestParseBoolEnv(t *testing.T) {
+	for _, v := range []string{"1", "true", "TRUE", "True", "yes", "on", " true "} {
+		if !parseBoolEnv(v) {
+			t.Errorf("parseBoolEnv(%q) = false, want true", v)
+		}
+	}
+	for _, v := range []string{"", "0", "false", "FALSE", "no", "off", "random"} {
+		if parseBoolEnv(v) {
+			t.Errorf("parseBoolEnv(%q) = true, want false", v)
+		}
+	}
+}
+
+func TestResolveTCPListenSpecsDefaultIPv4Only(t *testing.T) {
+	cases := []struct {
+		name       string
+		listenAddr string
+		enableIPv6 bool
+		want       []listenSpec
+		wantErr    bool
+	}{
+		{
+			name:       "default empty host binds tcp4 only",
+			listenAddr: ":4433",
+			enableIPv6: false,
+			want:       []listenSpec{{network: "tcp4", address: "0.0.0.0:4433"}},
+		},
+		{
+			name:       "default 0.0.0.0 binds tcp4 only",
+			listenAddr: "0.0.0.0:4433",
+			enableIPv6: false,
+			want:       []listenSpec{{network: "tcp4", address: "0.0.0.0:4433"}},
+		},
+		{
+			name:       "default [::] downgraded to tcp4 only",
+			listenAddr: "[::]:4433",
+			enableIPv6: false,
+			want:       []listenSpec{{network: "tcp4", address: "0.0.0.0:4433"}},
+		},
+		{
+			name:       "default explicit IPv6 rejected",
+			listenAddr: "[::1]:4433",
+			enableIPv6: false,
+			wantErr:    true,
+		},
+		{
+			name:       "ipv6 enabled on 0.0.0.0 binds tcp4 and tcp6",
+			listenAddr: "0.0.0.0:4433",
+			enableIPv6: true,
+			want: []listenSpec{
+				{network: "tcp4", address: "0.0.0.0:4433"},
+				{network: "tcp6", address: "[::]:4433"},
+			},
+		},
+		{
+			name:       "ipv6 enabled on empty host binds tcp4 and tcp6",
+			listenAddr: ":4433",
+			enableIPv6: true,
+			want: []listenSpec{
+				{network: "tcp4", address: "0.0.0.0:4433"},
+				{network: "tcp6", address: "[::]:4433"},
+			},
+		},
+		{
+			name:       "ipv6 enabled on explicit IPv6 binds tcp6",
+			listenAddr: "[::1]:4433",
+			enableIPv6: true,
+			want:       []listenSpec{{network: "tcp6", address: "[::1]:4433"}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveTCPListenSpecs(tc.listenAddr, tc.enableIPv6)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %+v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %+v, want %+v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("spec[%d] = %+v, want %+v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestOpenTCPListenersBindsIPv4OnlyByDefault(t *testing.T) {
+	lns, specs, err := openTCPListeners("0.0.0.0:0", false)
+	if err != nil {
+		t.Fatalf("openTCPListeners IPv4 only failed: %v", err)
+	}
+	defer func() {
+		for _, ln := range lns {
+			_ = ln.Close()
+		}
+	}()
+	if len(lns) != 1 || specs[0].network != "tcp4" {
+		t.Fatalf("expected single tcp4 listener, got specs=%+v", specs)
+	}
+	addr := lns[0].Addr().(*net.TCPAddr)
+	if addr.IP.To4() == nil {
+		t.Fatalf("expected IPv4 listener address, got %s", addr.String())
+	}
+
+	// Verify explicit enable attempts both tcp4 and tcp6.
+	lns2, specs2, err := openTCPListeners("0.0.0.0:0", true)
+	if err != nil {
+		// Skip only the live bind assertion if the test host has no IPv6 stack.
+		if strings.Contains(err.Error(), "tcp6") {
+			t.Skipf("host lacks IPv6 bind support: %v", err)
+		}
+		t.Fatalf("openTCPListeners dual-stack failed: %v", err)
+	}
+	defer func() {
+		for _, ln := range lns2 {
+			_ = ln.Close()
+		}
+	}()
+	if len(lns2) != 2 || specs2[0].network != "tcp4" || specs2[1].network != "tcp6" {
+		t.Fatalf("expected tcp4+tcp6 listeners, got specs=%+v", specs2)
+	}
+}
+
+func TestRelayListenAddr(t *testing.T) {
+	if got := relayListenAddr(4433, false); got != "0.0.0.0:4433" {
+		t.Fatalf("default relayListenAddr = %q, want 0.0.0.0:4433", got)
+	}
+	if got := relayListenAddr(4433, true); got != "[::]:4433" {
+		t.Fatalf("ipv6 relayListenAddr = %q, want [::]:4433", got)
 	}
 }
