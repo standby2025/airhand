@@ -1,0 +1,401 @@
+#!/bin/bash
+set -u
+
+export PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+
+APPDEST="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)/app}"
+PKGETC="${TRIM_PKGETC:-${APPDEST}/../etc}"
+PKGVAR="${TRIM_PKGVAR:-${APPDEST}/../var}"
+
+CONFIG_FILE="${PKGETC}/web.env"
+SECRET_FILE="${PKGETC}/web.secret"
+WEB_LOG="${PKGVAR}/web.log"
+WEB_PID_FILE="${PKGVAR}/web.pid"
+GATEWAY_LOG="${PKGVAR}/gateway.log"
+GATEWAY_PID_FILE="${PKGVAR}/gateway.pid"
+GATEWAY_SOCK="${APPDEST}/app.sock"
+RELAY_LOG="${PKGVAR}/relay.log"
+RELAY_PID_FILE="${PKGVAR}/relay.pid"
+
+OFFICIAL_RELAY_SERVER="39.105.40.56:4433"
+OFFICIAL_RELAY_FP="5c1e5ad85089bfa938b8b7f5008076c42ad6dfe3aee5e623300ef93d0efa8fbe"
+
+fail_user() {
+  local msg="$1"
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    printf '%s\n' "$msg" > "$TRIM_TEMP_LOGFILE"
+  else
+    printf '%s\n' "$msg" >&2
+  fi
+  exit 1
+}
+
+log_msg() {
+  local file="$1"
+  local msg="$2"
+  mkdir -p "$PKGVAR" 2>/dev/null || true
+  printf '%s - [cmd/main] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg" >> "$file"
+}
+
+check_pid() {
+  local pid="$1"
+  local expected="${2:-}"
+  [ -n "$pid" ] || return 1
+  case "$pid" in
+    *[!0-9]*) return 1 ;;
+  esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [ -n "$expected" ] && [ -r "/proc/${pid}/cmdline" ]; then
+    tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -Fq "$expected" || return 1
+  fi
+  return 0
+}
+
+read_pid_alive() {
+  local pid_file="$1"
+  local expected="${2:-}"
+  if [ -f "$pid_file" ]; then
+    local pid
+    pid="$(head -n 1 "$pid_file" 2>/dev/null | tr -d '[:space:]')"
+    if check_pid "$pid" "$expected"; then
+      printf '%s' "$pid"
+      return 0
+    fi
+    rm -f "$pid_file" 2>/dev/null || true
+  fi
+  return 1
+}
+
+load_and_validate_config() {
+  WEB_PORT="4433"
+  RELAY_PORT="4433"
+  CLIENT_NAME="Airhand (fnOS)"
+  LOG_LEVEL="info"
+  WEB_PASSWORD=""
+  ENABLE_LOCAL_RELAY="false"
+  AIRHAND_SERVER=""
+  AIRHAND_SERVER_FP=""
+
+  if [ -f "$CONFIG_FILE" ]; then
+    while IFS='=' read -r key val || [ -n "$key" ]; do
+      key="$(printf '%s' "$key" | tr -d '[:space:]')"
+      case "$key" in
+        ""|\#*) continue ;;
+        WEB_PORT) [ -n "$val" ] && WEB_PORT="$val" ;;
+        RELAY_PORT) [ -n "$val" ] && RELAY_PORT="$val" ;;
+        CLIENT_NAME) [ -n "$val" ] && CLIENT_NAME="$val" ;;
+        LOG_LEVEL) [ -n "$val" ] && LOG_LEVEL="$val" ;;
+        ENABLE_LOCAL_RELAY) [ -n "$val" ] && ENABLE_LOCAL_RELAY="$val" ;;
+        AIRHAND_SERVER) [ -n "$val" ] && AIRHAND_SERVER="$val" ;;
+        AIRHAND_SERVER_FP) [ -n "$val" ] && AIRHAND_SERVER_FP="$val" ;;
+        AIRHAND_WEB_PASSWORD) WEB_PASSWORD="$val" ;;
+      esac
+    done < "$CONFIG_FILE"
+  fi
+
+  if [ -f "$SECRET_FILE" ]; then
+    IFS= read -r WEB_PASSWORD < "$SECRET_FILE" || true
+  fi
+
+  if [ -n "${wizard_web_port:-}" ]; then
+    WEB_PORT="$wizard_web_port"
+  elif [ -n "${TRIM_SERVICE_PORT:-}" ] && [[ "${TRIM_SERVICE_PORT}" =~ ^[0-9]+$ ]]; then
+    WEB_PORT="$TRIM_SERVICE_PORT"
+  fi
+  [ -n "${wizard_client_name:-}" ] && CLIENT_NAME="$wizard_client_name"
+  [ -n "${wizard_log_level:-}" ] && LOG_LEVEL="$wizard_log_level"
+
+  if [ -n "${wizard_enable_relay:-}" ]; then
+    case "${wizard_enable_relay}" in
+      0|false|FALSE|no|NO|off|OFF) ENABLE_LOCAL_RELAY="false" ;;
+      *) ENABLE_LOCAL_RELAY="true" ;;
+    esac
+  fi
+
+  if [ "${AIRHAND_WEB_PASSWORD+set}" = "set" ]; then
+    WEB_PASSWORD="$AIRHAND_WEB_PASSWORD"
+  elif [ "${wizard_web_password+set}" = "set" ]; then
+    WEB_PASSWORD="$wizard_web_password"
+  fi
+
+  CLIENT_NAME="$(printf '%s' "$CLIENT_NAME" | tr -d '\r\n')"
+  [ -z "$CLIENT_NAME" ] && CLIENT_NAME="Airhand (fnOS)"
+
+  if ! [[ "$WEB_PORT" =~ ^[0-9]+$ ]] || [ "$WEB_PORT" -lt 1024 ] || [ "$WEB_PORT" -gt 65535 ]; then
+    fail_user "配置错误：网页控制台端口（${WEB_PORT}）无效，请填写 1024–65535 之间的端口号。"
+  fi
+  if ! [[ "$RELAY_PORT" =~ ^[0-9]+$ ]] || [ "$RELAY_PORT" -lt 1024 ] || [ "$RELAY_PORT" -gt 65535 ]; then
+    fail_user "配置错误：中继端口（${RELAY_PORT}）无效，请填写 1024–65535 之间的端口号。"
+  fi
+  if ! [[ "$LOG_LEVEL" =~ ^(error|warn|info|debug|trace)$ ]]; then
+    fail_user "配置错误：日志级别无效（可选：error、warn、info、debug）。"
+  fi
+}
+
+persist_config() {
+  load_and_validate_config
+  mkdir -p "$PKGETC" || fail_user "无法创建配置目录：${PKGETC}"
+  local tmp_cfg="${CONFIG_FILE}.tmp.$$"
+  cat > "$tmp_cfg" <<EOF
+WEB_PORT=${WEB_PORT}
+RELAY_PORT=${RELAY_PORT}
+CLIENT_NAME=${CLIENT_NAME}
+LOG_LEVEL=${LOG_LEVEL}
+ENABLE_LOCAL_RELAY=${ENABLE_LOCAL_RELAY}
+AIRHAND_SERVER=${AIRHAND_SERVER}
+AIRHAND_SERVER_FP=${AIRHAND_SERVER_FP}
+EOF
+  chmod 644 "$tmp_cfg" 2>/dev/null || true
+  mv -f "$tmp_cfg" "$CONFIG_FILE" || fail_user "无法写入配置文件：${CONFIG_FILE}"
+
+  local ui_cfg="${APPDEST}/ui/config"
+  if [ -f "$ui_cfg" ] && [ -w "$ui_cfg" ]; then
+    local tmp_ui="${ui_cfg}.tmp.$$"
+    if sed "s/\"port\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"port\": \"${WEB_PORT}\"/" "$ui_cfg" > "$tmp_ui" 2>/dev/null; then
+      chmod 644 "$tmp_ui" 2>/dev/null || true
+      mv -f "$tmp_ui" "$ui_cfg" 2>/dev/null || rm -f "$tmp_ui" 2>/dev/null || true
+    else
+      rm -f "$tmp_ui" 2>/dev/null || true
+    fi
+  fi
+
+  if [ "${AIRHAND_WEB_PASSWORD+set}" = "set" ] || [ "${wizard_web_password+set}" = "set" ]; then
+    if [ -n "$WEB_PASSWORD" ]; then
+      local tmp_sec="${SECRET_FILE}.tmp.$$"
+      printf '%s\n' "$WEB_PASSWORD" > "$tmp_sec"
+      chmod 600 "$tmp_sec" 2>/dev/null || true
+      mv -f "$tmp_sec" "$SECRET_FILE"
+    else
+      rm -f "$SECRET_FILE" 2>/dev/null || true
+    fi
+  fi
+}
+
+stop_proc() {
+  local pid_file="$1"
+  local name="$2"
+  local log_file="$3"
+  local pid
+  if ! pid="$(read_pid_alive "$pid_file" "$name")"; then
+    rm -f "$pid_file" 2>/dev/null || true
+    return 0
+  fi
+
+  log_msg "$log_file" "Stopping ${name} (PID ${pid})..."
+  kill -TERM "$pid" 2>/dev/null || true
+
+  local ticks=0
+  while check_pid "$pid" "$name" && [ "$ticks" -lt 50 ]; do
+    sleep 0.2
+    ticks=$((ticks + 1))
+  done
+
+  if check_pid "$pid" "$name"; then
+    log_msg "$log_file" "${name} did not exit within 10s, sending SIGKILL..."
+    kill -KILL "$pid" 2>/dev/null || true
+    sleep 0.2
+  fi
+  rm -f "$pid_file" 2>/dev/null || true
+}
+
+stop_app() {
+  stop_proc "$GATEWAY_PID_FILE" "fnnas-gateway" "$GATEWAY_LOG"
+  rm -f "$GATEWAY_SOCK" 2>/dev/null || true
+  stop_proc "$WEB_PID_FILE" "airhand-web" "$WEB_LOG"
+  stop_proc "$RELAY_PID_FILE" "airhand-server" "$RELAY_LOG"
+}
+
+status_app() {
+  if [ -x "${APPDEST}/bin/fnnas-gateway" ]; then
+    read_pid_alive "$GATEWAY_PID_FILE" "fnnas-gateway" >/dev/null || return 1
+    return 0
+  fi
+  read_pid_alive "$WEB_PID_FILE" "airhand-web" >/dev/null || return 1
+  return 0
+}
+
+start_relay() {
+  local relay_bin="${APPDEST}/bin/airhand-server"
+  if [ ! -f "$relay_bin" ]; then
+    fail_user "启动失败：未找到 airhand-server 可执行文件（${relay_bin}）。"
+  fi
+  [ -x "$relay_bin" ] || chmod +x "$relay_bin" 2>/dev/null || true
+
+  if read_pid_alive "$RELAY_PID_FILE" "airhand-server" >/dev/null; then
+    return 0
+  fi
+
+  mkdir -p "${PKGVAR}/relay"
+  local log_lines_before=0
+  [ -f "$RELAY_LOG" ] && log_lines_before="$(wc -l < "$RELAY_LOG" 2>/dev/null || echo 0)"
+
+  log_msg "$RELAY_LOG" "Starting airhand-server on [::]:${RELAY_PORT} (UDP)..."
+  NO_COLOR=1 \
+  AIRHAND_LISTEN="[::]:${RELAY_PORT}" \
+  AIRHAND_CERT="${PKGVAR}/relay/cert.pem" \
+  AIRHAND_KEY="${PKGVAR}/relay/key.pem" \
+  AIRHAND_DB="${PKGVAR}/relay/airhand.db" \
+  RUST_LOG="${LOG_LEVEL},quinn=warn,quinn_proto=warn" \
+    "$relay_bin" >> "$RELAY_LOG" 2>&1 &
+  local relay_pid="$!"
+  printf '%s\n' "$relay_pid" > "$RELAY_PID_FILE"
+
+  local i=0
+  while [ "$i" -lt 15 ]; do
+    sleep 0.2
+    if ! check_pid "$relay_pid" "airhand-server"; then
+      rm -f "$RELAY_PID_FILE" 2>/dev/null || true
+      local reason=""
+      [ -f "$RELAY_LOG" ] && reason="$(tail -n +"$((log_lines_before + 1))" "$RELAY_LOG" 2>/dev/null | tail -n 3 | tr '\n' ' ')"
+      fail_user "启动失败：中转服务器退出（请检查 UDP 端口 ${RELAY_PORT} 是否被占用）。${reason:+详情：${reason}}"
+    fi
+    i=$((i + 1))
+  done
+}
+
+start_app() {
+  mkdir -p "${PKGVAR}/web" "${PKGVAR}/relay" "$PKGETC" || fail_user "启动失败：无法初始化应用数据目录。"
+  persist_config
+
+  if status_app; then
+    return 0
+  fi
+
+  local web_bin="${APPDEST}/bin/airhand-web"
+  if [ ! -f "$web_bin" ]; then
+    fail_user "启动失败：未找到 airhand-web 可执行文件（${web_bin}）。"
+  fi
+  [ -x "$web_bin" ] || chmod +x "$web_bin" 2>/dev/null || true
+
+  if [ ! -f "${APPDEST}/www/index.html" ]; then
+    fail_user "启动失败：缺少前端静态文件（${APPDEST}/www/index.html）。"
+  fi
+
+  local target_server="${AIRHAND_SERVER}"
+  local target_fp="${AIRHAND_SERVER_FP}"
+  if [ "$ENABLE_LOCAL_RELAY" = "true" ]; then
+    start_relay
+    [ -z "$target_server" ] && target_server="127.0.0.1:${RELAY_PORT}"
+  else
+    if [ -z "$target_server" ]; then
+      target_server="${OFFICIAL_RELAY_SERVER}"
+      target_fp="${OFFICIAL_RELAY_FP}"
+    fi
+  fi
+
+  local gw_bin="${APPDEST}/bin/fnnas-gateway"
+  if [ -f "$gw_bin" ]; then
+    [ -x "$gw_bin" ] || chmod +x "$gw_bin" 2>/dev/null || true
+    mkdir -p "${PKGVAR}/fnnas" "${PKGVAR}/web" "${PKGVAR}/relay" 2>/dev/null || true
+    # Stop any stale standalone airhand-web before gateway takes ownership.
+    stop_proc "$WEB_PID_FILE" "airhand-web" "$WEB_LOG"
+    stop_proc "$RELAY_PID_FILE" "airhand-server" "$RELAY_LOG"
+    rm -f "$GATEWAY_SOCK" 2>/dev/null || true
+
+    local internal_web_port=14433
+    if [ "$WEB_PORT" -le 55535 ]; then
+      internal_web_port=$((WEB_PORT + 10000))
+    else
+      internal_web_port=$((WEB_PORT - 10000))
+    fi
+
+    # Seed relay.json only if not yet created, respecting wizard toggle.
+    if [ ! -f "${PKGVAR}/fnnas/relay.json" ]; then
+      local init_mode="official"
+      [ "$ENABLE_LOCAL_RELAY" = "true" ] && init_mode="local"
+      printf '{\n  "mode": "%s",\n  "port": %s,\n  "externalHost": "",\n  "customAddress": "",\n  "customFingerprint": "",\n  "maxSessions": 4,\n  "maxFileSize": "50MiB"\n}\n' "$init_mode" "$RELAY_PORT" > "${PKGVAR}/fnnas/relay.json"
+    fi
+
+    log_msg "$GATEWAY_LOG" "Starting fnnas-gateway on http+https://0.0.0.0:${WEB_PORT} (managed airhand-web on 127.0.0.1:${internal_web_port})..."
+    AIRHAND_WEB_PASSWORD="${WEB_PASSWORD}" \
+    "$gw_bin" \
+      --listen "0.0.0.0:${WEB_PORT}" \
+      --upstream "http://127.0.0.1:${internal_web_port}" \
+      --www "${APPDEST}/www" \
+      --data-dir "${PKGVAR}/fnnas" \
+      --relay-bin "${APPDEST}/bin/airhand-server" \
+      --relay-data-dir "${PKGVAR}/relay" \
+      --web-bin "$web_bin" \
+      --web-listen "127.0.0.1:${internal_web_port}" \
+      --web-var-dir "${PKGVAR}/web" \
+      --web-name "${CLIENT_NAME}" \
+      --web-log-level "${LOG_LEVEL}" >> "$GATEWAY_LOG" 2>&1 &
+    local gw_pid="$!"
+    printf '%s\n' "$gw_pid" > "$GATEWAY_PID_FILE"
+    local j=0
+    while [ "$j" -lt 25 ]; do
+      sleep 0.2
+      if ! check_pid "$gw_pid" "fnnas-gateway"; then
+        rm -f "$GATEWAY_PID_FILE" 2>/dev/null || true
+        local gw_reason=""
+        [ -f "$GATEWAY_LOG" ] && gw_reason="$(tail -n 5 "$GATEWAY_LOG" 2>/dev/null | tr '\n' ' ')"
+        fail_user "启动失败：飞牛中继管理服务（fnnas-gateway）退出。${gw_reason:+详情：${gw_reason}}"
+      fi
+      j=$((j + 1))
+    done
+    return 0
+  fi
+
+  local log_lines_before=0
+  [ -f "$WEB_LOG" ] && log_lines_before="$(wc -l < "$WEB_LOG" 2>/dev/null || echo 0)"
+
+  log_msg "$WEB_LOG" "Starting airhand-web on 0.0.0.0:${WEB_PORT} (relay=${target_server}, pinned=$([ -n "$target_fp" ] && echo yes || echo no))..."
+  local web_env=(
+    "NO_COLOR=1"
+    "AIRHAND_NAME=${CLIENT_NAME}"
+    "AIRHAND_WEB_LISTEN=0.0.0.0:${WEB_PORT}"
+    "AIRHAND_WEB_ROOT=${APPDEST}/www"
+    "AIRHAND_WEB_CERT=${PKGVAR}/web/cert.pem"
+    "AIRHAND_WEB_KEY=${PKGVAR}/web/key.pem"
+    "AIRHAND_WEB_IDENTITY=${PKGVAR}/web/controller-key.txt"
+    "AIRHAND_SERVER_TRUST=${PKGVAR}/web/server-trust.txt"
+    "AIRHAND_WEB_PASSWORD=${WEB_PASSWORD}"
+    "AIRHAND_SERVER=${target_server}"
+    "RUST_LOG=${LOG_LEVEL},quinn=warn,quinn_proto=warn"
+  )
+  [ -n "$target_fp" ] && web_env+=("AIRHAND_SERVER_FP=${target_fp}")
+  env "${web_env[@]}" "$web_bin" >> "$WEB_LOG" 2>&1 &
+  local web_pid="$!"
+  printf '%s\n' "$web_pid" > "$WEB_PID_FILE"
+
+  local i=0
+  while [ "$i" -lt 15 ]; do
+    sleep 0.2
+    if ! check_pid "$web_pid" "airhand-web"; then
+      rm -f "$WEB_PID_FILE" 2>/dev/null || true
+      local reason=""
+      [ -f "$WEB_LOG" ] && reason="$(tail -n +"$((log_lines_before + 1))" "$WEB_LOG" 2>/dev/null | tail -n 3 | tr '\n' ' ')"
+      fail_user "启动失败：网页控制台退出（请检查 TCP 端口 ${WEB_PORT} 是否被占用）。${reason:+详情：${reason}}"
+    fi
+    i=$((i + 1))
+  done
+}
+
+case "${1:-}" in
+  start)
+    start_app
+    exit 0
+    ;;
+  stop)
+    stop_app
+    exit 0
+    ;;
+  restart)
+    stop_app
+    start_app
+    exit 0
+    ;;
+  status)
+    if status_app; then
+      exit 0
+    fi
+    exit 3
+    ;;
+  write-config)
+    persist_config
+    exit 0
+    ;;
+  *)
+    fail_user "未知命令：${1:-}"
+    ;;
+esac

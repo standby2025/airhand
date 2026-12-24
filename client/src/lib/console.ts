@@ -33,6 +33,7 @@ function fileError(e: unknown): FileError {
 import type { AvSyncStats } from "./avsync";
 import type { FromWorker, ToWorker } from "./console-worker";
 import type { Area, EnhanceLevel } from "./enhance";
+import { MseVideoDecoder } from "./fnnas-mse-patch";
 import ConsoleWorker from "./console-worker?worker";
 import { rivBackend } from "./riv-module";
 
@@ -149,6 +150,8 @@ export class ConsoleLink {
   private openWaiters: (() => void)[] = [];
   private chans = new Map<number, Chan>();
   private views = new Map<number, ViewOutput>();
+  /** HTTP 下无 WebCodecs 时，按 `${viewId}:${stream}` 在主线程用 MSE 补丁包解码 */
+  private mse = new Map<string, MseVideoDecoder>();
   private status: ServerState = { state: "connecting" };
   private statusListeners = new Set<(s: ServerState) => void>();
   private onlineListeners = new Set<(code: number) => void>();
@@ -332,6 +335,25 @@ export class ConsoleLink {
         else r.reject(FILE_ERRORS[m.err] ?? "io");
         return;
       }
+      case "mseDecode": {
+        if (!this.views.has(m.id)) return;
+        const key = `${m.id}:${m.stream}`;
+        let dec = this.mse.get(key);
+        if (!dec) {
+          dec = new MseVideoDecoder({
+            onFrame: (gen, seq, bitmap) =>
+              this.post({ t: "mseFrame", id: m.id, stream: m.stream, gen, seq, bitmap }, [bitmap]),
+            onError: (gen, fatal) => this.post({ t: "mseError", id: m.id, stream: m.stream, gen, fatal }),
+            onNeedKeyframe: () => this.post({ t: "mseKeyframe", id: m.id, stream: m.stream }),
+          });
+          this.mse.set(key, dec);
+        }
+        dec.push(m.pkt);
+        return;
+      }
+      case "mseReset":
+        this.mse.get(`${m.id}:${m.stream}`)?.reset();
+        return;
     }
   }
 

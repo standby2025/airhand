@@ -9,6 +9,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api, toProblem, type HostState, type PrivacyChange, type Problem, type Relay, type ServerConfig, type UpdateChannel, type UpdateStatus } from "../lib/api";
 import { hostAction, trackAppearanceSave } from "../lib/actions";
+import { copyText } from "../lib/clipboard";
 import { setLang, t, useLang, useT, type Lang, type MsgKey } from "../lib/i18n";
 import { problemText, updateProblemText } from "../lib/messages";
 import { localImage } from "../lib/local-image";
@@ -24,6 +25,7 @@ import {
   IconCopy,
   IconCpu,
   IconDownload,
+  IconHelp,
   IconImage,
   IconInfo,
   IconLogOut,
@@ -38,6 +40,9 @@ import {
   IconTrash,
   IconWarn,
 } from "./Icons";
+import { ClientsPage } from "./ClientDownloads";
+import { FaqPage } from "./FaqPage";
+import { FnnasRelayGroup } from "./FnnasRelayGroup";
 import { Logo } from "./Logo";
 import { PairingCode } from "./PairingCode";
 import { ToolbarPositionPicker } from "./SessionToolbar";
@@ -49,6 +54,8 @@ const SECTIONS: { id: SettingsSection; label: MsgKey; icon: typeof IconSettings 
   { id: "general", label: "settings.general", icon: IconSettings },
   { id: "host", label: "settings.host", icon: IconMonitor },
   { id: "server", label: "settings.server", icon: IconServer },
+  { id: "clients", label: "settings.clients", icon: IconDownload },
+  { id: "faq", label: "settings.faq", icon: IconHelp },
   { id: "updates", label: "settings.updates", icon: IconDownload },
   { id: "about", label: "settings.about", icon: IconInfo },
 ];
@@ -60,7 +67,16 @@ export function SettingsView() {
   const update = useStore((s) => s.update);
   const hasHost = !!api.host && !!host?.available;
   const hasUpdates = !!api.updates && !!update?.enabled;
-  const shown = SECTIONS.filter((s) => (s.id === "host" ? hasHost : s.id === "updates" ? hasUpdates : true));
+  const isWeb = api.kind === "web";
+  const shown = SECTIONS.filter((s) =>
+    s.id === "host"
+      ? hasHost
+      : s.id === "updates"
+        ? hasUpdates
+        : s.id === "clients" || s.id === "faq"
+          ? isWeb
+          : true,
+  );
   // 这一部分没有了（例如网页版没有本机）：显示第一部分
   const section = shown.some((s) => s.id === current) ? current : "general";
   const nav = useGlassNav(section);
@@ -111,6 +127,8 @@ export function SettingsView() {
           {section === "general" && <GeneralPage />}
           {section === "host" && host && <HostPage host={host} />}
           {section === "server" && <ServerPage />}
+          {section === "clients" && isWeb && <ClientsPage />}
+          {section === "faq" && isWeb && <FaqPage />}
           {section === "updates" && update && <UpdatesPage u={update} />}
           {section === "about" && <AboutPage />}
         </div>
@@ -216,10 +234,9 @@ function CopyButton({ text }: { text: string }) {
     <button
       className={`ghost-btn small ${done ? "done" : ""}`}
       onClick={() =>
-        void navigator.clipboard?.writeText(text).then(
-          () => setDone(true),
-          () => {},
-        )
+        void copyText(text).then((ok) => {
+          if (ok) setDone(true);
+        })
       }
     >
       {done ? <IconCheck size={14} /> : <IconCopy size={14} />}
@@ -236,6 +253,7 @@ function GeneralPage() {
   const playRemoteSound = useStore((s) => s.playRemoteSound);
   const soundSaveFailed = useStore((s) => s.soundSaveFailed);
   const web = api.kind === "web";
+
   return (
     <>
       <h1 className="page-title">{t("settings.general")}</h1>
@@ -799,6 +817,7 @@ function ServerPage() {
   return (
     <>
       <h1 className="page-title">{t("settings.server")}</h1>
+      {api.kind === "web" && <FnnasRelayGroup />}
       <Group
         title={t("server.title")}
         foot={

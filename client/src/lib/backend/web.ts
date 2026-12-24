@@ -3,7 +3,7 @@
 // 会话和桌面版一样走 WebSocket（console.ts），连的是同一个端口的 `/ws`。网页版自己的：
 // * 剪贴板在浏览器里同步（navigator.clipboard），规则与桌面版相同：只同步连接之后的变化，并抑制回声；
 // * 没有被控端、托盘和窗口；"我的设备"不保存。
-import type { AppInfo, Backend, Command, ConnectOptions, Problem, SessionEvent, SessionInfo } from "../api";
+import type { AppInfo, Backend, Command, ConnectOptions, Problem, SavedDevice, SessionEvent, SessionInfo } from "../api";
 import { ConsoleLink, type MediaView } from "../console";
 import { getLang } from "../i18n";
 import { THEME_KEY, type ThemePref } from "../theme";
@@ -45,6 +45,8 @@ class WebConsole extends ConsoleLink implements Backend {
   private clipRevision = 0;
   private clipWriteTask: Promise<void> | null = null;
   private clipBusy = false;
+  /** 仅在 AIRHAND_WEB_PASSWORD 已设置且后端明确返回 enabled: true 时开启设备记录持久化 */
+  private devicesEnabled = false;
 
   constructor() {
     super(async () => consoleUrl());
@@ -227,11 +229,40 @@ class WebConsole extends ConsoleLink implements Backend {
   onWindowFullscreenExit() {
     return () => {};
   }
-  // 网页版不保存"我的设备"（不写浏览器的存储）：只在本页面的内存里，刷新后清空
-  async loadDevices() {
-    return null;
+  // 仅在设置 AIRHAND_WEB_PASSWORD 时由后端持久化脱敏设备记录（严格剔除 resume 凭证）；
+  // 未设置密码时返回 null，保持上游仅内存行为。
+  async loadDevices(): Promise<SavedDevice[] | null> {
+    try {
+      const url = new URL("api/fnnas/devices", location.href).href;
+      const r = await fetch(url, { credentials: "same-origin" });
+      if (!r.ok) {
+        this.devicesEnabled = false;
+        return null;
+      }
+      const data = (await r.json()) as { enabled?: boolean; devices?: SavedDevice[] | null };
+      if (data.enabled !== true || !Array.isArray(data.devices)) {
+        this.devicesEnabled = false;
+        return null;
+      }
+      this.devicesEnabled = true;
+      return data.devices.map(({ resume: _resume, ...rest }) => ({ ...rest, resume: null }));
+    } catch {
+      this.devicesEnabled = false;
+      return null;
+    }
   }
-  async saveDevices() {}
+  async saveDevices(devices: SavedDevice[]): Promise<void> {
+    if (!this.devicesEnabled) return;
+    const sanitized = devices.map(({ resume: _resume, ...rest }) => ({ ...rest, resume: null }));
+    const url = new URL("api/fnnas/devices", location.href).href;
+    const r = await fetch(url, {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ devices: sanitized }),
+    });
+    if (!r.ok) throw new Error(`save devices failed: HTTP ${r.status}`);
+  }
 }
 
 export function webBackend(): Backend {

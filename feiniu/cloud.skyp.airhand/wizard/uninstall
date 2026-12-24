@@ -1,0 +1,27 @@
+[
+  {
+    "stepTitle": "卸载数据保留选项",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "应用数据包含网页控制台配对身份密钥（controller-key.txt）、已保存设备列表，以及本机中继的自签名证书（cert.pem / key.pem）和固定控制码数据库（airhand.db）。若计划重装或迁移，建议保留。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_delete_data",
+        "label": "配对身份、中继证书与控制码数据",
+        "initValue": "keep",
+        "options": [
+          {
+            "label": "保留配对身份、证书与控制码数据库（推荐）",
+            "value": "keep"
+          },
+          {
+            "label": "彻底删除全部身份密钥、证书与数据库",
+            "value": "delete"
+          }
+        ]
+      }
+    ]
+  }
+]
