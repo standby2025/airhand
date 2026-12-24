@@ -43,8 +43,7 @@
       {
         "type": "switch",
         "field": "wizard_enable_ipv6",
-        "label": "启用 IPv6 监听（默认关闭，高风险：仅在明确需要时开启）",
-        "initValue": false
+        "label": "启用 IPv6 监听（默认关闭，高风险：仅在明确需要时开启）"
       },
       {
         "type": "tips",
