@@ -861,6 +861,25 @@
 .faq-solution-title { flex: 1; min-width: 0; }
 .faq-note { display: inline-flex; align-items: flex-start; gap: 6px; color: var(--text-2); }
 .faq-note svg { flex: none; margin-top: 3px; }
+.faq-qr-block { align-items: flex-start; gap: 12px; }
+.faq-qr-desc { margin: 0; font-size: var(--type-ui); color: var(--text); line-height: 1.55; }
+.faq-qr-frame {
+  background: #ffffff;
+  padding: 12px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+}
+.faq-qr-img {
+  display: block;
+  width: 220px;
+  height: auto;
+  max-width: 100%;
+  border-radius: 6px;
+}
+.faq-qr-note { margin: 0; font-size: var(--type-caption); line-height: 1.5; }
 
 /* ── 设置「服务器」飞牛中继管理 ── */
 .fnnas-relay-head {

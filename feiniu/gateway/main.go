@@ -11,7 +11,9 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -41,7 +43,29 @@ const (
 	officialRelayPort        = 4433
 	officialRelayAddress     = "39.105.40.56:4433"
 	officialRelayFingerprint = "5c1e5ad85089bfa938b8b7f5008076c42ad6dfe3aee5e623300ef93d0efa8fbe"
+	authCookieName           = "airhand_auth"
+	maxSavedDevices          = 50
 )
+
+// SanitizedDevice stores only non-credential device metadata and preferences.
+// The `resume` token is intentionally omitted so saved records can never bypass
+// host confirmation/PIN. `hostKey` is kept optional for TOFU verification.
+type SanitizedDevice struct {
+	Server          string          `json:"server"`
+	Code            string          `json:"code"`
+	Alias           *string         `json:"alias"`
+	Name            string          `json:"name"`
+	OS              string          `json:"os"`
+	LastUsed        int64           `json:"lastUsed"`
+	Quality         json.RawMessage `json:"quality"`
+	Mouse           json.RawMessage `json:"mouse,omitempty"`
+	SwapCtrlCommand *bool           `json:"swapCtrlCommand,omitempty"`
+	AutoPrivacy     *bool           `json:"autoPrivacy,omitempty"`
+	AutoHostMute    *bool           `json:"autoHostMute,omitempty"`
+	ViewStyle       json.RawMessage `json:"viewStyle,omitempty"`
+	VirtualDisplay  json.RawMessage `json:"virtualDisplay,omitempty"`
+	HostKey         *string         `json:"hostKey,omitempty"`
+}
 
 type Identity struct {
 	Authenticated bool   `json:"authenticated"`
@@ -92,6 +116,7 @@ type Server struct {
 	webName      string
 	webPassword  string
 	webLogLevel  string
+	enableIPv6   bool
 	wwwDir       string
 	proxy        *httputil.ReverseProxy
 	allowAnonDev bool
@@ -101,6 +126,74 @@ type Server struct {
 	relayCmd   *exec.Cmd
 	relayError string
 	webCmd     *exec.Cmd
+}
+
+func parseBoolEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+type listenSpec struct {
+	network string
+	address string
+}
+
+// resolveTCPListenSpecs determines which TCP listeners to bind.
+// By default (enableIPv6 == false), the gateway binds IPv4 only ("tcp4") so
+// dual-stack or public IPv6 4433/TCP is never exposed unintentionally.
+// Only when enableIPv6 is explicitly true does a wildcard bind add a "tcp6" listener.
+func resolveTCPListenSpecs(listenAddr string, enableIPv6 bool) ([]listenSpec, error) {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil {
+		return nil, fmt.Errorf("invalid listen address %q: %w", listenAddr, err)
+	}
+	isWildcard := host == "" || host == "0.0.0.0" || host == "::"
+	if isWildcard {
+		specs := []listenSpec{
+			{network: "tcp4", address: net.JoinHostPort("0.0.0.0", port)},
+		}
+		if enableIPv6 {
+			specs = append(specs, listenSpec{network: "tcp6", address: net.JoinHostPort("::", port)})
+		}
+		return specs, nil
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+		if !enableIPv6 {
+			return nil, fmt.Errorf("IPv6 listen address %q rejected because AIRHAND_ENABLE_IPV6 is not enabled", listenAddr)
+		}
+		return []listenSpec{{network: "tcp6", address: net.JoinHostPort(host, port)}}, nil
+	}
+	return []listenSpec{{network: "tcp4", address: net.JoinHostPort(host, port)}}, nil
+}
+
+func openTCPListeners(listenAddr string, enableIPv6 bool) ([]net.Listener, []listenSpec, error) {
+	specs, err := resolveTCPListenSpecs(listenAddr, enableIPv6)
+	if err != nil {
+		return nil, nil, err
+	}
+	var opened []net.Listener
+	for _, spec := range specs {
+		ln, err := net.Listen(spec.network, spec.address)
+		if err != nil {
+			for _, prev := range opened {
+				_ = prev.Close()
+			}
+			return nil, nil, fmt.Errorf("listen %s %s: %w", spec.network, spec.address, err)
+		}
+		opened = append(opened, ln)
+	}
+	return opened, specs, nil
+}
+
+func relayListenAddr(port int, enableIPv6 bool) string {
+	if enableIPv6 {
+		return "[::]:" + strconv.Itoa(port)
+	}
+	return "0.0.0.0:" + strconv.Itoa(port)
 }
 
 func defaultRelayConfig() RelayConfig {
@@ -126,6 +219,7 @@ func main() {
 		webVarDir    = flag.String("web-var-dir", "", "Directory for airhand-web cert/key/identity/trust")
 		webName      = flag.String("web-name", "Airhand (fnOS)", "AIRHAND_NAME for managed airhand-web")
 		webLogLevel  = flag.String("web-log-level", "info", "RUST_LOG level for managed airhand-web")
+		enableIPv6   = flag.Bool("enable-ipv6", parseBoolEnv(os.Getenv("AIRHAND_ENABLE_IPV6")), "Also bind IPv6 listener ([::]:<port>); default false (IPv4 only)")
 		prefix       = flag.String("prefix", "/app/cloud.skyp.airhand", "fnOS gateway URL prefix to strip")
 		allowAnonDev = flag.Bool("allow-anon-dev", false, "Allow anonymous local testing without X-Trim-Userid")
 	)
@@ -165,6 +259,7 @@ func main() {
 		webName:      *webName,
 		webPassword:  os.Getenv("AIRHAND_WEB_PASSWORD"),
 		webLogLevel:  *webLogLevel,
+		enableIPv6:   *enableIPv6,
 		wwwDir:       *wwwDir,
 		proxy:        proxy,
 		allowAnonDev: *allowAnonDev,
@@ -185,7 +280,7 @@ func main() {
 	}
 
 	handler := srv.routes()
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 4)
 	var listeners []net.Listener
 
 	if *socketPath != "" {
@@ -206,20 +301,24 @@ func main() {
 	}
 
 	if *listenAddr != "" {
-		rawLn, err := net.Listen("tcp", *listenAddr)
+		rawListeners, specs, err := openTCPListeners(*listenAddr, *enableIPv6)
 		if err != nil {
-			log.Fatalf("listen tcp %s: %v", *listenAddr, err)
+			log.Fatalf("%v", err)
 		}
-		var tcpLn net.Listener = rawLn
 		certPath, keyPath := resolveTLSPairPaths(*webVarDir)
-		if certPath != "" && keyPath != "" {
-			tcpLn = newDualProtoListener(rawLn, certPath, keyPath)
-			log.Printf("listening on http+https://%s (trustedGateway=false, cert=%s)", *listenAddr, certPath)
-		} else {
-			log.Printf("listening on http://%s (trustedGateway=false)", *listenAddr)
+		for i, rawLn := range rawListeners {
+			spec := specs[i]
+			var tcpLn net.Listener = rawLn
+			if certPath != "" && keyPath != "" {
+				tcpLn = newDualProtoListener(rawLn, certPath, keyPath)
+				log.Printf("listening on http+https://%s (network=%s, ipv6=%v, trustedGateway=false, cert=%s)", spec.address, spec.network, *enableIPv6, certPath)
+			} else {
+				log.Printf("listening on http://%s (network=%s, ipv6=%v, trustedGateway=false)", spec.address, spec.network, *enableIPv6)
+			}
+			listeners = append(listeners, tcpLn)
+			lnCopy := tcpLn
+			go func() { errCh <- http.Serve(lnCopy, withTrustedGateway(handler, false)) }()
 		}
-		listeners = append(listeners, tcpLn)
-		go func() { errCh <- http.Serve(tcpLn, withTrustedGateway(handler, false)) }()
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -367,9 +466,15 @@ func (s *Server) routes() http.Handler {
 			_, _ = rec.Write([]byte("ok"))
 			return
 		case "/api/fnnas/relay":
+			if !s.requireWebAuth(rec, r2) {
+				return
+			}
 			s.handleRelay(rec, r2)
 			return
-		case "/api/fnnas/identity", "/api/fnnas/devices":
+		case "/api/fnnas/devices":
+			s.handleDevices(rec, r2)
+			return
+		case "/api/fnnas/identity":
 			http.NotFound(rec, r2)
 			return
 		}
@@ -453,9 +558,111 @@ func extractIdentity(r *http.Request) Identity {
 	}
 }
 
-func (s *Server) deviceFilePath(userID string) string {
-	sum := sha256.Sum256([]byte("fnos-user:" + userID))
-	return filepath.Join(s.dataDir, "devices", hex.EncodeToString(sum[:])+".json")
+func webAuthToken(password string) string {
+	h := sha256.New()
+	h.Write([]byte("airhand-web-session\x00"))
+	h.Write([]byte(password))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func constantTimeSame(a, b string) bool {
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
+}
+
+func (s *Server) isRequestAuthenticated(r *http.Request) bool {
+	if s.webPassword == "" {
+		return true
+	}
+	wantToken := webAuthToken(s.webPassword)
+	for _, rawCookie := range r.Header.Values("Cookie") {
+		for _, part := range strings.Split(rawCookie, ";") {
+			kv := strings.TrimSpace(part)
+			if val, ok := strings.CutPrefix(kv, authCookieName+"="); ok {
+				if constantTimeSame(val, wantToken) {
+					return true
+				}
+			}
+		}
+	}
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		if scheme, encoded, ok := strings.Cut(strings.TrimSpace(auth), " "); ok && strings.EqualFold(scheme, "basic") {
+			if decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded)); err == nil {
+				_, pass, hasColon := strings.Cut(string(decoded), ":")
+				if !hasColon {
+					pass = ""
+				}
+				if constantTimeSame(pass, s.webPassword) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) requireWebAuth(w http.ResponseWriter, r *http.Request) bool {
+	if s.isRequestAuthenticated(r) {
+		return true
+	}
+	w.Header().Set("WWW-Authenticate", `Basic realm="Airhand", charset="UTF-8"`)
+	writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+	return false
+}
+
+func (s *Server) devicesFilePath() string {
+	if s.webVarDir != "" {
+		return filepath.Join(s.webVarDir, "devices.json")
+	}
+	return filepath.Join(s.dataDir, "devices.json")
+}
+
+func sanitizeDevices(raw []SanitizedDevice) []SanitizedDevice {
+	out := make([]SanitizedDevice, 0, len(raw))
+	for _, d := range raw {
+		d.Server = strings.TrimSpace(d.Server)
+		d.Code = strings.TrimSpace(d.Code)
+		if d.Server == "" || d.Code == "" {
+			continue
+		}
+		out = append(out, d)
+		if len(out) >= maxSavedDevices {
+			break
+		}
+	}
+	return out
+}
+
+func writeFileAtomic0600(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -474,55 +681,53 @@ func (s *Server) handleIdentity(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
-	id := extractIdentity(r)
-	userKey := id.UserID
-	if userKey == "" {
-		if !s.allowAnonDev {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "missing trusted gateway X-Trim-Userid header"})
-			return
+	if s.webPassword == "" {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "devices": nil})
+		case http.MethodPut:
+			writeJSON(w, http.StatusForbidden, map[string]any{"enabled": false, "error": "device persistence requires AIRHAND_WEB_PASSWORD"})
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
-		userKey = "local-dev-anonymous"
+		return
 	}
-	file := s.deviceFilePath(userKey)
+	if !s.requireWebAuth(w, r) {
+		return
+	}
+	file := s.devicesFilePath()
 
 	switch r.Method {
 	case http.MethodGet:
 		raw, err := os.ReadFile(file)
 		if err != nil {
-			writeJSON(w, http.StatusOK, map[string]any{"userId": userKey, "devices": []any{}})
+			writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "devices": []SanitizedDevice{}})
 			return
 		}
-		var devices []json.RawMessage
+		var devices []SanitizedDevice
 		if err := json.Unmarshal(raw, &devices); err != nil {
-			devices = []json.RawMessage{}
+			devices = []SanitizedDevice{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"userId": userKey, "devices": devices})
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "devices": sanitizeDevices(devices)})
 	case http.MethodPut:
 		var payload struct {
-			Devices []json.RawMessage `json:"devices"`
+			Devices []SanitizedDevice `json:"devices"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&payload); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json payload"})
 			return
 		}
-		if payload.Devices == nil {
-			payload.Devices = []json.RawMessage{}
-		}
-		data, err := json.MarshalIndent(payload.Devices, "", "  ")
+		clean := sanitizeDevices(payload.Devices)
+		data, err := json.MarshalIndent(clean, "", "  ")
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		tmp := file + ".tmp"
-		if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		if err := writeFileAtomic0600(file, data); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := os.Rename(tmp, file); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(payload.Devices)})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": true, "count": len(clean)})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
@@ -708,18 +913,15 @@ func (s *Server) startLocalRelayLocked() error {
 	if err := os.MkdirAll(s.relayDataDir, 0o700); err != nil {
 		return err
 	}
-	args := []string{
-		"--listen", "0.0.0.0:" + strconv.Itoa(s.relayCfg.Port),
-	}
-	cmd := exec.Command(s.relayBin, args...)
+	listen := relayListenAddr(s.relayCfg.Port, s.enableIPv6)
+	cmd := exec.Command(s.relayBin)
 	cmd.Env = append(os.Environ(),
 		"NO_COLOR=1",
-		"AIRHAND_LISTEN=[::]:"+strconv.Itoa(s.relayCfg.Port),
+		"AIRHAND_LISTEN="+listen,
 		"AIRHAND_CERT="+filepath.Join(s.relayDataDir, "cert.pem"),
 		"AIRHAND_KEY="+filepath.Join(s.relayDataDir, "key.pem"),
 		"AIRHAND_DB="+filepath.Join(s.relayDataDir, "airhand.db"),
 	)
-	cmd.Args = []string{s.relayBin}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {

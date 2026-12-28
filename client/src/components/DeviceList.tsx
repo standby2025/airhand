@@ -125,6 +125,7 @@ export function DeviceList() {
       )}
       {saveFailed && <p className="field-error" role="alert">{t("devices.saveFailed")}</p>}
       {!saved && <p className="card-foot"><IconHistory size={16} />{t("devices.hintWeb")}</p>}
+      {web && saved && <p className="card-foot"><IconShield size={16} />{t("devices.hintWebSaved")}</p>}
     </section>
   );
 }

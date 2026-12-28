@@ -1,6 +1,6 @@
-// 上游 Release v0.5.7 的全平台客户端安装包信息，对应 www/downloads/ 下的本地文件。
+// 上游 Release v0.5.8 的全平台客户端安装包信息，对应 www/downloads/ 下的本地文件。
 
-export const CLIENT_RELEASE_VERSION = "0.5.7";
+export const CLIENT_RELEASE_VERSION = "0.5.8";
 
 export type ClientGroup = "desktop" | "mobile";
 
@@ -41,8 +41,8 @@ export const CLIENT_DOWNLOADS: readonly ClientDownload[] = [
     label: "Windows",
     shortLabel: "Windows",
     arch: "x64 installer (.exe)",
-    filename: "Airhand_0.5.7_windows-x64-setup.exe",
-    sizeBytes: 32703424,
+    filename: "Airhand_0.5.8_windows-x64-setup.exe",
+    sizeBytes: 32769894,
   }),
   makeDownload({
     id: "macos-arm64",
@@ -50,8 +50,8 @@ export const CLIENT_DOWNLOADS: readonly ClientDownload[] = [
     label: "macOS (Apple Silicon)",
     shortLabel: "macOS ARM64",
     arch: "arm64 (.dmg)",
-    filename: "Airhand_0.5.7_macos-arm64.dmg",
-    sizeBytes: 7146354,
+    filename: "Airhand_0.5.8_macos-arm64.dmg",
+    sizeBytes: 7158663,
   }),
   makeDownload({
     id: "macos-x64",
@@ -59,8 +59,8 @@ export const CLIENT_DOWNLOADS: readonly ClientDownload[] = [
     label: "macOS (Intel)",
     shortLabel: "macOS Intel",
     arch: "x64 (.dmg)",
-    filename: "Airhand_0.5.7_macos-x64.dmg",
-    sizeBytes: 7861591,
+    filename: "Airhand_0.5.8_macos-x64.dmg",
+    sizeBytes: 7880673,
   }),
   makeDownload({
     id: "linux-x64",
@@ -68,8 +68,8 @@ export const CLIENT_DOWNLOADS: readonly ClientDownload[] = [
     label: "Linux (x64)",
     shortLabel: "Linux x64",
     arch: "amd64 (.deb)",
-    filename: "Airhand_0.5.7_linux-x64.deb",
-    sizeBytes: 10475576,
+    filename: "Airhand_0.5.8_linux-x64.deb",
+    sizeBytes: 10491318,
   }),
   makeDownload({
     id: "linux-arm64",
@@ -77,8 +77,8 @@ export const CLIENT_DOWNLOADS: readonly ClientDownload[] = [
     label: "Linux (ARM64)",
     shortLabel: "Linux ARM64",
     arch: "arm64 (.deb)",
-    filename: "Airhand_0.5.7_linux-arm64.deb",
-    sizeBytes: 10140136,
+    filename: "Airhand_0.5.8_linux-arm64.deb",
+    sizeBytes: 10154090,
   }),
   makeDownload({
     id: "android",
@@ -86,8 +86,8 @@ export const CLIENT_DOWNLOADS: readonly ClientDownload[] = [
     label: "Android",
     shortLabel: "Android",
     arch: "APK (.apk)",
-    filename: "Airhand_0.5.7_android.apk",
-    sizeBytes: 21932133,
+    filename: "Airhand_0.5.8_android.apk",
+    sizeBytes: 22044241,
   }),
   makeDownload({
     id: "ios",
@@ -95,8 +95,8 @@ export const CLIENT_DOWNLOADS: readonly ClientDownload[] = [
     label: "iOS",
     shortLabel: "iOS",
     arch: "unsigned (.ipa)",
-    filename: "Airhand_0.5.7_ios-unsigned.ipa",
-    sizeBytes: 7887721,
+    filename: "Airhand_0.5.8_ios-unsigned.ipa",
+    sizeBytes: 7901032,
   }),
 ];
 

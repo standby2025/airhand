@@ -73,6 +73,7 @@ load_and_validate_config() {
   LOG_LEVEL="info"
   WEB_PASSWORD=""
   ENABLE_LOCAL_RELAY="false"
+  ENABLE_IPV6="false"
   AIRHAND_SERVER=""
   AIRHAND_SERVER_FP=""
 
@@ -86,6 +87,7 @@ load_and_validate_config() {
         CLIENT_NAME) [ -n "$val" ] && CLIENT_NAME="$val" ;;
         LOG_LEVEL) [ -n "$val" ] && LOG_LEVEL="$val" ;;
         ENABLE_LOCAL_RELAY) [ -n "$val" ] && ENABLE_LOCAL_RELAY="$val" ;;
+        ENABLE_IPV6) [ -n "$val" ] && ENABLE_IPV6="$val" ;;
         AIRHAND_SERVER) [ -n "$val" ] && AIRHAND_SERVER="$val" ;;
         AIRHAND_SERVER_FP) [ -n "$val" ] && AIRHAND_SERVER_FP="$val" ;;
         AIRHAND_WEB_PASSWORD) WEB_PASSWORD="$val" ;;
@@ -109,6 +111,18 @@ load_and_validate_config() {
     case "${wizard_enable_relay}" in
       0|false|FALSE|no|NO|off|OFF) ENABLE_LOCAL_RELAY="false" ;;
       *) ENABLE_LOCAL_RELAY="true" ;;
+    esac
+  fi
+
+  if [ "${AIRHAND_ENABLE_IPV6+set}" = "set" ] && [ -n "${AIRHAND_ENABLE_IPV6:-}" ]; then
+    case "${AIRHAND_ENABLE_IPV6}" in
+      1|true|TRUE|yes|YES|on|ON) ENABLE_IPV6="true" ;;
+      *) ENABLE_IPV6="false" ;;
+    esac
+  elif [ -n "${wizard_enable_ipv6:-}" ]; then
+    case "${wizard_enable_ipv6}" in
+      1|true|TRUE|yes|YES|on|ON) ENABLE_IPV6="true" ;;
+      *) ENABLE_IPV6="false" ;;
     esac
   fi
 
@@ -142,6 +156,7 @@ RELAY_PORT=${RELAY_PORT}
 CLIENT_NAME=${CLIENT_NAME}
 LOG_LEVEL=${LOG_LEVEL}
 ENABLE_LOCAL_RELAY=${ENABLE_LOCAL_RELAY}
+ENABLE_IPV6=${ENABLE_IPV6}
 AIRHAND_SERVER=${AIRHAND_SERVER}
 AIRHAND_SERVER_FP=${AIRHAND_SERVER_FP}
 EOF
@@ -229,9 +244,13 @@ start_relay() {
   local log_lines_before=0
   [ -f "$RELAY_LOG" ] && log_lines_before="$(wc -l < "$RELAY_LOG" 2>/dev/null || echo 0)"
 
-  log_msg "$RELAY_LOG" "Starting airhand-server on [::]:${RELAY_PORT} (UDP)..."
+  local relay_listen="0.0.0.0:${RELAY_PORT}"
+  if [ "$ENABLE_IPV6" = "true" ]; then
+    relay_listen="[::]:${RELAY_PORT}"
+  fi
+  log_msg "$RELAY_LOG" "Starting airhand-server on ${relay_listen} (UDP)..."
   NO_COLOR=1 \
-  AIRHAND_LISTEN="[::]:${RELAY_PORT}" \
+  AIRHAND_LISTEN="${relay_listen}" \
   AIRHAND_CERT="${PKGVAR}/relay/cert.pem" \
   AIRHAND_KEY="${PKGVAR}/relay/key.pem" \
   AIRHAND_DB="${PKGVAR}/relay/airhand.db" \
@@ -306,8 +325,15 @@ start_app() {
       printf '{\n  "mode": "%s",\n  "port": %s,\n  "externalHost": "",\n  "customAddress": "",\n  "customFingerprint": "",\n  "maxSessions": 4,\n  "maxFileSize": "50MiB"\n}\n' "$init_mode" "$RELAY_PORT" > "${PKGVAR}/fnnas/relay.json"
     fi
 
-    log_msg "$GATEWAY_LOG" "Starting fnnas-gateway on http+https://0.0.0.0:${WEB_PORT} (managed airhand-web on 127.0.0.1:${internal_web_port})..."
+    local ipv6_env="0"
+    local gw_listen_desc="0.0.0.0:${WEB_PORT} (IPv4 only)"
+    if [ "$ENABLE_IPV6" = "true" ]; then
+      ipv6_env="1"
+      gw_listen_desc="0.0.0.0:${WEB_PORT} + [::]:${WEB_PORT} (IPv4+IPv6)"
+    fi
+    log_msg "$GATEWAY_LOG" "Starting fnnas-gateway on http+https://${gw_listen_desc} (managed airhand-web on 127.0.0.1:${internal_web_port})..."
     AIRHAND_WEB_PASSWORD="${WEB_PASSWORD}" \
+    AIRHAND_ENABLE_IPV6="${ipv6_env}" \
     "$gw_bin" \
       --listen "0.0.0.0:${WEB_PORT}" \
       --upstream "http://127.0.0.1:${internal_web_port}" \
