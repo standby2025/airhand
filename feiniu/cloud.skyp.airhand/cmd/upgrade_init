@@ -1,0 +1,32 @@
+#!/bin/bash
+set -u
+
+# 升级前自动备份网页控制台身份与本机中继的证书及固定控制码数据库
+PKGVAR="${TRIM_PKGVAR:-}"
+if [ -n "$PKGVAR" ] && [ -d "$PKGVAR" ]; then
+  if [ -d "${PKGVAR}/web" ] || [ -d "${PKGVAR}/relay" ] || [ -f "${PKGVAR}/cert.pem" ] || [ -f "${PKGVAR}/airhand.db" ]; then
+    OLD_VER="${TRIM_OLD_APPVER:-unknown}"
+    STAMP="$(date '+%Y%m%d-%H%M%S')"
+    BACKUP_DIR="${PKGVAR}/backups/pre-upgrade-${OLD_VER}-${STAMP}"
+    mkdir -p "$BACKUP_DIR" 2>/dev/null || true
+    chmod 700 "${PKGVAR}/backups" "$BACKUP_DIR" 2>/dev/null || true
+
+    for sub in web relay; do
+      if [ -d "${PKGVAR}/${sub}" ]; then
+        cp -Rp "${PKGVAR}/${sub}" "${BACKUP_DIR}/${sub}" 2>/dev/null || true
+      fi
+    done
+
+    for f in cert.pem key.pem airhand.db airhand.db-wal airhand.db-shm; do
+      if [ -f "${PKGVAR}/${f}" ]; then
+        cp -p "${PKGVAR}/${f}" "${BACKUP_DIR}/${f}" 2>/dev/null || true
+      fi
+    done
+
+    if [ -d "${PKGVAR}/backups" ]; then
+      ls -1dt "${PKGVAR}/backups"/pre-upgrade-* 2>/dev/null | tail -n +4 | xargs rm -rf 2>/dev/null || true
+    fi
+  fi
+fi
+
+exit 0

@@ -1,5 +1,5 @@
 // 同源控制台连接与浏览器剪贴板同步。协议类型本身不启动 Worker 或访问浏览器。
-import type { Command, ConnectOptions, Problem, SessionEvent, SessionInfo } from "./api";
+import type { Command, ConnectOptions, Problem, SavedDevice, SessionEvent, SessionInfo } from "./api";
 import { ConsoleLink, type MediaView } from "./console";
 
 /** 一个会话的剪贴板同步 */
@@ -34,6 +34,8 @@ class BrowserConsole extends ConsoleLink {
   private clipRevision = 0;
   private clipWriteTask: Promise<void> | null = null;
   private clipBusy = false;
+  /** 仅在 AIRHAND_WEB_PASSWORD 已设置且后端明确返回 enabled: true 时开启设备记录持久化 */
+  private devicesEnabled = false;
 
   constructor() {
     super(consoleUrl);
@@ -212,6 +214,42 @@ class BrowserConsole extends ConsoleLink {
     const text = await this.readClipboard(true);
     if (text === null) throw { kind: "clipboardBlocked" } satisfies Problem;
     return text;
+  }
+
+  // 仅在设置 AIRHAND_WEB_PASSWORD 时由后端持久化脱敏设备记录（严格剔除 resume 凭证）；
+  // 未设置密码时返回 null，保持上游仅内存行为。
+  async loadDevices(): Promise<SavedDevice[] | null> {
+    try {
+      const url = new URL("api/fnnas/devices", location.href).href;
+      const r = await fetch(url, { credentials: "same-origin" });
+      if (!r.ok) {
+        this.devicesEnabled = false;
+        return null;
+      }
+      const data = (await r.json()) as { enabled?: boolean; devices?: SavedDevice[] | null };
+      if (data.enabled !== true || !Array.isArray(data.devices)) {
+        this.devicesEnabled = false;
+        return null;
+      }
+      this.devicesEnabled = true;
+      return data.devices.map(({ resume: _resume, ...rest }) => ({ ...rest, resume: null }));
+    } catch {
+      this.devicesEnabled = false;
+      return null;
+    }
+  }
+
+  async saveDevices(devices: SavedDevice[]): Promise<void> {
+    if (!this.devicesEnabled) return;
+    const sanitized = devices.map(({ resume: _resume, ...rest }) => ({ ...rest, resume: null }));
+    const url = new URL("api/fnnas/devices", location.href).href;
+    const r = await fetch(url, {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ devices: sanitized }),
+    });
+    if (!r.ok) throw new Error(`save devices failed: HTTP ${r.status}`);
   }
 }
 

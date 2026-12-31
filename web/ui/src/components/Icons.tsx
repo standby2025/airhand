@@ -242,6 +242,24 @@ export const IconInfo = (p: P) =>
       <path d="M12 11v5.5M12 7.5h.01" />
     </>,
   );
+/** 常见问题（?） */
+export const IconHelp = (p: P) =>
+  base(
+    p,
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M9.5 9.25a2.5 2.5 0 0 1 4.8.95c0 1.6-2.3 2.05-2.3 3.3M12 16.75h.01" />
+    </>,
+  );
+/** 下载 */
+export const IconDownload = (p: P) =>
+  base(
+    p,
+    <>
+      <path d="M12 3.5v11.5M7.5 10.5 12 15l4.5-4.5" />
+      <path d="M4.5 18.5h15" />
+    </>,
+  );
 export const IconWarn = (p: P) =>
   base(p, <path d="M12 3.5l9.5 16.5h-19L12 3.5zM12 10v4.5M12 17.5h.01" />);
 export const IconHistory = (p: P) =>

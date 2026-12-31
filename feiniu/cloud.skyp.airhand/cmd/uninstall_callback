@@ -1,0 +1,21 @@
+#!/bin/bash
+set -u
+
+# 卸载文件清理后执行（此时 TRIM_APPDEST 已被移除）
+case "${wizard_delete_data:-keep}" in
+  delete|true|1|yes)
+    if [ -n "${TRIM_PKGVAR:-}" ] && [ -d "$TRIM_PKGVAR" ]; then
+      rm -rf "${TRIM_PKGVAR:?}"/*
+    fi
+    if [ -n "${TRIM_PKGETC:-}" ] && [ -d "$TRIM_PKGETC" ]; then
+      rm -rf "${TRIM_PKGETC:?}"/*
+    fi
+    ;;
+  *)
+    if [ -n "${TRIM_PKGVAR:-}" ] && [ -d "$TRIM_PKGVAR" ]; then
+      rm -f "${TRIM_PKGVAR}/web.pid" "${TRIM_PKGVAR}/relay.pid" "${TRIM_PKGVAR}/admin.pid" 2>/dev/null || true
+    fi
+    ;;
+esac
+
+exit 0

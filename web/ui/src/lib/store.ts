@@ -23,7 +23,7 @@ export const isDesktop = (s: Session): s is RemoteSession => s.kind === "desktop
 export type View = "home" | "grid" | "settings" | string;
 
 /** 设置页的各部分 */
-export type SettingsSection = "general" | "server" | "about";
+export type SettingsSection = "general" | "server" | "clients" | "faq" | "about";
 
 /** 主页上"连接"里正在输入的内容（切到别的标签再回来时还在） */
 export interface Draft {
@@ -80,6 +80,8 @@ interface State {
   homeFocus: number;
   /** 我的设备：连接过的电脑，最近连过的在前面 */
   devices: SavedDevice[];
+  /** 是否启用了密码门控的后端脱敏设备记录持久化 */
+  devicesSaved: boolean;
   confirm: Confirm;
   relay: RelayState;
   app: AppInfo | null;
@@ -206,6 +208,7 @@ let state: State = {
   deviceConnection: null,
   homeFocus: 0,
   devices: [],
+  devicesSaved: false,
   confirm: null,
   relay: { server: "", link: api, lanTargets: [], status: { state: "connecting" }, problem: null },
   app: null,
@@ -416,6 +419,7 @@ export const store = {
     set({ sessions });
   },
   setDevices: (devices: SavedDevice[]) => set({ devices }),
+  setDevicesSaved: (devicesSaved: boolean) => set({ devicesSaved }),
   setConfirm: (confirm: Confirm) => set({ confirm }),
 };
 

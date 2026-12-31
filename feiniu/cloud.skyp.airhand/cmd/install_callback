@@ -1,0 +1,13 @@
+#!/bin/bash
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -n "${TRIM_PKGVAR:-}" ]; then
+  mkdir -p "$TRIM_PKGVAR"
+fi
+if [ -n "${TRIM_PKGETC:-}" ]; then
+  mkdir -p "$TRIM_PKGETC"
+fi
+
+"$SCRIPT_DIR/main" write-config
+exit $?

@@ -6,8 +6,11 @@ import { problemText } from "../lib/messages";
 import { serverStatus, store, useStore, type SettingsSection } from "../lib/store";
 import { THEMES, saveThemePref, setThemePref, useResolvedTheme, useThemePref, type ThemePref } from "../lib/theme";
 import {
-  IconArrowLeft, IconCheck, IconContrast, IconCopy, IconInfo, IconMoon, IconServer, IconSettings, IconSun,
+  IconArrowLeft, IconCheck, IconContrast, IconCopy, IconDownload, IconHelp, IconInfo, IconMoon, IconServer, IconSettings, IconSun,
 } from "./Icons";
+import { ClientsPage } from "./ClientDownloads";
+import { FaqPage } from "./FaqPage";
+import { FnnasRelayGroup } from "./FnnasRelayGroup";
 import { Logo } from "./Logo";
 import { ToolbarPositionPicker } from "./SessionToolbar";
 import { RoutePreference } from "./Route";
@@ -16,6 +19,8 @@ import { useGlassNav } from "./LiquidGlass";
 const SECTIONS: { id: SettingsSection; label: MsgKey; icon: typeof IconSettings }[] = [
   { id: "general", label: "settings.general", icon: IconSettings },
   { id: "server", label: "settings.server", icon: IconServer },
+  { id: "clients", label: "settings.clients", icon: IconDownload },
+  { id: "faq", label: "settings.faq", icon: IconHelp },
   { id: "about", label: "settings.about", icon: IconInfo },
 ];
 
@@ -68,6 +73,8 @@ export function SettingsView() {
         <div className="settings-page">
           {section === "general" && <GeneralPage />}
           {section === "server" && <ServerPage />}
+          {section === "clients" && <ClientsPage />}
+          {section === "faq" && <FaqPage />}
           {section === "about" && <AboutPage />}
         </div>
       </div>
@@ -289,6 +296,7 @@ function ServerPage() {
   return (
     <>
       <h1 className="page-title">{t("settings.server")}</h1>
+      <FnnasRelayGroup />
       {lan}
       {!lanOnly && <Group
         title={t("server.title")}

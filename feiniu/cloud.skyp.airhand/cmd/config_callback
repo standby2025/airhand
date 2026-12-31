@@ -1,0 +1,12 @@
+#!/bin/bash
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+"$SCRIPT_DIR/main" write-config || exit 1
+
+# 如果服务当前正在运行，平滑重启使新配置立即生效
+if "$SCRIPT_DIR/main" status >/dev/null 2>&1; then
+  "$SCRIPT_DIR/main" restart || exit 1
+fi
+
+exit 0

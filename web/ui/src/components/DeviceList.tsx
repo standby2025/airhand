@@ -21,6 +21,7 @@ export function DeviceList() {
   const t = useT();
   const relay = useStore((s) => s.relay);
   const allDevices = useStore((s) => s.devices);
+  const devicesSaved = useStore((s) => s.devicesSaved);
   const devices = allDevices.filter((d) => currentDevice(d, relay));
   const [presence, setPresence] = useState<DevicePresence>(() => new Map());
   useLayoutEffect(() => {
@@ -108,7 +109,11 @@ export function DeviceList() {
           </div>
         </div>
       )}
-      <p className="card-foot"><IconHistory size={16} />{t("devices.hintWeb")}</p>
+      {devicesSaved ? (
+        <p className="card-foot"><IconShield size={16} />{t("devices.hintWebSaved")}</p>
+      ) : (
+        <p className="card-foot"><IconHistory size={16} />{t("devices.hintWeb")}</p>
+      )}
       {detail && (
         <DeviceDetails key={`${detail.server}/${detail.code}`} device={detail} online={online(detail)}
           session={desktop(detail)} disabled={disabled(detail)}

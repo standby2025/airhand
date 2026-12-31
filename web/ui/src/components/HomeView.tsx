@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { ClientDownloadBar } from "./ClientDownloads";
 import { ConnectCard } from "./ConnectCard";
 import { DeviceList } from "./DeviceList";
 
@@ -50,6 +51,7 @@ export function HomeView() {
           </div>
         </aside>
       </div>
+      <ClientDownloadBar />
     </div>
   );
 }

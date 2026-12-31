@@ -1,5 +1,6 @@
 // 跨组件的操作：连接、最近的设备、标签和全屏。
 import { toProblem, type QualitySettings, type SavedDevice } from "./api";
+import { api } from "./browser";
 import { bestCodec } from "./codec";
 import { extensionResolution, followsScreen, lanTarget, requestsPairing, validPairing, type ExtensionChoice } from "./connection-form";
 import * as devices from "./devices";
@@ -136,10 +137,11 @@ export function closeTab(view: string) {
   else if (view !== "home" && view !== "grid") store.remove(view);
 }
 
-// 已连接的设备只在当前页面的内存中保留。
+// 已连接的设备在未设访问密码时仅保留内存；开启 AIRHAND_WEB_PASSWORD 后持久化脱敏记录。
 function setDevices(list: SavedDevice[]) {
   if (list === store.get().devices) return;
   store.setDevices(list);
+  void api.saveDevices?.(list)?.catch(() => {});
 }
 
 /** 连上了：记下这台电脑（名字、系统、重连凭证、画质、鼠标模式、时间） */

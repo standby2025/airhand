@@ -3,6 +3,7 @@
 // 浏览器只在安全的页面（HTTPS 或 localhost）上提供 WebCodecs、AudioWorklet、剪贴板这些功能；
 // 画面在 Worker 里解码、绘制，还要 OffscreenCanvas。
 // airhand-web 在同一个端口上同时支持 HTTP 和 HTTPS，所以只要把地址换成 https:// 就行。
+import { canUseHttpFallback } from "../lib/fnnas-mse-patch";
 import { useT } from "../lib/i18n";
 import { IconWarn } from "./Icons";
 import { LangSwitch } from "./SettingsView";
@@ -10,7 +11,10 @@ import { LangSwitch } from "./SettingsView";
 export type Unsupported = "insecure" | "noWebCodecs";
 
 export function webUnsupported(): Unsupported | null {
-  if (!window.isSecureContext) return "insecure";
+  // 非安全上下文（局域网 HTTP）优先切入 fnnas MSE 降级补丁包，不硬阻断页面。
+  if (!window.isSecureContext) {
+    return canUseHttpFallback() ? null : "insecure";
+  }
   // 没有 WebCodecs 时，Wasm 仍能解 RIV 纯无损桌面。
   if (typeof OffscreenCanvas === "undefined" ||
       (typeof VideoDecoder === "undefined" && typeof WebAssembly === "undefined")) return "noWebCodecs";

@@ -39,6 +39,15 @@ function Main() {
       if (!live) return;
       store.setApp(info);
     });
+    void api.loadDevices().then((saved) => {
+      if (!live) return;
+      if (saved) {
+        store.setDevices(saved);
+        store.setDevicesSaved(true);
+      } else {
+        store.setDevicesSaved(false);
+      }
+    });
     const unServer = observeServer();
     void supportedWebDecoders().then(store.setDecoders);
     const onKey = (e: KeyboardEvent) => {

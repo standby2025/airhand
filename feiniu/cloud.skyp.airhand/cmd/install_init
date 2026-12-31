@@ -1,0 +1,17 @@
+#!/bin/bash
+set -u
+
+# 安装文件解压前校验向导端口（此时 TRIM_APPDEST 尚未就绪）
+if [ -n "${wizard_web_port:-}" ]; then
+  if ! [[ "$wizard_web_port" =~ ^[0-9]+$ ]] || [ "$wizard_web_port" -lt 1024 ] || [ "$wizard_web_port" -gt 65535 ]; then
+    msg="安装失败：网页控制台端口（${wizard_web_port}）必须在 1024 到 65535 之间。"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+      printf '%s\n' "$msg" > "$TRIM_TEMP_LOGFILE"
+    else
+      printf '%s\n' "$msg" >&2
+    fi
+    exit 1
+  fi
+fi
+
+exit 0
