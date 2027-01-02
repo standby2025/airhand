@@ -36,11 +36,16 @@ jobs:
             linux
             android
             ios
-            client
+            desktop
+            host
+            player
+            profile
+            terminal
             web
             server
             proto
             link
+            paths
             mobile
             clipboard
             privacy

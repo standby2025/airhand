@@ -2,10 +2,10 @@
 //!
 //! * [`TermHost`]：被控端所有的终端，整个被控端服务一份（平台建好，[`super::Platform::terminals`] 交给终端会话）。
 //!   终端和会话的寿命无关。被控端可以查看输出，不参与远端的确认和流量控制；
-//! * [`SessionTerms`]：一个终端会话接着的终端。断开、失联、任务被取消（`Drop`）都只放开它们，等同一身份接回。
+//! * [`SessionTerms`]：一个终端会话接着的终端。断开、失联、任务被取消（`Drop`）都只放开它们，等同一中转上的同一身份接回。
 //!
 //! 每个终端三个线程（伪终端的读写都是阻塞的）：读输出、写输入（和改大小）、等里面的程序退出。读到的输出放进一个缓冲区
-//! （[`State`]），会话里的一个任务（[`pump`]）按窗口（`WINDOW`）发给控制端。确认不再删除历史：
+//! （`State`），会话里的一个任务（`pump`）按窗口（`WINDOW`）发给控制端。确认不再删除历史：
 //!
 //! ```text
 //!   start（最早保留的）   acked（确认到这里）      sent（发到这里）      end（读到这里）
@@ -15,9 +15,9 @@
 //! 连着的时候"读了、还没发"的超过 [`READ_AHEAD`] 就不再读（终端里的程序写不进去就等着）；断开的时候一直读，
 //! 缓冲区超过 `KEEP` 就丢掉最早的：不让程序卡住，接回来时补上最近的输出。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -155,12 +155,18 @@ enum Feed {
     Resize(TermSize),
 }
 
+/// 中转由本机指定，不能由控制端选择。同一中转的同一代会话共享一个 `Arc`（见 `Registry`）。
+#[derive(Clone)]
+struct Owner {
+    relay: Arc<str>,
+    controller: PublicKey,
+}
+
 /// 一个终端
 struct Term {
     token: TermToken,
     number: u32,
-    /// 开它的控制端：只有它接得回来
-    controller: PublicKey,
+    owner: Owner,
     name: String,
     control: Arc<dyn PtyControl>,
     feed: std::sync::mpsc::SyncSender<Feed>,
@@ -172,6 +178,10 @@ struct Term {
 }
 
 impl Term {
+    fn owned_by(&self, owner: &Owner) -> bool {
+        Arc::ptr_eq(&self.owner.relay, &owner.relay) && self.owner.controller == owner.controller
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -291,6 +301,7 @@ fn wait_exit(term: Arc<Term>, host: Weak<TermHost>) {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalTerm {
     pub number: u32,
+    pub relay: String,
     pub name: String,
     pub attached: bool,
 }
@@ -303,13 +314,59 @@ pub struct LocalOutput {
     pub more: bool,
 }
 
+/// 登记终端和撤销授权用同一把锁。每个中转只登记当前这一代，移除后即使重新加入同名中转，
+/// 旧会话（包括正在开伪终端的）拿着的 `Arc` 也不再有效。
+#[derive(Default)]
+struct Registry {
+    terms: HashMap<TermToken, Arc<Term>>,
+    epochs: HashSet<Arc<str>>,
+}
+
+impl Registry {
+    fn epoch(&mut self, server: &str) -> Arc<str> {
+        // 没有会话、也没有断线后留着的终端，就不再记着这个中转。
+        self.epochs.retain(|e| Arc::strong_count(e) > 1);
+        if let Some(epoch) = self.epochs.get(server) {
+            return epoch.clone();
+        }
+        let epoch: Arc<str> = server.into();
+        self.epochs.insert(epoch.clone());
+        epoch
+    }
+
+    fn current(&self, relay: &Arc<str>) -> bool {
+        self.epochs
+            .get(relay)
+            .is_some_and(|e| Arc::ptr_eq(e, relay))
+    }
+
+    fn check_spawn(&self, relay: &Arc<str>) -> Result<(), SpawnError> {
+        if !self.current(relay) {
+            return Err(SpawnError::new(TermError::Unavailable));
+        }
+        if self.terms.len() >= MAX_HOST_TERMINALS {
+            return Err(SpawnError::new(TermError::TooMany));
+        }
+        Ok(())
+    }
+}
+
+/// 会话在等待阻塞任务时可能被取消。即使没人接收任务的结果，也要结束刚开好、还没登记的终端。
+struct PendingTerm(Option<Arc<Term>>);
+
+impl Drop for PendingTerm {
+    fn drop(&mut self) {
+        if let Some(term) = &self.0 {
+            term.kill(None);
+        }
+    }
+}
+
 /// 被控端所有的终端（见模块说明）
 pub struct TermHost {
     shells: Arc<dyn Shells>,
-    terms: Mutex<HashMap<TermToken, Arc<Term>>>,
+    registry: Mutex<Registry>,
     next: AtomicU32,
-    /// 踢人时使旧会话（包括正在阻塞地开 shell 的）失效
-    epoch: AtomicU64,
     changed: watch::Sender<()>,
 }
 
@@ -317,26 +374,39 @@ impl TermHost {
     pub fn new(shells: Arc<dyn Shells>) -> Arc<Self> {
         Arc::new(Self {
             shells,
-            terms: Mutex::default(),
+            registry: Mutex::default(),
             next: AtomicU32::new(1),
-            epoch: AtomicU64::new(0),
             changed: watch::Sender::new(()),
         })
     }
 
-    fn terms(&self) -> MutexGuard<'_, HashMap<TermToken, Arc<Term>>> {
-        self.terms.lock().unwrap_or_else(|e| e.into_inner())
+    fn registry(&self) -> MutexGuard<'_, Registry> {
+        self.registry.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 结束所有终端（本机用户断开所有控制端、更换控制码：断线后留着的也不能再接回去）
+    /// 结束一个中转的全部终端（包括断线后留着的），同时使该中转的旧会话失效。
+    pub fn kill_relay(&self, server: &str) {
+        self.kill_matching(Some(server));
+    }
+
+    /// 结束所有中转的全部终端（例如本机用户关掉了远程终端）。
     pub fn kill_all(&self) {
+        self.kill_matching(None);
+    }
+
+    fn kill_matching(&self, server: Option<&str>) {
+        let matches = |relay: &str| server.is_none_or(|s| s == relay);
         let all: Vec<_> = {
-            let mut terms = self.terms();
-            self.epoch.fetch_add(1, Ordering::SeqCst);
-            terms.drain().map(|(_, t)| t).collect()
+            let mut registry = self.registry();
+            registry.epochs.retain(|e| !matches(e));
+            registry
+                .terms
+                .extract_if(|_, t| matches(&t.owner.relay))
+                .map(|(_, t)| t)
+                .collect()
         };
         if !all.is_empty() {
-            info!(terminals = all.len(), "ending all remote terminals");
+            info!(terminals = all.len(), "ending remote terminals");
             self.changed.send_replace(());
         }
         for t in all {
@@ -350,10 +420,12 @@ impl TermHost {
 
     pub fn list(&self) -> Vec<LocalTerm> {
         let mut list: Vec<_> = self
-            .terms()
+            .registry()
+            .terms
             .values()
             .map(|t| LocalTerm {
                 number: t.number,
+                relay: t.owner.relay.to_string(),
                 name: t.name.clone(),
                 attached: t.lock().attached.is_some(),
             })
@@ -363,7 +435,11 @@ impl TermHost {
     }
 
     fn local(&self, number: u32) -> Option<Arc<Term>> {
-        self.terms().values().find(|t| t.number == number).cloned()
+        self.registry()
+            .terms
+            .values()
+            .find(|t| t.number == number)
+            .cloned()
     }
 
     pub fn read(&self, number: u32, offset: u64) -> Option<LocalOutput> {
@@ -392,21 +468,34 @@ impl TermHost {
 
     /// 现在有几个终端（开着的、断线后留着的）
     pub fn count(&self) -> usize {
-        self.terms().len()
+        self.registry().terms.len()
     }
 
-    /// 一个终端会话的终端：控制端是 `controller`，消息发到 `out`
+    /// 只有一个中转的平台可以使用默认命名空间。
     pub fn session(
         self: &Arc<Self>,
         controller: PublicKey,
         session: u64,
         out: Outbox,
     ) -> SessionTerms {
+        self.session_on("", controller, session, out)
+    }
+
+    /// `server` 上一个终端会话的终端：控制端是 `controller`，消息发到 `out`。
+    pub fn session_on(
+        self: &Arc<Self>,
+        server: &str,
+        controller: PublicKey,
+        session: u64,
+        out: Outbox,
+    ) -> SessionTerms {
         SessionTerms {
             host: self.clone(),
-            controller,
+            owner: Owner {
+                relay: self.registry().epoch(server),
+                controller,
+            },
             name: String::new(),
-            epoch: self.epoch.load(Ordering::SeqCst),
             session,
             out,
             open: HashMap::new(),
@@ -414,7 +503,7 @@ impl TermHost {
     }
 
     fn remove(&self, t: &Term) {
-        let mut terms = self.terms();
+        let terms = &mut self.registry().terms;
         if terms.get(&t.token).is_some_and(|x| std::ptr::eq(&**x, t)) {
             terms.remove(&t.token);
             self.changed.send_replace(());
@@ -428,19 +517,36 @@ impl TermHost {
         a: Attach,
         size: TermSize,
     ) -> Result<Arc<Term>, SpawnError> {
-        if self.count() >= MAX_HOST_TERMINALS {
-            return Err(SpawnError::new(TermError::TooMany));
-        }
-        let shells = self.shells.clone();
-        let pty = tokio::task::spawn_blocking(move || shells.spawn(size))
-            .await
-            .map_err(SpawnError::failed)??;
+        let host = self.clone();
+        let owner = session.owner.clone();
+        let name = session.name.clone();
+        let mut task = OwnedTask(tokio::task::spawn_blocking(move || {
+            host.start(owner, name, a, size)
+        }));
+        let mut pending = (&mut task.0).await.map_err(SpawnError::failed)??;
+        // 开伪终端期间可能有别的会话占满名额，或者本机用户撤销了授权。
+        let mut registry = self.registry();
+        registry.check_spawn(&session.owner.relay)?;
+        let term = pending.0.take().unwrap();
+        registry.terms.insert(term.token, term.clone());
+        Ok(term)
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        owner: Owner,
+        name: String,
+        a: Attach,
+        size: TermSize,
+    ) -> Result<PendingTerm, SpawnError> {
+        self.registry().check_spawn(&owner.relay)?;
+        let pty = self.shells.spawn(size)?;
         let (feed, feed_rx) = std::sync::mpsc::sync_channel(FEED_QUEUE);
         let term = Arc::new(Term {
             token: rand::random(),
             number: self.next.fetch_add(1, Ordering::Relaxed),
-            controller: session.controller,
-            name: session.name.clone(),
+            owner,
+            name,
             control: pty.control.clone(),
             feed,
             state: Mutex::new(State {
@@ -474,35 +580,24 @@ impl TermHost {
                 "can't start the terminal's threads: {e}"
             )));
         }
-        let mut terms = self.terms();
-        // 开伪终端期间可能有别的会话占满名额，或者本机用户撤销了授权。
-        if self.epoch.load(Ordering::SeqCst) != session.epoch || terms.len() >= MAX_HOST_TERMINALS {
-            let full = terms.len() >= MAX_HOST_TERMINALS;
-            drop(terms);
-            term.kill(None);
-            return Err(SpawnError::new(if full {
-                TermError::TooMany
-            } else {
-                TermError::Unavailable
-            }));
-        }
-        terms.insert(term.token, term.clone());
-        Ok(term)
+        Ok(PendingTerm(Some(term)))
     }
 
-    /// 断线后留着的、`controller` 开的终端（接回去）
-    fn find(&self, token: &TermToken, controller: &PublicKey) -> Option<Arc<Term>> {
-        self.terms()
+    /// 只有同一中转上的同一控制端可以凭 token 接回终端。
+    fn find(&self, token: &TermToken, owner: &Owner) -> Option<Arc<Term>> {
+        self.registry()
+            .terms
             .get(token)
-            .filter(|t| t.controller == *controller)
+            .filter(|t| t.owned_by(owner))
             .cloned()
     }
 
-    fn available(&self, controller: &PublicKey) -> Vec<AvailableTerm> {
+    fn available(&self, owner: &Owner) -> Vec<AvailableTerm> {
         let mut list: Vec<_> = self
-            .terms()
+            .registry()
+            .terms
             .values()
-            .filter(|t| t.controller == *controller)
+            .filter(|t| t.owned_by(owner))
             .filter_map(|t| {
                 let s = t.lock();
                 (s.attached.is_none() && !s.killed && !s.done).then_some(AvailableTerm {
@@ -536,9 +631,8 @@ pub fn unavailable(out: &Outbox, req: &TermRequest) {
 /// 一个终端会话开的终端（见模块说明）
 pub struct SessionTerms {
     host: Arc<TermHost>,
-    controller: PublicKey,
+    owner: Owner,
     name: String,
-    epoch: u64,
     session: u64,
     out: Outbox,
     /// 控制端分配的编号 → 终端、往控制端发它的输出的任务
@@ -550,7 +644,7 @@ impl SessionTerms {
     pub(super) fn confirmed(&mut self, name: &str) {
         self.name = name.to_owned();
         self.send(TermEvent::Available {
-            terminals: self.host.available(&self.controller),
+            terminals: self.host.available(&self.owner),
         });
     }
 
@@ -639,7 +733,7 @@ impl SessionTerms {
     }
 
     async fn open_term(&mut self, id: u32, size: TermSize, resume: Option<Resume>) {
-        if self.epoch != self.host.epoch.load(Ordering::SeqCst) {
+        if !self.host.registry().current(&self.owner.relay) {
             return self.fail(id, SpawnError::new(TermError::Unavailable));
         }
         if self.open.contains_key(&id) {
@@ -657,7 +751,7 @@ impl SessionTerms {
         let a = self.attach(id);
         let size = size.sanitized();
         let (term, want) = match resume {
-            Some(r) => match self.host.find(&r.token, &self.controller) {
+            Some(r) => match self.host.find(&r.token, &self.owner) {
                 Some(t) => (t, Some(r.offset)),
                 None => return self.fail(id, SpawnError::new(TermError::Expired)),
             },
@@ -700,9 +794,8 @@ impl SessionTerms {
             id,
             token: term.token,
             offset,
-            resumed: want.is_some(),
-            number: Some(term.number),
-            replay: Some(replay),
+            number: term.number,
+            replay,
         });
         let task = OwnedTask(tokio::spawn(pump(
             term.clone(),
@@ -905,10 +998,13 @@ mod tests {
         }
     }
 
+    type PausedSpawn = (Arc<Echo>, tokio::sync::oneshot::Sender<()>);
+
     #[derive(Default)]
     struct Fakes {
         spawned: AtomicUsize,
         last: Mutex<Option<(Arc<Echo>, Arc<Pipe>)>>,
+        pause: Option<tokio::sync::mpsc::UnboundedSender<PausedSpawn>>,
     }
 
     impl Shells for Fakes {
@@ -932,6 +1028,11 @@ mod tests {
                 p.data.lock().unwrap().1 = true;
                 p.cond.notify_all();
             });
+            if let Some(pause) = &self.pause {
+                let (resume, wait) = tokio::sync::oneshot::channel();
+                pause.send((echo.clone(), resume)).unwrap();
+                let _ = wait.blocking_recv();
+            }
             Ok(Pty {
                 reader: Box::new(PipeReader(pipe.clone())),
                 writer: Box::new(PipeWriter(pipe)),
@@ -993,6 +1094,196 @@ mod tests {
         }
     }
 
+    fn relay_session(host: &Arc<TermHost>, server: &str, id: u64) -> (SessionTerms, LaneReceiver) {
+        let (out, rx, _) = queue::channel();
+        (host.session_on(server, KEY, id, out), rx)
+    }
+
+    fn discover(terms: &mut SessionTerms, rx: &mut LaneReceiver) -> Vec<AvailableTerm> {
+        terms.confirmed("laptop");
+        match events(rx).as_slice() {
+            [TermEvent::Available { terminals }] => terminals.clone(),
+            got => panic!("expected a list of terminals: {got:?}"),
+        }
+    }
+
+    fn opened(rx: &mut LaneReceiver) -> AvailableTerm {
+        let got = events(rx);
+        let [TermEvent::Opened { number, token, .. }] = got[..] else {
+            panic!("expected one open terminal: {got:?}");
+        };
+        AvailableTerm { number, token }
+    }
+
+    fn failed(rx: &mut LaneReceiver, id: u32, error: TermError) {
+        let got = events(rx);
+        assert!(
+            got.contains(&TermEvent::Failed {
+                id,
+                error,
+                detail: None
+            }),
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_same_controller_on_two_relays_cannot_discover_or_take_over_across_relays() {
+        let fakes = Arc::new(Fakes::default());
+        let host = TermHost::new(fakes.clone());
+        let resume = |token| TermRequest::Open {
+            id: 1,
+            size: TermSize::default(),
+            resume: Some(Resume { token, offset: 0 }),
+        };
+        // 两个中转恰巧分配了相同的会话编号，控制端也用了相同的终端编号。
+        let (mut a, mut rx_a) = relay_session(&host, "a", 7);
+        let (mut b, mut rx_b) = relay_session(&host, "b", 7);
+        assert!(discover(&mut a, &mut rx_a).is_empty());
+        a.handle(open(1)).await;
+        let first = opened(&mut rx_a);
+        drop(a);
+
+        assert!(discover(&mut b, &mut rx_b).is_empty());
+        b.handle(resume(first.token)).await;
+        failed(&mut rx_b, 1, TermError::Expired);
+        b.handle(open(1)).await;
+        let second = opened(&mut rx_b);
+        assert_ne!(first.number, second.number);
+
+        let (mut again, mut rx) = relay_session(&host, "a", 8);
+        assert_eq!(discover(&mut again, &mut rx), std::slice::from_ref(&first));
+        // 即使拿到了凭证，也不能抢走另一个中转上还连着的终端。
+        again.handle(resume(second.token)).await;
+        failed(&mut rx, 1, TermError::Expired);
+        drop(b);
+        again.handle(resume(first.token)).await;
+        assert_eq!(opened(&mut rx), first);
+        assert_eq!(fakes.spawned.load(Ordering::SeqCst), 2);
+
+        let list = host.list();
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].relay.as_str(), list[0].attached), ("a", true));
+        assert_eq!((list[1].relay.as_str(), list[1].attached), ("b", false));
+        host.terminate(second.number);
+        assert!(host.read(second.number, 0).is_none());
+        assert!(host.read(first.number, 0).is_some());
+        host.kill_all();
+    }
+
+    #[tokio::test]
+    async fn killing_one_relay_revokes_its_sessions_and_attached_and_detached_terminals() {
+        let fakes = Arc::new(Fakes::default());
+        let host = TermHost::new(fakes.clone());
+        let (mut a, _) = relay_session(&host, "a", 1);
+        let (mut late, mut rx_late) = relay_session(&host, "a", 2);
+        let (mut b, mut rx_b) = relay_session(&host, "b", 1);
+        a.handle(open(1)).await;
+        let (detached, _) = fakes.last();
+        a.handle(TermRequest::DetachAll).await;
+        a.handle(open(2)).await;
+        let (attached, _) = fakes.last();
+        b.handle(open(1)).await;
+        let (other, _) = fakes.last();
+        let kept = opened(&mut rx_b);
+        assert_eq!(host.count(), 3);
+
+        let changed = host.subscribe();
+        host.kill_relay("a");
+        assert!(changed.has_changed().unwrap());
+        assert!(detached.killed.load(Ordering::SeqCst));
+        assert!(attached.killed.load(Ordering::SeqCst));
+        assert!(!other.killed.load(Ordering::SeqCst));
+        assert_eq!(host.count(), 1);
+        assert_eq!(host.list()[0].number, kept.number);
+        b.handle(TermRequest::Input {
+            id: 1,
+            data: b"live".to_vec(),
+        })
+        .await;
+        let got = until(&mut rx_b, |e| matches!(e, TermEvent::Output { .. })).await;
+        assert_eq!(output(&got), b"live");
+        assert_eq!(host.read(kept.number, 0).unwrap().data, b"live");
+        b.handle(open(2)).await;
+        opened(&mut rx_b);
+
+        // 重新加入同名中转后，旧会话才完成确认：看不到新一代的终端，也开不了新的。
+        let (mut fresh, mut rx) = relay_session(&host, "a", 3);
+        fresh.handle(open(1)).await;
+        opened(&mut rx);
+        fresh.handle(TermRequest::DetachAll).await;
+        assert!(discover(&mut late, &mut rx_late).is_empty());
+        late.handle(open(1)).await;
+        failed(&mut rx_late, 1, TermError::Unavailable);
+
+        host.kill_all();
+        assert_eq!(host.count(), 0);
+        assert!(other.killed.load(Ordering::SeqCst));
+        fresh.handle(open(2)).await;
+        failed(&mut rx, 2, TermError::Unavailable);
+        b.handle(open(3)).await;
+        failed(&mut rx_b, 3, TermError::Unavailable);
+        assert_eq!(fakes.spawned.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn relay_revocation_fences_blocking_spawns_even_when_the_session_is_cancelled() {
+        let (pause, mut paused) = tokio::sync::mpsc::unbounded_channel();
+        let host = TermHost::new(Arc::new(Fakes {
+            pause: Some(pause),
+            ..Default::default()
+        }));
+        let start = |relay, id| {
+            let (mut terms, rx) = relay_session(&host, relay, id);
+            (tokio::spawn(async move { terms.handle(open(1)).await }), rx)
+        };
+        let mut next = async || {
+            tokio::time::timeout(Duration::from_secs(5), paused.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let (a, mut rx_a) = start("a", 1);
+        let (revoked, finish_a) = next().await;
+        let (b, mut rx_b) = start("b", 1);
+        let (other, finish_b) = next().await;
+        let (aborted, _) = start("a", 2);
+        let (cancelled, finish_cancelled) = next().await;
+
+        assert_eq!(host.count(), 0);
+        host.kill_relay("a");
+        let _replacement = relay_session(&host, "a", 3);
+        aborted.abort();
+        assert!(aborted.await.unwrap_err().is_cancelled());
+        finish_cancelled.send(()).unwrap();
+        finish_a.send(()).unwrap();
+        finish_b.send(()).unwrap();
+        a.await.unwrap();
+        b.await.unwrap();
+        failed(&mut rx_a, 1, TermError::Unavailable);
+        assert!(revoked.killed.load(Ordering::SeqCst));
+        assert!(!other.killed.load(Ordering::SeqCst));
+        assert_eq!(host.count(), 1);
+        assert_eq!(host.list()[0].number, opened(&mut rx_b).number);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !cancelled.killed.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        host.kill_all();
+    }
+
+    #[test]
+    fn unused_relay_epochs_do_not_accumulate() {
+        let host = TermHost::new(Arc::new(Fakes::default()));
+        for id in 0..100 {
+            drop(relay_session(&host, &id.to_string(), id));
+        }
+        assert!(host.registry().epochs.len() <= 1);
+    }
+
     #[tokio::test]
     async fn input_echoes_and_exit_is_reported_after_the_output() {
         let fakes = Arc::new(Fakes::default());
@@ -1006,7 +1297,7 @@ mod tests {
             [TermEvent::Opened {
                 id: 1,
                 offset: 0,
-                resumed: false,
+                replay: 0,
                 ..
             }]
         ));
@@ -1161,9 +1452,9 @@ mod tests {
             TermEvent::Opened {
                 id: 4,
                 offset: 2,
-                resumed: true,
+                token: returned,
                 ..
-            }
+            } if returned == token
         ));
         assert_eq!(output(&got), b"cdef");
         assert_eq!(fakes.spawned.load(Ordering::SeqCst), 1);
@@ -1186,7 +1477,7 @@ mod tests {
         until(&mut rx, |e| matches!(e, TermEvent::Output { .. })).await;
         first.handle(TermRequest::Ack { id: 1, offset: 6 }).await;
         let number = host.list()[0].number;
-        assert!(host.available(&KEY).is_empty());
+        assert!(host.available(&first.owner).is_empty());
         assert_eq!(host.read(number, 0).unwrap().data, b"before");
         first.handle(TermRequest::DetachAll).await;
         tokio::time::pause();
@@ -1196,12 +1487,14 @@ mod tests {
             host.list(),
             [LocalTerm {
                 number,
+                relay: String::new(),
                 name: "laptop".into(),
                 attached: false
             }]
         );
         assert!(!echo.killed.load(Ordering::SeqCst));
-        assert!(host.available(&[0; 32]).is_empty());
+        let other = host.session([0; 32], 3, queue::channel().0);
+        assert!(host.available(&other.owner).is_empty());
         PipeWriter(pipe).write_all(b" after").unwrap();
         for _ in 0..200 {
             if !host.read(number, 6).unwrap().data.is_empty() {
@@ -1232,10 +1525,10 @@ mod tests {
             got[0],
             TermEvent::Opened {
                 offset: 0,
-                replay: Some(6),
-                resumed: true,
+                replay: 6,
+                token,
                 ..
-            }
+            } if token == terminals[0].token
         ));
         assert_eq!(output(&got), b"before after");
         assert_eq!(fakes.spawned.load(Ordering::SeqCst), 1);
@@ -1334,9 +1627,9 @@ mod tests {
             got[0],
             TermEvent::Opened {
                 offset: 1000,
-                resumed: true,
+                token: returned,
                 ..
-            }
+            } if returned == token
         ));
         // 踢人：断线后留着的也结束
         drop(again);

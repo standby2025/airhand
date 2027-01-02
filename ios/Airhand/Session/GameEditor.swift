@@ -92,10 +92,10 @@ struct GameEditor: View {
                 addStick(GameItem(kind: .stick, x: 0.3, y: 0.75, size: 110, keys: GameItem.dpad, floating: false))
             }
             Button(L.t("game_pad_left_stick")) {
-                addStick(GameItem(kind: .stick, x: 0.2, y: 0.68, size: 140, keys: GameItem.wasd, analog: "left"))
+                addStick(GameItem(kind: .stick, x: 0.2, y: 0.68, size: 140, keys: [], analog: "left"))
             }
             Button(L.t("game_pad_right_stick")) {
-                addStick(GameItem(kind: .stick, x: 0.65, y: 0.75, size: 120, keys: GameItem.wasd, analog: "right"))
+                addStick(GameItem(kind: .stick, x: 0.65, y: 0.75, size: 120, keys: [], analog: "right"))
             }
         }
         .confirmationDialog(L.t("game_discard_title"), isPresented: $confirmDiscard, titleVisibility: .visible) {

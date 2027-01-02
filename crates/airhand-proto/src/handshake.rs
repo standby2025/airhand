@@ -223,18 +223,15 @@ pub struct ControllerIntro {
     #[n(5)]
     pub view: Vec<crate::session::StreamView>,
     /// 开始时要不要防窥模式（之后的变化是 `ControllerMsg::Privacy`，见 `crate::session` 的"防窥模式"）：
-    /// 重连时带上，被控端就不会在重连的间隙里把本机屏幕露出来。false 时不写进线上的数组
-    #[cbor(n(6), skip_if = "crate::session::is_false")]
+    /// 重连时带上，被控端就不会在重连的间隙里把本机屏幕露出来。
+    #[n(6)]
     pub privacy: bool,
     /// 会话种类在握手时确定。应用会话在选定窗口之前不发画面，也不能切到桌面。
-    #[cbor(n(7), skip_if = "SessionMode::is_desktop")]
+    #[n(7)]
     pub mode: SessionMode,
-    /// 只在建立会话时商定。省略仍按时延自动选路。
+    /// 只在建立会话时商定。自动选路明确使用 `RoutePolicy::Auto`。
     #[n(8)]
-    pub route: Option<RoutePolicy>,
-    /// 独立扩展屏相对本机桌面的位置。单独追加，旧被控端仍能读原来的 [4, 宽, 高]。
-    #[n(9)]
-    pub extension_position: Option<ExtensionPosition>,
+    pub route: RoutePolicy,
 }
 
 #[derive(
@@ -270,9 +267,12 @@ pub enum ExtensionPosition {
 }
 
 /// 扩展屏的实际像素数，与视频编码的短边上限无关。允许竖屏，最多一块 8K 屏。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtensionResolution {
+    #[n(0)]
     pub width: u32,
+    #[n(1)]
     pub height: u32,
 }
 
@@ -300,71 +300,47 @@ pub enum DeviceAction {
     PowerMenu,
 }
 
-/// 第 7 项原来是终端开关。保留桌面（省略）、终端（true）的编码，应用和仅观看用整数，扩展屏用 [4, 宽, 高]，设备操作用 [5, 操作]：
-/// 不认识新模式的被控端必须解码失败，不能退回普通的桌面控制。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// 握手必须明确指定会话种类。不认识的模式不能退回普通的桌面控制。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Encode, Decode, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum SessionMode {
     #[default]
+    #[n(0)]
+    #[serde(deserialize_with = "no_mode_fields")]
     Desktop,
+    #[n(1)]
+    #[serde(deserialize_with = "no_mode_fields")]
     Terminal,
+    #[n(2)]
+    #[serde(deserialize_with = "no_mode_fields")]
     Application,
-    /// 只看桌面、听声音。会话中不能切换为控制模式。
+    /// 仅观看桌面、听声音，不能注入输入。
+    #[n(3)]
+    #[serde(deserialize_with = "no_mode_fields")]
     ViewOnly,
     /// 只传独立扩展屏，不在启动中或失败后回退到主屏。
-    Extension(ExtensionResolution),
+    #[n(4)]
+    Extension {
+        #[n(0)]
+        size: ExtensionResolution,
+        #[n(1)]
+        position: ExtensionPosition,
+    },
     /// 仅限已配对的双方，解开本次握手的 Confirm 后执行一次，返回结果就结束。
-    DeviceAction(DeviceAction),
+    /// 界面只能通过独立的设备操作接口发起，不能作为连接选项传入。
+    #[n(5)]
+    #[serde(skip_deserializing)]
+    DeviceAction(#[n(0)] DeviceAction),
 }
 
-impl SessionMode {
-    fn is_desktop(&self) -> bool {
-        *self == Self::Desktop
-    }
-}
+// serde 对内部标签的无字段变体会忽略多余字段，即使枚举标了 deny_unknown_fields。
+fn no_mode_fields<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
 
-impl<C> Encode<C> for SessionMode {
-    fn encode<W: minicbor::encode::Write>(
-        &self,
-        e: &mut minicbor::Encoder<W>,
-        _: &mut C,
-    ) -> Result<(), minicbor::encode::Error<W::Error>> {
-        match self {
-            Self::Desktop => e.bool(false)?,
-            Self::Terminal => e.bool(true)?,
-            Self::Application => e.u8(2)?,
-            Self::ViewOnly => e.u8(3)?,
-            Self::Extension(size) => e.array(3)?.u8(4)?.u32(size.width)?.u32(size.height)?,
-            Self::DeviceAction(action) => e.array(2)?.u8(5)?.encode(action)?,
-        };
-        Ok(())
-    }
-}
-
-impl<'b, C> Decode<'b, C> for SessionMode {
-    fn decode(d: &mut minicbor::Decoder<'b>, _: &mut C) -> Result<Self, minicbor::decode::Error> {
-        if d.datatype()? == minicbor::data::Type::Bool {
-            return Ok(if d.bool()? {
-                Self::Terminal
-            } else {
-                Self::Desktop
-            });
-        }
-        if d.datatype()? == minicbor::data::Type::Array {
-            return match (d.array()?, d.u8()?) {
-                (Some(3), 4) => Ok(Self::Extension(ExtensionResolution {
-                    width: d.u32()?,
-                    height: d.u32()?,
-                })),
-                (Some(2), 5) => Ok(Self::DeviceAction(d.decode()?)),
-                _ => Err(minicbor::decode::Error::message("unknown session mode")),
-            };
-        }
-        match d.u8()? {
-            2 => Ok(Self::Application),
-            3 => Ok(Self::ViewOnly),
-            _ => Err(minicbor::decode::Error::message("unknown session mode")),
-        }
-    }
+    let Empty {} = serde::Deserialize::deserialize(d)?;
+    Ok(())
 }
 
 /// 被控端的决定（加密，见 [`HandshakeReply::verdict`]）。
@@ -376,6 +352,10 @@ pub struct HostVerdict {
     /// `None` 表示接受；拒绝时给出原因。
     #[n(1)]
     pub refused: Option<Refusal>,
+    /// No broker supplies these on LAN. Only disclose them after admission,
+    /// inside the authenticated verdict, not in a discovery/hello packet.
+    #[n(2)]
+    pub host: Option<(String, String)>,
 }
 
 open_enum! {
@@ -417,6 +397,13 @@ pub fn pake_password(code: u32, pairing: &str) -> Vec<u8> {
     p
 }
 
+/// Separate pairing domain; LAN has neither a control code nor a broker.
+pub fn lan_pake_password(pairing: &str) -> Vec<u8> {
+    let mut p = b"airhand-lan/1 pairing\0".to_vec();
+    p.extend_from_slice(pairing.as_bytes());
+    p
+}
+
 /// 安全码：从两端一样的一段随机字节（`airhand_link` 从握手的哈希派生）取 6 位数，写成 `123-456`
 pub fn safety_code(seed: &[u8; 32]) -> String {
     let n = u64::from_le_bytes(seed[..8].try_into().unwrap()) % 1_000_000;
@@ -426,6 +413,36 @@ pub fn safety_code(seed: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_mode_requires_a_complete_layout_and_excludes_device_actions() {
+        use serde_json::{from_value, json};
+
+        for kind in ["desktop", "terminal", "application", "viewOnly"] {
+            assert!(from_value::<SessionMode>(json!({"kind": kind})).is_ok());
+            assert!(from_value::<SessionMode>(json!({"kind": kind, "viewOnly": true})).is_err());
+        }
+        let size = json!({"width": 1080, "height": 1920});
+        let mode = json!({"kind": "extension", "size": size, "position": "above"});
+        assert_eq!(
+            from_value::<SessionMode>(mode).unwrap(),
+            SessionMode::Extension {
+                size: ExtensionResolution {
+                    width: 1080,
+                    height: 1920,
+                },
+                position: ExtensionPosition::Above,
+            }
+        );
+        for invalid in [
+            json!({"kind": "extension", "size": size}),
+            json!({"kind": "extension", "size": size, "position": "left", "extra": true}),
+            json!({"kind": "deviceAction", "action": "shutdown"}),
+            json!({"kind": "unknown"}),
+        ] {
+            assert!(from_value::<SessionMode>(invalid).is_err());
+        }
+    }
 
     #[test]
     fn prologue_binds_everything_but_the_noise_message() {

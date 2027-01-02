@@ -1,7 +1,7 @@
 appname=cloud.skyp.airhand
-version=0.5.8
+version=0.6.0
 display_name=Airhand
-desc=Airhand 远程桌面网页控制台（基于上游 sqlpxc/airhand v0.5.8 构建打包）。<br><br>核心功能：<br>1. 浏览器免客户端远控：通过网页端直接连接和控制远端设备，支持局域网 HTTP MSE 降级解码<br>2. 内置全平台客户端下载：提供 Windows / macOS / Linux / Android / iOS 全部 7 个安装包本地下载<br>3. 三模式中继管理：默认官方中继（39.105.40.56:4433，内置证书指纹校验），支持切换飞牛本机中继（UDP 4433）或用户自定义中继，完整展示并一键复制证书指纹及本机可用 IP<br>4. 密码门控的脱敏设备记录：仅当设置访问密码（AIRHAND_WEB_PASSWORD）时持久化最近连接（0600 原子写入，严格剔除 resume 免确认续连凭证）；未设密码时保持仅内存模式<br>5. 内置排查指南：在「设置 → FAQ」中查看 HTTP 解码、客户端签名、密码记录及交流群二维码说明<br><br>提示：默认使用 TCP 4433（同时支持 HTTP 与 HTTPS），安装时可自定义端口；如需最佳画质与音频体验，推荐使用 HTTPS 访问。
+desc=Airhand 远程桌面网页控制台（基于上游 sqlpxc/airhand v0.6.0 构建打包）。<br><br>核心功能：<br>1. 浏览器免客户端远控：通过网页端直接连接和控制远端设备，支持局域网 HTTP MSE 降级解码<br>2. 内置全平台客户端下载：提供 Windows / macOS / Linux / Android / iOS 全部 7 个安装包本地下载<br>3. 三模式中继管理：默认官方中继（39.105.40.56:4433，内置证书指纹校验），支持切换飞牛本机中继（UDP 4433）或用户自定义中继，完整展示并一键复制证书指纹及本机可用 IP<br>4. 密码门控的脱敏设备记录：仅当设置访问密码（AIRHAND_WEB_PASSWORD）时持久化最近连接（0600 原子写入，严格剔除 resume 免确认续连凭证）；未设密码时保持仅内存模式<br>5. 内置排查指南：在「设置 → FAQ」中查看 HTTP 解码、客户端签名、密码记录及交流群二维码说明<br><br>提示：默认使用 TCP 4433（同时支持 HTTP 与 HTTPS），安装时可自定义端口；如需最佳画质与音频体验，推荐使用 HTTPS 访问。
 platform=x86
 source=thirdparty
 maintainer=sqlpxc
@@ -15,4 +15,4 @@ service_port=${wizard_web_port}
 checkport=true
 ctl_stop=true
 disable_authorization_path=true
-changelog=上游功能更新（v0.5.8）：<br>- Windows/客户端：支持为远程桌面添加多个虚拟显示器（#385）<br>- Android：支持将手机作为远程电脑的麦克风使用（#388）<br>- Android：支持通过外接物理键盘向远程电脑发送系统快捷键（#389）<br><br>飞牛 fnOS 适配要点（x86 v0.5.8）：<br>1. 基于上游 v0.5.8 源码重新构建修改版 Web 前端，内置 7 个全平台 v0.5.8 客户端本地下载<br>2. 完整保留密码门控的脱敏最近连接持久化（0600 原子写入、严格剔除 resume）、airhand_auth Cookie/Basic Auth 鉴权对齐<br>3. 同步「设置 → FAQ」全部 4 条内容（含「飞牛 AirHand 交流群」微信二维码）<br>4. 保持端口服务模式、同端口 HTTP/HTTPS 双协议嗅探（0x16）、三模式中继管理精简 UI、HTTP MSE 降级解码及移动端无遮挡布局<br>5. 安全合规：网页控制台默认仅监听 IPv4（0.0.0.0:4433），关闭公网/双栈 IPv6 默认监听；安装与设置向导新增「启用 IPv6 监听（默认关闭，高风险）」开关供按需显式开启
+changelog=上游功能更新（v0.5.8 → v0.6.0）：<br>- 桌面端/架构：新增原生桌面客户端、局域网直连及多中继托管支持（#416）<br>- 终端：新增多标签页远程终端与独立本地终端管理器（#446）<br>- 会话界面：固定会话工具栏升级为可固定悬浮栏（#408）；支持全局会话默认参数与按设备覆盖（#432）<br>- 快捷键与输入：macOS 控 Windows 支持交换 Command 与 Ctrl（#409）；Windows/macOS/Linux 新增桌面与系统快捷键捕获转发（#433/#434/#436）；Windows 可信网络允许局域网直连（#418）<br>- Linux/剪贴板：支持无头桌面并支持跨远程会话复制文件（#426）<br>- 移动端：Android/iOS 支持按视口自适应流分辨率并显式保留 Native 模式（#431）<br><br>飞牛 fnOS 适配要点（x86 v0.6.0）：<br>1. 基于上游 v0.6.0 新目录结构（web/ui）重新构建修改版 Web 前端，内置 7 个全平台 v0.6.0 客户端本地下载<br>2. 保留局域网 HTTP 独立 MSE 降级解码补丁包（经核查 v0.6.0 仍未原生支持非 HTTPS 视频解码）<br>3. 完整保留密码门控的脱敏最近连接持久化（0600 原子写入、严格剔除 resume）、airhand_auth Cookie/Basic Auth 鉴权对齐<br>4. 同步「设置 → FAQ」全部 4 条内容（含「飞牛 AirHand 交流群」微信二维码）<br>5. 保持端口服务模式、同端口 HTTP/HTTPS 双协议嗅探（0x16）、三模式中继管理精简 UI 及移动端无遮挡布局<br>6. 安全合规：网页控制台默认仅监听 IPv4（0.0.0.0:4433），关闭公网/双栈 IPv6 默认监听；安装与设置向导保留「启用 IPv6 监听（默认关闭，高风险）」开关供按需显式开启

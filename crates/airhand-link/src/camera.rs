@@ -94,7 +94,7 @@ impl Feed {
             if sealer.seal_frame(&mut packet).is_err() {
                 continue;
             }
-            let conn = paths.media().unwrap_or_else(|| paths.relay().clone());
+            let conn = paths.media().unwrap_or_else(|| paths.primary().clone());
             writing.spawn(async move {
                 let deadline = tokio::time::Instant::now() + MAX_AGE;
                 let Ok(Ok(mut stream)) =

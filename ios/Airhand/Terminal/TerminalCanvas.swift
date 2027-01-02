@@ -152,7 +152,7 @@ final class TerminalCanvas: UIView {
                 blue: CGFloat(argb & 255) / 255, alpha: 1)
     }
 
-    /// See crates/airhand-mobile/src/terminal/frame.rs. Only damaged rows are replaced.
+    /// See crates/airhand-terminal/src/frame.rs. Only damaged rows are replaced.
     private func readFrame() {
         guard screen != 0, screen == session.active.screen else { return }
         guard let data = Native.screenFrame(screen, full: full) else {

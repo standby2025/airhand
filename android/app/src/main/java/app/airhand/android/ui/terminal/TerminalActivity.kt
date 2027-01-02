@@ -431,6 +431,7 @@ private fun TerminalScreen(
             AndroidView(factory = { input }, modifier = Modifier.size(1.dp).align(Alignment.BottomStart))
 
             if (live && termState == TerminalSession.TermState.OPENING) {
+                val error by s.termError.collectAsState()
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = Color.Black.copy(alpha = 0.75f),
@@ -441,7 +442,8 @@ private fun TerminalScreen(
                     Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
                         Spacer(Modifier.width(10.dp))
-                        Text(stringResource(R.string.terminal_opening), color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                        Text(error?.let { Messages.termError(ctx, it.error, it.detail) } ?: stringResource(R.string.terminal_opening),
+                            color = Color.White, style = MaterialTheme.typography.bodyMedium)
                     }
                 }
             }
@@ -530,7 +532,7 @@ private fun TerminalScreen(
             onDismiss = { rename = null },
             onSave = {
                 val name = it.trim()
-                tab.label.value = name.take(TerminalSession.cut(name, 24)).ifBlank { "#${tab.number}" }
+                tab.rename(name.take(TerminalSession.cut(name, 24)))
                 rename = null
             },
         )
@@ -596,7 +598,8 @@ private fun TabStrip(
                 }
             }
         }
-        IconButton(onClick = session::addTab, enabled = live && tabs.size < TerminalSession.MAX_TABS) {
+        val listReady by session.listReady.collectAsState()
+        IconButton(onClick = session::addTab, enabled = live && listReady && tabs.size < TerminalSession.MAX_TABS) {
             Icon(Icons.Outlined.Add, stringResource(R.string.terminal_new_tab))
         }
     }

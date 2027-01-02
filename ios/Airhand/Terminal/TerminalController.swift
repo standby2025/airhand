@@ -331,7 +331,7 @@ final class TerminalController: UIViewController {
         a.addAction(UIAlertAction(title: L.t("cancel"), style: .cancel))
         a.addAction(UIAlertAction(title: L.t("save"), style: .default) { [weak a] _ in
             let text = a?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            tab.label = text.isEmpty ? "#\(tab.id)" : String(text.prefix(24))
+            tab.title.custom = text.isEmpty ? nil : String(text.prefix(24))
         })
         present(a, animated: true)
     }

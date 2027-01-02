@@ -1,6 +1,7 @@
 # Airhand 网页控制台：控制端跑在容器里，用浏览器打开一个端口就能远程控制
-#   启动：AIRHAND_SERVER=relay.example.com:4433 AIRHAND_SERVER_FP=<指纹> docker compose up -d
+#   启动：AIRHAND_SERVER=relay.example.com:4433 AIRHAND_SERVER_FP="<指纹>" docker compose up -d
 #        （也可以把这些变量写进本目录的 .env 文件，见 .env.example；拉取发布的镜像，拉不到时从源码构建）
+#   数据保存在本文件旁的 data/（即 web/data/）。如需更换目录，只改挂载路径冒号左侧的 ./data。
 #   升级：docker compose pull && docker compose up -d
 #   从源码构建：docker compose up -d --build
 #   打开：在这台电脑上用 http://localhost:8080 ，在其它电脑上用 https://<这台电脑的地址>:8080
@@ -24,10 +25,12 @@ services:
       # 网页控制台的端到端加密身份（controller-key.txt：配对过的电脑靠它认出这个网页控制台，删掉了就要重新配对）
       - ./data:/data
     environment:
-      # 中转服务器地址（host:port，UDP）
-      AIRHAND_SERVER: ${AIRHAND_SERVER:?set AIRHAND_SERVER to the relay server address, e.g. relay.example.com:4433}
+      # 中转服务器地址（host:port，UDP），或 lan（只允许下列局域网目标，不使用中转）
+      AIRHAND_SERVER: ${AIRHAND_SERVER:?set AIRHAND_SERVER to the relay server address or lan}
+      # 容器可达的私网 IP:端口，逗号分隔；默认不允许直连。所有控制台用户都能看到并使用这些目标。
+      AIRHAND_WEB_LAN_ALLOW: ${AIRHAND_WEB_LAN_ALLOW:-}
       # 中转服务器的证书指纹（docker compose logs airhand | grep fingerprint）。留空则第一次连上时记下服务器的证书
-      # （data/server-trust.txt），之后证书变了就拒绝连接；服务器确实换了证书时删掉那个文件
+      # （容器内 /data/server-trust.txt），之后证书变了就拒绝连接；服务器确实换了证书时停机后删掉那个文件
       AIRHAND_SERVER_FP: ${AIRHAND_SERVER_FP:-}
       # 被控端托盘里"谁在控制"显示的名称
       AIRHAND_NAME: ${AIRHAND_NAME:-Airhand Web}

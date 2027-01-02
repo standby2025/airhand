@@ -35,6 +35,7 @@ use crate::console;
 
 pub struct App {
     pub link: Arc<LinkConfig>,
+    pub lan: Arc<crate::lan::LanAllow>,
     pub auth: Option<Auth>,
     /// 网页控制台的身份（端到端加密，见 [`crate::identity`]）：所有标签页共用，配对过的电脑靠它认出这个控制台
     pub identity: airhand_link::secure::Identity,
@@ -47,7 +48,7 @@ pub struct Conn {
     pub tls: bool,
 }
 
-/// 与桌面版（`client/src-tauri/tauri.conf.json`）相同的内容安全策略；`connect-src 'self'` 包括同源的 WebSocket
+/// 浏览器控制台的内容安全策略；`connect-src 'self'` 包括同源的 WebSocket
 const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);

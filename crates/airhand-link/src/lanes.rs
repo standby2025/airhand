@@ -28,8 +28,17 @@ use crate::tasks::OwnedTask;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Via {
-    Relay = 0,
+    /// The complete, mandatory path (relay connection or standalone LAN).
+    Primary = 0,
+    /// Additional negotiated path of a brokered session.
     Direct = 1,
+}
+
+/// 控制数据报收进来的时刻（解密、在会话信箱里排队之前），用于 Ping/Pong 对时。
+pub struct ReceivedDatagram {
+    pub via: Via,
+    pub data: Bytes,
+    pub received: Instant,
 }
 
 /// 对方开过来的一条流
@@ -57,7 +66,7 @@ pub struct Feed {
     /// 按通道的编号（[`SessionLane::number`]）
     lanes: [mpsc::UnboundedSender<LaneStream>; SessionLane::COUNT],
     audio: mpsc::Sender<Bytes>,
-    control: mpsc::Sender<(Via, Bytes)>,
+    control: mpsc::Sender<ReceivedDatagram>,
 }
 
 /// 一个会话收的一端（见模块说明）
@@ -72,7 +81,7 @@ pub struct Inbox {
     pub audio: mpsc::Receiver<Bytes>,
     /// 控制数据报（同上）和它从哪条路来（探测要从同一条路弹回去）。直连通着时 Ping、Pong、确认两条路各来一份，
     /// 后到的那份解密时被当成重放丢掉
-    pub datagrams: mpsc::Receiver<(Via, Bytes)>,
+    pub datagrams: mpsc::Receiver<ReceivedDatagram>,
     /// 直连上来的流、数据报也放进来
     pub feed: Feed,
 }
@@ -132,7 +141,11 @@ impl Feed {
                 let _ = self.audio.try_send(d);
             }
             Some(datagram::CONTROL) => {
-                let _ = self.control.try_send((via, d));
+                let _ = self.control.try_send(ReceivedDatagram {
+                    via,
+                    data: d,
+                    received: Instant::now(),
+                });
             }
             _ => {}
         }
@@ -143,7 +156,7 @@ fn stop(mut recv: RecvStream) {
     let _ = recv.stop(0u32.into());
 }
 
-/// 开一条本端发的通道：一条单向流，开头写好会话头。开流、写会话头各最多等 [`HEADER_TIMEOUT`]
+/// 开一条本端发的通道：一条单向流，开头写好会话头。开流、写会话头各最多等 `HEADER_TIMEOUT`
 /// （写会话头也会被流量控制挡住）；会话头没写完就 reset 这条流
 pub async fn open_lane(
     conn: &Connection,
@@ -165,7 +178,19 @@ pub async fn open_lane(
     written.map(|()| send)
 }
 
-/// 对方在这条通道上开的第一条流（中转上的那条）。握手用：那时还没有直连
+/// First primary stream. While negotiating we still hold a Feed, so the
+/// inbox alone cannot detect a lost peer. Prefer an already queued reply.
+pub(crate) async fn handshake_stream(
+    conn: &Connection,
+    lane: &mut LaneStreams,
+) -> Result<RecvStream> {
+    tokio::select! {
+        biased;
+        stream = first_stream(lane, crate::secure::STEP_TIMEOUT) => stream,
+        reason = conn.closed() => Err(reason.into()),
+    }
+}
+
 pub async fn first_stream(lane: &mut LaneStreams, wait: Duration) -> Result<RecvStream> {
     let s = tokio::time::timeout(wait, lane.recv())
         .await
@@ -204,20 +229,35 @@ struct RouterState {
     early: VecDeque<(Instant, SessionHeader, RecvStream)>,
 }
 
-/// 会话在 [`Router`] 上的登记，丢掉时注销（之后来的流、数据报都不要了）
-pub struct Registration {
-    router: Arc<Router>,
-    session_id: u64,
+/// A LAN transport belongs to one session; it doesn't need a registry,
+/// mutex, lookup or early-stream cache on the receive path.
+pub enum Registration {
+    Relay {
+        router: Arc<Router>,
+        session_id: u64,
+    },
+    Lan(OwnedTask<()>),
+}
+
+impl Registration {
+    pub(crate) fn lan(conn: &Connection, session_id: u64) -> (Inbox, Self) {
+        let inbox = Inbox::new();
+        let task = tokio::spawn(accept_single(
+            conn.clone(),
+            session_id,
+            inbox.feed.clone(),
+            None,
+            Via::Primary,
+        ));
+        (inbox, Self::Lan(OwnedTask(task)))
+    }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.router
-            .state
-            .lock()
-            .unwrap()
-            .sessions
-            .remove(&self.session_id);
+        if let Self::Relay { router, session_id } = self {
+            router.state.lock().unwrap().sessions.remove(session_id);
+        }
     }
 }
 
@@ -239,13 +279,13 @@ impl Router {
         let early = std::mem::take(&mut st.early);
         for (at, h, recv) in early {
             if h.session_id == session_id {
-                inbox.feed.stream(h.lane, recv, Via::Relay);
+                inbox.feed.stream(h.lane, recv, Via::Primary);
             } else {
                 st.early.push_back((at, h, recv));
             }
         }
         drop(st);
-        let reg = Registration {
+        let reg = Registration::Relay {
             router: self.clone(),
             session_id,
         };
@@ -255,7 +295,7 @@ impl Router {
     fn stream(&self, h: SessionHeader, recv: RecvStream) {
         let mut st = self.state.lock().unwrap();
         if let Some(feed) = st.sessions.get(&h.session_id) {
-            return feed.stream(h.lane, recv, Via::Relay);
+            return feed.stream(h.lane, recv, Via::Primary);
         }
         let now = Instant::now();
         while st
@@ -277,7 +317,7 @@ impl Router {
         };
         // try_send 不等待；在同一把锁内分发，无需逐包克隆整个 Feed。
         if let Some(feed) = self.state.lock().unwrap().sessions.get(&session_id) {
-            feed.datagram(d, Via::Relay);
+            feed.datagram(d, Via::Primary);
         }
     }
 
@@ -315,31 +355,68 @@ pub async fn accept_direct(
     feed: Feed,
     first: Option<RecvStream>,
 ) {
+    accept_single(conn, session_id, feed, first, Via::Direct).await
+}
+
+async fn accept_single(
+    conn: Connection,
+    session_id: u64,
+    feed: Feed,
+    first: Option<RecvStream>,
+    via: Via,
+) {
+    use std::task::{Context, Poll, Waker};
+    let dispatch = |bytes: &[u8; SessionHeader::LEN], recv| match SessionHeader::decode(bytes) {
+        Some(h) if h.session_id == session_id => feed.stream(h.lane, recv, via),
+        _ => stop(recv),
+    };
     let mut headers = JoinSet::new();
-    if let Some(recv) = first {
-        headers.spawn(header(recv));
-    }
+    let mut first = first;
     loop {
-        tokio::select! {
-            s = conn.accept_uni() => match s {
-                Ok(recv) => {
-                    headers.spawn(header(recv));
+        let mut recv = match first.take() {
+            Some(recv) => recv,
+            None => tokio::select! {
+                s = conn.accept_uni() => match s {
+                    Ok(recv) => recv,
+                    Err(_) => break,
+                },
+                d = conn.read_datagram() => {
+                    match d {
+                        Ok(d) if datagram::session(&d) == Some(session_id) => feed.datagram(d, via),
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                    continue;
                 }
-                Err(_) => break,
-            },
-            d = conn.read_datagram() => match d {
-                Ok(d) if datagram::session(&d) == Some(session_id) => feed.datagram(d, Via::Direct),
-                Ok(_) => {}
-                Err(_) => break,
-            },
-            // 只匹配 `Some(_)`（见 Router::run）
-            Some(r) = headers.join_next() => match r {
-                Ok(Some((h, recv))) if h.session_id == session_id => {
-                    feed.stream(h.lane, recv, Via::Direct);
+                Some(r) = headers.join_next() => {
+                    if let Ok(Some((bytes, recv))) = r {
+                        dispatch(&bytes, recv);
+                    }
+                    continue;
                 }
-                Ok(Some((_, recv))) => stop(recv),
-                _ => {}
             },
+        };
+        // QUIC normally exposes the stream with the whole 9-byte header
+        // already buffered. Don't allocate/schedule a task per video frame.
+        // A reordered or split header must not block later frames, though.
+        let mut bytes = [0; SessionHeader::LEN];
+        let n = match recv.poll_read(&mut Context::from_waker(Waker::noop()), &mut bytes) {
+            Poll::Ready(Ok(0) | Err(_)) => continue,
+            Poll::Ready(Ok(n)) => n,
+            Poll::Pending => 0,
+        };
+        if n == bytes.len() {
+            dispatch(&bytes, recv);
+        } else {
+            headers.spawn(async move {
+                match tokio::time::timeout(HEADER_TIMEOUT, recv.read_exact(&mut bytes[n..])).await {
+                    Ok(Ok(())) => Some((bytes, recv)),
+                    _ => {
+                        stop(recv);
+                        None
+                    }
+                }
+            });
         }
     }
 }
@@ -347,6 +424,44 @@ pub async fn accept_direct(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn close_before_first_control_stream_does_not_wait_for_handshake_timeout() {
+        let (client, server) = crate::tests::quic_pair().await;
+        let (mut inbox, _guard) = Registration::lan(&server, 7);
+        client.close(0u32.into(), b"stopped");
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            handshake_stream(&server, &mut inbox.control),
+        )
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().is::<quinn::ConnectionError>());
+    }
+
+    #[tokio::test]
+    async fn dedicated_lan_dispatches_ready_headers_while_an_earlier_header_is_split() {
+        let (client, server) = crate::tests::quic_pair().await;
+        let (mut inbox, _guard) = Registration::lan(&server, 7);
+        let header = SessionHeader::new(7, SessionLane::Control).encode();
+        let mut split = client.open_uni().await.unwrap();
+        split.write_all(&header[..4]).await.unwrap();
+        let _other = open_lane(&client, 8, SessionLane::Control).await.unwrap();
+        let mut ready = open_lane(&client, 7, SessionLane::Control).await.unwrap();
+        ready.write_all(b"a").await.unwrap();
+        let wait = Duration::from_secs(2);
+        let mut first = first_stream(&mut inbox.control, wait).await.unwrap();
+        assert_eq!(first.id(), ready.id());
+        split.write_all(&header[4..]).await.unwrap();
+        split.write_all(b"b").await.unwrap();
+        let mut second = first_stream(&mut inbox.control, wait).await.unwrap();
+        assert_eq!(second.id(), split.id());
+        let mut body = [0];
+        first.read_exact(&mut body).await.unwrap();
+        assert_eq!(body, *b"a");
+        second.read_exact(&mut body).await.unwrap();
+        assert_eq!(body, *b"b");
+    }
 
     /// 一条读不出会话头的流（这里是读到一半被对方 reset 了）不能挡住之后的流：
     /// 会话建立时还没有数据报，挡住了就要等到握手超时
@@ -370,7 +485,7 @@ mod tests {
             matches!(
                 got,
                 Ok(Some(LaneStream {
-                    via: Via::Relay,
+                    via: Via::Primary,
                     ..
                 }))
             ),

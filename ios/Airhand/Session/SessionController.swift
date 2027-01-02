@@ -378,14 +378,14 @@ final class SessionController: UIViewController, Gestures.Out, UIPointerInteract
         app.show(L.t("gamepad_refused", GamepadPage.hint(s, os: session.os, detail: session.gamepadDetail)))
     }
 
-    /// 按了画面上的手柄，却没有交给对方：开关关着，或者对方没说它能不能接（旧版本）。一样只说一次
+    /// 按了画面上的手柄，却没有交给对方：开关关着，或者对方还没报告状态。一样只说一次
     private func screenPadIdle() {
         guard !screenPadTold, onScreen, session.phase == .live else { return }
         let text: String
         if !session.gamepadEnabled {
             text = L.t("gamepad_screen_off")
         } else if session.gamepadState == nil {
-            text = L.t("gamepad_screen_unknown")
+            text = L.t("gamepad_unsupported")
         } else {
             return
         }
@@ -596,6 +596,17 @@ final class SessionController: UIViewController, Gestures.Out, UIPointerInteract
 
     private func layoutVideo() {
         clampOffset()
+        // Keep the transmission size independent of the keyboard, any
+        // received frame's rounding, and the position of the panned picture.
+        if let scale = view.window?.screen.scale {
+            var size = view.bounds.size
+            if !session.viewOnly && session.os.isPhone && app.settings.navKeys &&
+                !NavKeysBar.supported(session.hello?.actions ?? []).isEmpty {
+                size.height -= 52 + view.safeAreaInsets.bottom
+            }
+            session.setViewport(.init(size: CGSize(width: size.width * scale, height: size.height * scale),
+                                      zoom: zoom > 1.05 ? zoom : 1))
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         video.frame = contentRect.integral
@@ -915,7 +926,6 @@ final class SessionController: UIViewController, Gestures.Out, UIPointerInteract
         offset.x += (focus.x - cx) * (1 - f)
         offset.y += (focus.y - cy) * (1 - f)
         layoutVideo()
-        zoomChanged()
     }
 
     func pan(_ dx: CGFloat, _ dy: CGFloat) {
@@ -938,17 +948,10 @@ final class SessionController: UIViewController, Gestures.Out, UIPointerInteract
         layoutVideo()
     }
 
-    private func zoomChanged() {
-        let r = contentRect
-        let s = view.window?.screen.scale ?? UIScreen.main.scale
-        session.setZoom(zoom > 1.05, shown: CGSize(width: r.width * s, height: r.height * s))
-    }
-
     func fitScreen() {
         zoom = 1
         offset = .zero
         layoutVideo()
-        zoomChanged()
     }
 
     func haptic() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }

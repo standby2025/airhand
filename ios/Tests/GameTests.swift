@@ -4,11 +4,25 @@ import XCTest
 
 /// 游戏按键里画面上的手柄：按钮、扳机、摇杆拼成整个手柄的样子；摇杆换种类；方案存取（和 Android 的 GameControlsTest 对应）
 final class GameTests: XCTestCase {
-    func testMouseIsIndependentOfGameLayoutAndOptionalInOldPreferences() throws {
-        let old = try JSONDecoder().decode(GamePref.self, from: Data(#"{"enabled":true}"#.utf8))
-        XCTAssertNil(old.mouse)
+    func testMouseIsIndependentOfGameLayout() throws {
+        XCTAssertNil(GamePref().mouse)
         let pref = GamePref(enabled: false, mouse: VirtualMouse(enabled: true, x: 0.2, y: 1, size: 120, opacity: 55))
         XCTAssertEqual(try JSONDecoder().decode(GamePref.self, from: JSONEncoder().encode(pref)), pref)
+    }
+
+    func testOnlyScopedPreferencesAreLoadedWithoutRewritingTheFile() throws {
+        let file = "game-\(UUID().uuidString).json"
+        defer { SharedStore.remove(file) }
+        let code = "123456"
+        let home = deviceKey("home:4433", code)
+        let work = deviceKey("work:4433", code)
+        let prefs = [home: ["enabled": false], work: ["enabled": true], code: ["enabled": true]]
+        SharedStore.writeRaw(file, ["layouts": [JSON](), "prefs": prefs, "tipsShown": true] as JSON)
+        let before = try Data(contentsOf: SharedStore.url(file))
+        let store = GameStore(file: file)
+        XCTAssertEqual(store.prefs, [home: GamePref(enabled: false), work: GamePref(enabled: true)])
+        XCTAssertTrue(store.tipsShown)
+        XCTAssertEqual(try Data(contentsOf: SharedStore.url(file)), before)
     }
 
     @MainActor
@@ -120,6 +134,7 @@ final class GameTests: XCTestCase {
         // Shift 不是手柄摇杆的加按键：换成手柄的摇杆时去掉
         s.stickKind = "left"
         XCTAssertEqual(s.analog, "left")
+        XCTAssertTrue(s.keys.isEmpty)
         XCTAssertNil(s.sprint)
         XCTAssertTrue(s.usesPad)
         s.sprint = "pad:ls"
@@ -136,20 +151,20 @@ final class GameTests: XCTestCase {
         XCTAssertEqual(GameItem.keyLabel("pad:guide", os: .windows), "Xbox")
     }
 
-    func testGamepadTemplateRoundTripsAndOldLayoutsStillLoad() throws {
+    func testGamepadAndKeyboardTemplatesRoundTrip() throws {
         let l = GameTemplates.gamepad()
         XCTAssertTrue(l.usesPad)
-        XCTAssertFalse(GameTemplates.shooter().usesPad)
-        XCTAssertEqual(l.items.filter { $0.analog != nil }.count, 2)
+        let sticks = l.items.filter { $0.analog != nil }
+        XCTAssertEqual(sticks.count, 2)
+        XCTAssertTrue(sticks.allSatisfy { $0.keys.isEmpty })
         let back = try JSONDecoder().decode(GameLayout.self, from: JSONEncoder().encode(l))
         XCTAssertEqual(back, l)
 
-        // 以前存的摇杆没有 analog：照样读出来，是按键的摇杆
-        let old = """
-        {"id":"\(UUID().uuidString)","kind":"stick","x":0.2,"y":0.7,"size":150,"keys":["KeyW","KeyA","KeyS","KeyD"],
-         "label":"","toggle":false,"look":false,"floating":true}
-        """
-        let item = try JSONDecoder().decode(GameItem.self, from: Data(old.utf8))
+        let shooter = GameTemplates.shooter()
+        XCTAssertFalse(shooter.usesPad)
+        let keyboard = try JSONDecoder().decode(GameLayout.self, from: JSONEncoder().encode(shooter))
+        XCTAssertEqual(keyboard, shooter)
+        let item = try XCTUnwrap(keyboard.items.first { $0.kind == .stick })
         XCTAssertNil(item.analog)
         XCTAssertEqual(item.stickKind, "wasd")
     }

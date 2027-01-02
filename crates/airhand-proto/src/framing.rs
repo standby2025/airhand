@@ -439,12 +439,11 @@ mod tests {
             os: "Android 15".into(),
             version: "0.1.0".into(),
             displays: vec![],
-            current_display: 0,
             codecs: vec![Codec::H264, Codec::AV1],
             platform: Platform::Android,
             touch: true,
             actions: vec![SystemAction::Back, SystemAction::VolumeDown],
-            shown: vec![0],
+            shown: vec![DisplayStream::initial(0)],
             streams: 1,
         })));
         let mut r = &wire[..];
@@ -510,7 +509,17 @@ mod tests {
             };
             assert_eq!(back, m);
         }
-        for m in [HostDatagram::Pong { t: 5 }, HostDatagram::Probe { t: 6 }] {
+        for m in [
+            HostDatagram::Pong {
+                t: 5,
+                capture_us: None,
+            },
+            HostDatagram::Pong {
+                t: 5,
+                capture_us: Some(1 << 40),
+            },
+            HostDatagram::Probe { t: 6 },
+        ] {
             assert!(matches!(decode::<HostDatagram>(&to_vec(&m)), Ok(Decoded::Msg(p)) if p == m));
         }
         #[derive(minicbor::Encode)]
@@ -522,6 +531,15 @@ mod tests {
             decode::<HostDatagram>(&to_vec(&Future::Loss(3))),
             Ok(Decoded::Unknown(40))
         ));
+    }
+
+    #[test]
+    fn pong_without_capture_clock_omits_the_optional_field() {
+        let unstamped = HostDatagram::Pong {
+            t: 99,
+            capture_us: None,
+        };
+        assert_eq!(to_vec(&unstamped), [0x82, 0, 0x81, 0x18, 99]);
     }
 
     /// 直连的候选地址：两个方向都在控制通道上，IPv4 / IPv6 都行

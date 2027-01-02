@@ -30,8 +30,9 @@ use crate::codes::{Barrier, Owner, RETIRED_HOLD};
 /// 被控端掉线后，控制码保留的时长（期间只有原设备能取回）。固定的控制码（`keep`）一直保留，见 [`crate::codes`]。
 pub(super) const RESERVE_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// 每条控制端连接最多同时等这么多个被控端上线，再多就忘掉最早的
-pub(super) const MAX_WAITING: usize = 32;
+/// Offline is a promise to notify. Never evict another accepted wait to
+/// make room for this request: clients no longer poll to repair lost waits.
+pub(super) const MAX_WAITING: usize = airhand_proto::signal::MAX_WATCHED_DEVICES;
 
 pub(super) struct HostEntry {
     conn_id: u64,
@@ -91,6 +92,7 @@ enum Denied {
     Limited,
     /// 这个来源短时间内向这台被控端发起了太多会话（[`super::Config::connects_per_minute`]）
     Flooding,
+    WaitLimit,
     /// 对方会话数已满
     Busy,
 }
@@ -112,6 +114,7 @@ impl Denied {
             Denied::Flooding => {
                 "too many sessions requested to this host from this network in the last minute"
             }
+            Denied::WaitLimit => "too many hosts pending on this controller connection",
             Denied::Busy => "the host already has as many sessions as it allows",
         }
     }
@@ -121,7 +124,7 @@ impl Denied {
             Denied::Unknown => ConnectError::NotFound,
             Denied::Offline => ConnectError::Offline,
             Denied::Revoked => ConnectError::Revoked,
-            Denied::Limited | Denied::Flooding => ConnectError::RateLimited,
+            Denied::Limited | Denied::Flooding | Denied::WaitLimit => ConnectError::RateLimited,
             Denied::Busy => ConnectError::Busy,
         }
     }
@@ -491,7 +494,7 @@ impl Broker {
             name: &name,
             tx: &tx,
         };
-        // 这条连接在等哪些被控端上线（最早的在前面）
+        // 这条连接登记过的等待；已经通知过的在下次登记时回收。
         let mut waiting: Vec<u32> = Vec::new();
         let mut subscription = Subscription::new(self, conn_id);
         let mut next_watch = Instant::now();
@@ -577,8 +580,7 @@ impl Broker {
                     }
                     // 不在线，或者正在上线：等它
                     _ => {
-                        self.wait(ctrl, code, waiting);
-                        return Err(Denied::Offline);
+                        return Err(self.wait(ctrl, code, waiting));
                     }
                 }
             }
@@ -625,10 +627,7 @@ impl Broker {
             // 被控端正在断开（槽位随着会话的登记一起归还）
             self.end_session(session_id);
             return Err(match resume {
-                Some(_) => {
-                    self.wait(ctrl, code, waiting);
-                    Denied::Offline
-                }
+                Some(_) => self.wait(ctrl, code, waiting),
                 None => Denied::Unknown,
             });
         }
@@ -645,19 +644,32 @@ impl Broker {
 
     /// 记下 `ctrl` 在等 `code` 上线（调用方持有 hosts 锁，所以不会错过同时发生的上线）。
     /// `waiting` 是这条连接在等的控制码，最多 [`MAX_WAITING`] 个
-    fn wait(&self, ctrl: &Ctrl, code: u32, waiting: &mut Vec<u32>) {
+    fn wait(&self, ctrl: &Ctrl, code: u32, waiting: &mut Vec<u32>) -> Denied {
         let mut all = self.waiters.lock();
+        if all
+            .get(&code)
+            .is_some_and(|list| list.iter().any(|w| w.conn_id == ctrl.conn_id))
+        {
+            return Denied::Offline;
+        }
+        // announce removes the global list, not this per-connection index.
+        // Reuse a previous index entry and prune the rest only at capacity.
+        waiting.retain(|c| *c != code);
+        if waiting.len() >= MAX_WAITING {
+            waiting.retain(|c| {
+                all.get(c)
+                    .is_some_and(|list| list.iter().any(|w| w.conn_id == ctrl.conn_id))
+            });
+            if waiting.len() >= MAX_WAITING {
+                return Denied::WaitLimit;
+            }
+        }
         let list = all.entry(code).or_default();
-        list.retain(|w| w.conn_id != ctrl.conn_id);
         list.push(Waiter {
             conn_id: ctrl.conn_id,
             tx: ctrl.tx.clone(),
         });
-        waiting.retain(|c| *c != code);
         waiting.push(code);
-        if waiting.len() > MAX_WAITING {
-            let oldest = waiting.remove(0);
-            forget_waiter(&mut all, oldest, ctrl.conn_id);
-        }
+        Denied::Offline
     }
 }

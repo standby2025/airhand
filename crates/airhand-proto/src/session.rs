@@ -133,10 +133,9 @@
 //! * 控制端用 [`ControllerMsg::View`] 说看哪几个显示器（第 `i` 项是第 `i` 路），以及每一路按显示的大小要多大的画面
 //!   （[`StreamView::max_short`]，和画质设置里的短边上限取较严的）。开始时看哪几个在握手里
 //!   （[`crate::handshake::ControllerIntro::view`]，空的是只看主显示器）。被控端最多同时发 [`HostHello::streams`] 路
-//!   （不超过 [`crate::MAX_STREAMS`]），多出来的、重复的、不存在的显示器不要。[`ControllerMsg::SelectDisplay`] 是只看一个
-//!   显示器的简便说法（这一路的大小只看画质设置）；
+//!   （不超过 [`crate::MAX_STREAMS`]），多出来的、重复的、不存在的显示器不要。单屏就是只有一项的 `View`；
 //! * 被控端在 [`HostMsg::Displays`] 里告诉控制端现在每一路是哪个显示器（[`HostMsg::Displays::shown`]，显示器插拔时
-//!   跟着它走，拔掉了就不要那一路）；
+//!   跟着它走，拔掉了就不要那一路）。每路换屏都换代，控制端应用新映射后回 [`ControllerMsg::ViewReady`]；
 //! * 和画面有关的反馈都带着是第几路：确认（[`ControllerDatagram::Ack::stream`]）、等不到帧了
 //!   （[`ControllerDatagram::Lost::stream`]）、收得怎么样（[`ControllerDatagram::Report`]）、要关键帧
 //!   （[`ControllerMsg::RequestKeyframe::stream`]）、编码器（[`EncoderInfo::stream`]）；
@@ -157,9 +156,7 @@
 //! 独立扩展屏会话在握手里指定分辨率和位置，确认后再建屏，只有独立屏就绪才采集。支持的被控端在 Hello 后用
 //! [`HostMsg::Extension`] 报告本会话的状态。报告了方向的独占扩展屏就绪后可用 [`ControllerMsg::OrientExtension`]
 //! 切换横竖屏，不改变长短边的像素数。报告了位置时可用 [`ControllerMsg::PositionExtension`] 移到桌面的另一侧。
-//! 旧控制端在普通桌面会话里用 [`ControllerMsg::Extend`]
-//! 申请一块独立的桌面，开好后被控端自动切过去（照常发 [`HostMsg::Displays`]），把本机鼠标画进画面。
-//! 关闭时回到原来的视图，最后一个使用它的会话关闭或离开就撤屏。防窥优先，不能用扩展屏解除防窥。
+//! 最后一个使用它的会话离开就撤屏。防窥优先，不能用扩展屏解除防窥。
 //!
 //! # 防窥模式
 //!
@@ -201,12 +198,9 @@ pub enum HostMsg {
     Displays {
         #[n(0)]
         displays: Vec<DisplayInfo>,
-        /// 第 0 路画面是哪个显示器（`displays` 里的序号）
+        /// 按视频通道排列；空列表表示没有在看的显示器。
         #[n(1)]
-        current: u8,
-        /// 每一路画面是哪个显示器：第 `i` 项是第 `i` 路（见模块说明的"多屏"），第 0 项就是 `current`
-        #[cbor(n(2), default)]
-        shown: Vec<u8>,
+        shown: Vec<DisplayStream>,
     },
     /// 给控制端的提示（例如采集失败）。不认识的提示（对方版本新增的）是 `None`：不显示。发的时候总是 `Some`
     #[n(5)]
@@ -290,12 +284,12 @@ pub enum HostMsg {
     /// 远程终端（见 [`crate::terminal`]）。不认识的（对方版本新增的）是 `None`：跳过
     #[n(17)]
     Terminal(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TermEvent>),
-    /// 本会话的无线扩展屏。没有这项功能的平台不发
+    /// 独立扩展屏会话的状态。普通桌面不发。
     #[n(18)]
     Extension {
         #[n(0)]
         state: ExtensionState,
-        /// 当前请求的方向，切换时随 starting 确认。旧版本、普通桌面和正方形屏幕省略。
+        /// 只有 On 的方向和位置可以用于下一次握手。正方形屏幕省略方向。
         #[n(1)]
         landscape: Option<bool>,
         /// 共用期间不能切换方向或位置。
@@ -362,7 +356,7 @@ pub enum HostMsg {
         #[n(0)]
         generation: u32,
     },
-    /// 普通桌面可主动创建一组虚拟屏。旧控制端跳过此消息，仍可使用原来的单屏设置。
+    /// 普通桌面可主动创建一组虚拟屏。
     #[n(28)]
     VirtualLayout(#[n(0)] Option<VirtualLayoutStatus>),
 }
@@ -533,7 +527,7 @@ open_enum! {
         On = 3 => "on",
         /// 防窥模式占用了虚拟显示器
         Privacy = 4 => "privacy",
-        /// 没得到可单独采集的第二块屏，已放弃，可以重试
+        /// 没得到可单独采集的第二块屏，已放弃，可重新连接重试
         Failed = 5 => "failed",
     }
 }
@@ -603,22 +597,14 @@ open_enum! {
     pub enum MicState {
         /// 这台被控端的平台还不支持
         Unsupported = 0 => "unsupported",
-        /// 支持，但没有可用的虚拟麦克风。只有用 Steam Streaming Microphone 的旧版本 Windows 被控端发：
-        /// 它们可以在打开转发时从 Steam 安装驱动
-        NoDevice = 1 => "noDevice",
         /// 能接：控制端打开麦克风之后，声音放进虚拟麦克风
         Ready = 2 => "ready",
         /// 另一个控制端正在用它（同一时刻只给一个）
         Busy = 3 => "busy",
         /// 打不开（例如被别的程序独占了），被控端在重试
         Failed = 4 => "failed",
-        /// Windows 上既没有可用的设备，也没找到 Steam（只有旧版本的 Windows 被控端发，见 [`MicState::NoDevice`]）
-        SteamMissing = 5 => "steamMissing",
         /// 正在创建、打开虚拟麦克风，或者等系统发布它的录音设备
         Preparing = 6 => "preparing",
-        /// Steam 在，但驱动包不可用、安装失败或设备没有出现（只有旧版本的 Windows 被控端发，
-        /// 见 [`MicState::NoDevice`]）。detail 给出原因
-        SetupFailed = 7 => "setupFailed",
         /// 缺驱动：Windows 被控端没有装 usbip-win2（虚拟麦克风是经它插上的 USB 麦克风，和手柄共用）。
         /// 装好之后不用重启 Airhand，被控端定时再看。detail 给出原因
         NoDriver = 8 => "noDriver",
@@ -641,7 +627,7 @@ pub struct DirectOffer {
     /// 只用于发现地址，不能代替直连的 TLS 双向认证。
     #[cbor(n(3), with = "minicbor::bytes")]
     pub punch: Option<[u8; 16]>,
-    /// 中转实际观察到的来源地址族：bit 0 为 IPv4，bit 1 为 IPv6。旧端不报告。
+    /// 中转实际观察到的来源地址族：bit 0 为 IPv4，bit 1 为 IPv6。
     #[n(4)]
     pub observed: Option<u8>,
 }
@@ -873,9 +859,9 @@ pub struct HostHello {
     pub version: String,
     #[n(3)]
     pub displays: Vec<DisplayInfo>,
-    /// 第 0 路画面是哪个显示器（`displays` 里的序号）
+    /// 第 i 项是第 i 路视频的归属；没有画面时为空，不能推断为主屏。
     #[n(4)]
-    pub current_display: u8,
+    pub shown: Vec<DisplayStream>,
     /// 被控端可用的编码格式（硬件或软件）。控制端不认识的（`Unknown`）不用管
     #[n(5)]
     pub codecs: Vec<Codec>,
@@ -888,33 +874,48 @@ pub struct HostHello {
     /// 支持的系统操作（[`InputEvent::System`]），控制端只显示这些。控制端不认识的（`Unknown`）不显示
     #[n(8)]
     pub actions: Vec<SystemAction>,
-    /// 每一路画面是哪个显示器（见 [`HostMsg::Displays::shown`]）
-    #[cbor(n(9), default)]
-    pub shown: Vec<u8>,
-    /// 最多能同时发几路画面（同时看几个显示器，见模块说明的"多屏"）。不超过 [`crate::MAX_STREAMS`]；0 和 1 一样：
-    /// 只能看一个
-    #[cbor(n(10), default)]
+    /// 最多能同时发几路。终端会话为 0。
+    #[n(9)]
     pub streams: u8,
 }
 
 impl HostHello {
-    /// 最多能同时看几个显示器（至少 1 个，不超过 [`crate::MAX_STREAMS`]）
+    /// 最多能同时看几个显示器（不超过 [`crate::MAX_STREAMS`]）
     pub fn max_streams(&self) -> u8 {
-        self.streams.clamp(1, crate::MAX_STREAMS)
+        self.streams.min(crate::MAX_STREAMS)
+    }
+}
+
+/// A stream number is reusable. The initial binding has generation zero;
+/// changing its source (including remove/re-add) must never reuse a generation.
+#[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayStream {
+    #[n(0)]
+    pub display: u8,
+    #[n(1)]
+    pub generation: u32,
+}
+
+impl DisplayStream {
+    pub const fn initial(display: u8) -> Self {
+        Self {
+            display,
+            generation: 0,
+        }
     }
 }
 
 /// 一路画面看哪个显示器（[`ControllerMsg::View`]，见模块说明的"多屏"）。JSON（界面传来的）是 camelCase
 #[derive(Encode, Decode, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StreamView {
     /// 显示器的序号（[`DisplayInfo::index`]）
     #[n(0)]
     pub display: u8,
     /// 这一路画面的短边上限：控制端按它显示的大小算的（0 = 不限）。被控端和画质设置里的
     /// [`QualitySettings::max_short`] 取较严的
-    #[cbor(n(1), default)]
-    #[serde(default)]
+    #[n(1)]
     pub max_short: u16,
 }
 
@@ -993,6 +994,15 @@ pub struct DisplayInfo {
     pub primary: bool,
 }
 
+impl DisplayInfo {
+    /// Moving a monitor in the desktop layout does not replace its stream.
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.index == other.index
+            && self.name == other.name
+            && (self.width, self.height) == (other.width, other.height)
+    }
+}
+
 open_enum! {
     /// 视频编码格式。编号和媒体包头里的一样（见 [`crate::media`]）
     #[derive(Default)]
@@ -1006,7 +1016,7 @@ open_enum! {
         AV1 = 2 => "av1",
         /// AV1 High，8 位 4:4:4，OBU。单独协商，支持 Main 不代表能解 High；只在用户选择真彩时请求
         AV1High = 3 => "av1High",
-        /// RIV Hybrid（无损桌面 + 协商的视频层）。只在双方明确支持、用户选择时请求。
+        /// RIV Hybrid（无损桌面 + 协商的视频层）。默认请求，收到 Hello 后核对被控端能力。
         /// 关键帧是 Session::header + 一条独立记录；其余帧每包一条记录。HOLD 不占画面序号。
         Riv = 4 => "riv",
     }
@@ -1087,12 +1097,6 @@ pub enum ControllerMsg {
         #[cbor(n(1), skip_if = "is_zero")]
         stream: u8,
     },
-    /// 只看第 `index` 个显示器（[`ControllerMsg::View`] 的简便说法，这一路的大小只看画质设置）
-    #[n(5)]
-    SelectDisplay {
-        #[n(0)]
-        index: u8,
-    },
     /// 控制端剪贴板文本变化。走大块通道
     #[n(7)]
     Clipboard {
@@ -1133,12 +1137,7 @@ pub enum ControllerMsg {
     /// 远程终端（见 [`crate::terminal`]）。不认识的（对方版本新增的）是 `None`：跳过
     #[n(14)]
     Terminal(#[cbor(n(0), with = "crate::cbor::opt", has_nil)] Option<TermRequest>),
-    /// 打开 / 关闭本会话的无线扩展屏（见模块说明）
-    #[n(15)]
-    Extend {
-        #[n(0)]
-        on: bool,
-    },
+    // 15：原普通桌面内的扩展屏开关，编号不再用。
     /// 只适用于应用会话。None 停止采集并重新列举；再次选择当前窗口将其还原、激活。
     #[n(16)]
     Application {
@@ -1189,6 +1188,9 @@ pub enum ControllerMsg {
     /// 只在收到 VirtualLayout 能力后发。整体替换本轮布局，不改变防窥开关。
     #[n(24)]
     VirtualLayout(#[n(0)] Vec<VirtualMonitor>),
+    /// 有序的输入屏障。只确认已经应用的分配，不发起选屏，不改变权限。
+    #[n(25)]
+    ViewReady(#[n(0)] Vec<DisplayStream>),
 }
 
 impl ControllerMsg {
@@ -1200,8 +1202,8 @@ impl ControllerMsg {
             Self::Input { .. }
             | Self::Settings(_)
             | Self::RequestKeyframe { .. }
-            | Self::SelectDisplay { .. }
             | Self::View { .. }
+            | Self::ViewReady(_)
             | Self::Application { .. }
             | Self::Audio { .. }
             | Self::HostMute { .. }
@@ -1211,7 +1213,6 @@ impl ControllerMsg {
             | Self::Camera { .. }
             | Self::Annotate { .. }
             | Self::Privacy { .. }
-            | Self::Extend { .. }
             | Self::OrientExtension { .. }
             | Self::PositionExtension(_)
             | Self::VirtualDisplay(_)
@@ -1306,6 +1307,11 @@ pub enum HostDatagram {
     Pong {
         #[n(0)]
         t: u64,
+        /// 回应时被控端的视频采集时钟（和 `VideoHeader::capture_us` 同一零点，微秒）。
+        /// 控制端用 Ping 发出和 Pong 收到的中点估算时钟差。
+        /// 采集时钟不可用的平台只回 `t`，仍可测往返时延。
+        #[n(1)]
+        capture_us: Option<u64>,
     },
     /// 量一条路（中转、直连）的往返时延：直连通着时被控端定时在两条路上各发一个（`t` 是被控端的时钟，微秒），
     /// 控制端从收到它的那条路回 [`ControllerDatagram::Echo`]。画面、声音走哪条路据此决定（见 crate 说明的"直连"）
@@ -1348,8 +1354,8 @@ pub struct QualitySettings {
     #[cbor(n(5), skip_if = "is_false")]
     #[serde(default)]
     pub draw_cursor: bool,
-    /// 只暂停本会话的视频，保留选屏和其它通道；恢复时从关键帧开始。旧被控端忽略尾项，
-    /// 所以暂停时仍带上后台的帧率和码率。和光标一样是临时状态，不存入设备画质。
+    /// 只暂停本会话的视频，保留选屏和其它通道；恢复时从关键帧开始。
+    /// 和光标一样是临时状态，不存入设备画质。
     #[cbor(n(6), skip_if = "is_false")]
     #[serde(default, skip_serializing_if = "is_false")]
     pub video_paused: bool,
@@ -1372,7 +1378,7 @@ impl Default for QualitySettings {
             bitrate_kbps: 4_000,
             max_short: 1080,
             adaptive: true,
-            codec: Codec::H264,
+            codec: Codec::Riv,
             draw_cursor: false,
             video_paused: false,
             riv_video_mask: 0,
@@ -1474,7 +1480,7 @@ pub enum InputEvent {
         down: bool,
         /// 控制端在这个事件上读到的 Caps Lock 状态。普通键在按下前对齐；CapsLock 自身
         /// 两个边沿都带，支持同步的被控端只按松开时的状态对齐，不再另外翻转一次。
-        /// 跟着按键走，丢弃过时输入后下一键也能校正。旧版本忽略这个字段，仍收到完整的按键。
+        /// 跟着按键走，丢弃过时输入后下一键也能校正。
         #[n(2)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caps_lock: Option<bool>,
@@ -1573,6 +1579,15 @@ impl InputEvent {
             }
         }
         *events = out;
+    }
+
+    /// A display reassignment invalidates screen input, not gamepad state.
+    /// ReleaseAll must reach both devices even in the middle of a switch.
+    pub fn independent_of_view(&self) -> bool {
+        matches!(
+            self,
+            Self::Gamepad { .. } | Self::GamepadRemoved { .. } | Self::ReleaseAll
+        )
     }
 
     /// 事件里的枚举值都认识（对方版本新增的按钮、触摸阶段、系统操作不认识），手柄的序号在范围里。
@@ -1856,12 +1871,11 @@ mod tests {
             os: "OS".into(),
             version: "1".into(),
             displays: vec![],
-            current_display: 0,
             codecs: vec![Codec::Unknown(7), Codec::H265],
             platform: Platform::Unknown(9),
             touch: true,
             actions: vec![SystemAction::Unknown(40), SystemAction::Home],
-            shown: vec![0],
+            shown: vec![DisplayStream::initial(0)],
             streams: 9,
         };
         let back: HostHello = minicbor::decode(&minicbor::to_vec(&hello).unwrap()).unwrap();
@@ -1869,11 +1883,10 @@ mod tests {
         assert_eq!(back.platform.or_linux(), Platform::Linux);
         assert_eq!(back.actions, hello.actions);
         assert!(back.touch);
-        assert_eq!(back.shown, [0]);
-        // 最多几路不超过本端的上限；不说（0）就是只能看一个
+        assert_eq!(back.shown, [DisplayStream::initial(0)]);
         assert_eq!(back.max_streams(), crate::MAX_STREAMS);
         let one = HostHello { streams: 0, ..back };
-        assert_eq!(one.max_streams(), 1);
+        assert_eq!(one.max_streams(), 0);
 
         // 多屏：第 0 路的字段不写（和只有一路时的字节一样），别的路写上
         let ack = |stream| ControllerDatagram::Ack {
@@ -2029,8 +2042,8 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(Platform::Ios).unwrap(), json!("ios"));
         assert_eq!(
-            serde_json::to_value([MicState::NoDevice, MicState::Ready]).unwrap(),
-            json!(["noDevice", "ready"])
+            serde_json::to_value([MicState::NoDriver, MicState::Ready]).unwrap(),
+            json!(["noDriver", "ready"])
         );
         assert_eq!(
             serde_json::to_value([
@@ -2050,7 +2063,7 @@ mod tests {
             json!({ "display": 1, "maxShort": 720 })
         );
         assert_eq!(
-            serde_json::from_value::<StreamView>(json!({ "display": 2 })).unwrap(),
+            serde_json::from_value::<StreamView>(json!({ "display": 2, "maxShort": 0 })).unwrap(),
             StreamView::display(2)
         );
     }

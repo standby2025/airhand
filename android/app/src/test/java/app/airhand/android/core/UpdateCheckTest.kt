@@ -11,7 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
-/** 自动更新选版本的规则（和桌面版 client/src-tauri/src/update/mod.rs 的测试是同一套） */
+/** 自动更新选版本的规则（和桌面版 desktop/updater/src/runtime/tests.rs 的测试是同一套） */
 class UpdateCheckTest {
     private val repo = "sqlpxc/airhand"
 

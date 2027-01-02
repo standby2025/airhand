@@ -10,19 +10,24 @@ enum class Codec(val id: Int, val wire: String, val mime: String, val label: Str
     H265(1, "h265", "video/hevc", "H.265 / HEVC"),
     AV1(2, "av1", "video/av01", "AV1"),
     AV1_HIGH(3, "av1High", "video/av01", "AV1 4:4:4"),
-    // 仅识别协议编号。RIV 混合帧没有对应的 MediaCodec MIME，不能当作 H.264 解码。
+    // Rust 处理桌面和依赖关系，只有里面的视频单元进入 MediaCodec。
     RIV(4, "riv", "", "RIV");
 
+    val rivBit get() = when (this) {
+        AV1 -> 4
+        H265 -> 8
+        H264 -> 16
+        else -> 0
+    }
+
     companion object {
-        /** 不分大小写：之前的版本在设置里存的是 "H264" 这样的 */
-        fun fromWire(s: String?): Codec? = entries.firstOrNull { it.wire.equals(s, ignoreCase = true) }
+        fun fromWire(s: String?): Codec? = entries.firstOrNull { it.wire == s }
         /** 媒体包头里的编号；不认识的格式（对方版本更新）为 null，不猜成 H.264 */
         fun fromId(id: Int): Codec? = entries.firstOrNull { it.id == id }
 
-        /** 压缩率从高到低（与桌面控制台相同：AV1 > HEVC > H.264） */
-        val PRIORITY = listOf(AV1, H265, H264)
-        /** Android 的编解码候选（按界面顺序）。AV1 High 和 Main 共用 MIME，不能据此认定支持 4:4:4。 */
-        val ANDROID = PRIORITY.reversed()
+        /** AV1 High 和 Main 共用 MIME，不能据此认定支持 4:4:4。 */
+        val VIDEO = listOf(AV1, H265, H264)
+        val ANDROID = listOf(RIV) + VIDEO
     }
 }
 
@@ -32,7 +37,10 @@ data class Quality(
     val kbps: Int,
     val maxShort: Int,
     val adaptive: Boolean = true,
-    val codec: Codec = Codec.H264,
+    val codec: Codec = Codec.RIV,
+    val rivVideoMask: Int = 0,
+    /** 本地偏好；发给被控端的始终是计算后的 maxShort。 */
+    val autoResolution: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("fps", fps)
@@ -40,6 +48,7 @@ data class Quality(
         .put("maxShort", maxShort)
         .put("adaptive", adaptive)
         .put("codec", codec.wire)
+        .apply { if (codec == Codec.RIV) put("rivVideoMask", rivVideoMask) }
 
     companion object {
         // 与 QualitySettings::sanitized 一致。短边 0 表示原画，桌面编码器最小输出 64 px。
@@ -59,20 +68,19 @@ data class Quality(
     }
 }
 
-/** 画质预设：与桌面控制台（client/src/lib/presets.ts）相同 */
-enum class Preset(val id: String, val fps: Int, val kbps: Int, val maxShort: Int) {
-    SAVER("saver", 24, 1200, 720),
-    BALANCED("balanced", 30, 4000, 1080),
-    SMOOTH("smooth", 60, 8000, 1080),
-    HD("hd", 60, 16000, 1440),
-    NATIVE("native", 60, 30000, 0);
+/** 画质预设：与网页控制台（web/ui/src/lib/presets.ts）相同 */
+enum class Preset(val fps: Int, val kbps: Int, val maxShort: Int) {
+    SAVER(24, 1200, 720),
+    BALANCED(30, 4000, 1080),
+    SMOOTH(60, 8000, 1080),
+    HD(60, 16000, 1440),
+    NATIVE(60, 30000, 0);
 
     fun quality(codec: Codec) =
-        Quality(fps, kbps, maxShort, true, codec)
+        Quality(fps, kbps, maxShort, true, codec, autoResolution = this != NATIVE)
 
     companion object {
         val DEFAULT = BALANCED
-        fun of(id: String?) = entries.firstOrNull { it.id == id } ?: DEFAULT
         fun match(q: Quality) = entries.firstOrNull { it.quality(q.codec) == q }
     }
 }
@@ -90,9 +98,6 @@ data class Problem(
     val peer: Int? = null,
     val ours: Int? = null,
 ) {
-    /** 对方有意结束，或者要用户来决定（对方的身份变了、要配对码、版本不兼容），不应该自动重连 */
-    val isFinal get() = kind in FINAL
-
     /**
      * 端到端握手的问题：要用户输入配对码。对方的身份变了也是：用户确认是对方重装了之后重新配对，
      * 不能不验证就换成新的身份（见 airhand_proto::handshake 的"身份"）
@@ -101,11 +106,6 @@ data class Problem(
         kind == "pairingRequired" || kind == "pairingFailed" || kind == "pairingUnavailable" || kind == "hostKeyChanged"
 
     companion object {
-        private val FINAL = setOf(
-            "kicked", "codeChanged", "hostKeyChanged", "pairingRequired", "pairingFailed", "pairingUnavailable", "peerIncompatible",
-            "extensionUnavailable",
-        )
-
         fun parse(o: JSONObject?): Problem = if (o == null) Problem("failed", "?") else Problem(
             kind = o.optString("kind", "failed"),
             detail = o.optStringOrNull("detail"),
@@ -153,7 +153,6 @@ data class HostHello(
     val os: String,
     val version: String,
     val displays: List<DisplayInfo>,
-    val current: Int,
     val codecs: List<Codec>,
     val platform: OsKind,
     /** 能接收多点触摸 */
@@ -280,6 +279,12 @@ data class ExtensionResolution(
     fun oriented(wide: Boolean, follow: Boolean = this.follow) =
         if (wide == landscape) copy(follow = follow) else copy(width = height, height = width, follow = follow)
 
+    fun confirmed(state: ExtensionState, wide: Boolean?, position: ExtensionPosition?): ExtensionResolution {
+        if (state != ExtensionState.ON) return this
+        val size = if (wide == null) this else oriented(wide)
+        return if (position == null) size else size.copy(position = position)
+    }
+
     fun presets(): List<ExtensionResolution> = buildList {
         for (scale in listOf(1.0, 0.75, 2.0 / 3, 0.5)) {
             val size = ExtensionResolution((width * scale).roundToInt(), (height * scale).roundToInt())
@@ -338,8 +343,8 @@ enum class PrivacyState(val wire: String) {
 
 /** 被控端的虚拟麦克风（`airhand_proto::session::MicState`）。不认识的状态不能开始录音。 */
 enum class MicState(val wire: String) {
-    UNSUPPORTED("unsupported"), NO_DEVICE("noDevice"), READY("ready"), BUSY("busy"), FAILED("failed"),
-    STEAM_MISSING("steamMissing"), PREPARING("preparing"), SETUP_FAILED("setupFailed"), NO_DRIVER("noDriver");
+    UNSUPPORTED("unsupported"), READY("ready"), BUSY("busy"), FAILED("failed"),
+    PREPARING("preparing"), NO_DRIVER("noDriver");
 
     companion object {
         fun fromWire(s: String?): MicState = entries.firstOrNull { it.wire == s } ?: UNSUPPORTED

@@ -162,7 +162,7 @@ data class GameKey(
 
 /**
  * 摇杆：推向哪边就按着哪个方向的键，斜着推按两个（8 个方向）。[keys] 是上、左、下、右（也可以是手柄的方向键 [GameBind.DPAD]）。
- * [analog] 不为 null 时是画面上的手柄的左 / 右摇杆：推多远发多远，不按 [keys]（还是存着：旧版本读到时当作 WASD 摇杆）。
+ * [analog] 不为 null 时是画面上的手柄的左 / 右摇杆：推多远发多远，[keys] 为空。
  * [sprint]：推出边缘再往外时加按的键（例如 Shift 奔跑、按下摇杆），null 表示不加。
  * [floating]：中心落在手指按下的地方（不用正好按在中间）
  */
@@ -171,10 +171,10 @@ data class GameStick(
     override val x: Float,
     override val y: Float,
     override val size: Float = DEFAULT,
-    val keys: List<String> = GameBind.WASD,
+    val analog: PadStick? = null,
+    val keys: List<String> = if (analog == null) GameBind.WASD else emptyList(),
     val sprint: String? = null,
     val floating: Boolean = true,
-    val analog: PadStick? = null,
 ) : GameControl {
     override fun at(x: Float, y: Float) = copy(x = x.coerceIn(0f, 1f), y = y.coerceIn(0f, 1f))
     override fun sized(size: Float) = copy(size = size.coerceIn(MIN, MAX))
@@ -287,16 +287,21 @@ data class GameLayout(
                     )
                 }
                 "stick" -> {
+                    val analog = PadStick.of(o.optStringOrNull("analog"))
                     val keys = o.optJSONArray("keys").strings()
                     GameStick(
                         id = id,
                         x = x,
                         y = y,
                         size = o.float("size", GameStick.DEFAULT).coerceIn(GameStick.MIN, GameStick.MAX),
-                        keys = if (keys.size == 4 && keys.all(GameBind::valid)) keys else GameBind.WASD,
+                        analog = analog,
+                        keys = when {
+                            analog != null -> emptyList()
+                            keys.size == 4 && keys.all(GameBind::valid) -> keys
+                            else -> GameBind.WASD
+                        },
                         sprint = o.optStringOrNull("sprint")?.takeIf(GameBind::valid),
                         floating = o.optBoolean("floating", true),
-                        analog = PadStick.of(o.optStringOrNull("analog")),
                     )
                 }
                 else -> null
@@ -329,7 +334,7 @@ enum class GameTemplate(@StringRes val title: Int, @StringRes val desc: Int) {
         }
 
         fun stick(x: Float, y: Float, keys: List<String>, sprint: String?) {
-            out += GameStick(out.size + 1, x, y, GameStick.DEFAULT, keys, sprint)
+            out += GameStick(out.size + 1, x, y, keys = keys, sprint = sprint)
         }
 
         fun pad(x: Float, y: Float, size: Float, button: String) = key(x, y, size, GameBind.pad(button))
@@ -378,7 +383,7 @@ enum class GameTemplate(@StringRes val title: Int, @StringRes val desc: Int) {
             GAMEPAD -> {
                 // 和 Xbox 手柄一样：左手左摇杆、方向键，右手 A B X Y、右摇杆，肩键扳机在上面两角，Back / 西瓜键 / Start 在中间
                 analog(0.12f, 0.58f, 140f, PadStick.LEFT)
-                out += GameStick(out.size + 1, 0.30f, 0.80f, 110f, GameBind.DPAD, floating = false)
+                out += GameStick(out.size + 1, 0.30f, 0.80f, 110f, keys = GameBind.DPAD, floating = false)
                 analog(0.64f, 0.80f, 110f, PadStick.RIGHT)
                 pad(0.875f, 0.76f, 54f, "a")
                 pad(0.949f, 0.60f, 54f, "b")
@@ -464,7 +469,7 @@ data class GameData(val layouts: List<GameLayout>, val devices: Map<String, Devi
             val devices = LinkedHashMap<String, DeviceGame>()
             for (i in 0 until ds.length()) {
                 val d = ds.optJSONObject(i) ?: continue
-                val code = d.optString("code").takeIf { it.isNotBlank() } ?: continue
+                val code = d.optString("code").takeIf { it.indexOf('/') > 0 } ?: continue
                 devices[code] = DeviceGame(d.optBoolean("on"), d.optStringOrNull("layout"), VirtualMouse.parse(d.optJSONObject("mouse")))
             }
             return GameData(
@@ -476,17 +481,11 @@ data class GameData(val layouts: List<GameLayout>, val devices: Map<String, Devi
 }
 
 /** 游戏按键的方案（`game.json`）。第一次用时有射击、技能、方向键三套，可以改、删、新建 */
-class GameStore(private val context: Context, primary: String) {
+class GameStore(private val context: Context) {
     private val file = File(context.filesDir, "game.json")
     private val _flow = MutableStateFlow(load())
     val flow: StateFlow<GameData> = _flow.asStateFlow()
     val value: GameData get() = _flow.value
-
-    init {
-        update { data ->
-            data.copy(devices = data.devices.mapKeys { (key, _) -> if ('/' in key) key else deviceKey(primary, key) })
-        }
-    }
 
     private fun load(): GameData =
         JsonFile.read(file)?.let { runCatching { GameData.parse(JSONObject(it)) }.getOrNull() }

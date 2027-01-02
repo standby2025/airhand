@@ -34,7 +34,7 @@ import java.security.MessageDigest
 
 /*
  * 自动更新（Android）：从 GitHub Releases 查新版本，下载 APK，校验之后交给系统安装。和桌面版
- * （client/src-tauri/src/update/）是同一套规则：
+ * （desktop/updater/src/runtime.rs）是同一套规则：
  *
  * * 更新源：构建时的 AIRHAND_UPDATE_REPO（`owner/repo`，BuildConfig.UPDATE_REPO）。发布流程设成仓库自己；
  *   自己构建、没有设置的不检查更新（发布的 APK 里编译进去的是发布者的中转服务器）；

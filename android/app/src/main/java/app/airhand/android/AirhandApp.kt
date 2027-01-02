@@ -16,24 +16,29 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import app.airhand.android.controller.ControllerClient
 import app.airhand.android.controller.RemoteSession
+import app.airhand.android.controller.SessionMode
 import app.airhand.android.controller.TerminalSession
 import app.airhand.android.core.CrashLog
-import app.airhand.android.core.ExtensionResolution
 import app.airhand.android.core.Native
 import app.airhand.android.core.Updater
 import app.airhand.android.data.AppLanguage
 import app.airhand.android.data.DeviceStore
 import app.airhand.android.data.GameStore
 import app.airhand.android.data.HostCodeStore
+import app.airhand.android.data.Lan
 import app.airhand.android.data.PairingStore
 import app.airhand.android.data.Settings
 import app.airhand.android.data.SettingsStore
 import app.airhand.android.data.ShortcutStore
-import app.airhand.android.data.primaryRelay
 import app.airhand.android.data.relay
-import app.airhand.android.data.selectedRelay
+import app.airhand.android.data.withSharing
 import app.airhand.android.host.HostService
-import app.airhand.android.host.HostState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -84,12 +89,21 @@ class AirhandApp : Application() {
         instance = this
         Native.init(if (BuildConfig.DEBUG) "debug,quinn=info,rustls=info" else "info,quinn=warn")
         settings = SettingsStore(this)
-        restoreLanguage()
-        val primary = settings.value.primaryRelay.server
-        devices = DeviceStore(this, primary)
-        hostCodes = HostCodeStore(this)
-        pairing = PairingStore(this)
-        games = GameStore(this, primary)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) updateLanguageResources()
+        devices = DeviceStore(this)
+        // Keep retrying while the host is sharing, even with no Activity.
+        CoroutineScope(Dispatchers.IO).launch {
+            combine(settings.unsaved, devices.unsaved) { a, b -> a || b }.collectLatest { dirty ->
+                while (dirty && (settings.unsaved.value || devices.unsaved.value)) {
+                    delay(5_000)
+                    settings.retrySave()
+                    devices.retrySave()
+                }
+            }
+        }
+        hostCodes = HostCodeStore(settings)
+        pairing = PairingStore(settings)
+        games = GameStore(this)
         shortcuts = ShortcutStore(this)
         controller = selectedController()
         clipboard = Clipboard(this)
@@ -122,20 +136,9 @@ class AirhandApp : Application() {
             }
         }
 
-    private fun restoreLanguage() {
-        val saved = settings.value.language
-        if (saved == AppLanguage.SYSTEM) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            // 系统升级后只迁移一次，系统里已经选过的语言优先。
-            if (getSystemService(LocaleManager::class.java)!!.applicationLocales.isEmpty) language = saved
-            settings.update { it.copy(language = AppLanguage.SYSTEM) }
-        } else {
-            updateLanguageResources()
-        }
-    }
-
     /** 旧版 Android 只覆盖语言，不固定屏幕方向、字号、深色模式等其它配置。 */
     internal fun languageOverride(): Configuration? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return null
         val language = settings.value.language
         if (language == AppLanguage.SYSTEM) return null
         return Configuration().apply { setLocales(LocaleList.forLanguageTags(language.tag)) }
@@ -153,10 +156,10 @@ class AirhandApp : Application() {
      * 连接一台设备（之前的会话会先关掉）。`pairing`：用户输入的配对码（对方要求配对，或者对方的身份变了、
      * 要重新配对：配对码认的就是对方，连上之后记下对方现在的公钥）
      */
-    fun startSession(code: String, mode: RemoteSession.Mode, pairing: String? = null, extension: ExtensionResolution? = null): RemoteSession {
-        android.util.Log.i("airhand", "connecting to $code ($mode)")
+    fun startSession(code: String, mode: SessionMode.Screen, pairing: String? = null): RemoteSession {
+        android.util.Log.i("airhand", "connecting ($mode)")
         _session.value?.close()
-        val s = RemoteSession(this, code, mode, pairing, extension)
+        val s = RemoteSession(this, code, mode, pairing)
         _session.value = s
         s.start()
         return s
@@ -169,7 +172,7 @@ class AirhandApp : Application() {
 
     /** 一台电脑一条连接，一条连接可以开多个标签。 */
     fun startTerminal(code: String, pairing: String? = null): TerminalSession {
-        android.util.Log.i("airhand", "opening a terminal on $code")
+        android.util.Log.i("airhand", "opening a terminal")
         _terminals.value.find { it.server == controller.address && it.code == code }?.let { endTerminal(it) }
         val s = TerminalSession(this, code, pairing)
         _terminals.value += s
@@ -189,39 +192,53 @@ class AirhandApp : Application() {
         if (_terminal.value === s) _terminal.value = null
     }
 
-    /** 忘掉配对过的控制端：在共享就交给 Rust（它改完发回来再保存），没在共享就直接改保存的 */
-    fun forgetPaired() {
-        if (!HostService.forgetPaired()) pairing.forget()
+    fun deleteDevice(id: String) {
+        _session.value?.takeIf { it.deviceId == id }?.let { endSession(it) }
+        _terminals.value.filter { it.deviceId == id }.forEach(::endTerminal)
+        devices.delete(id)
+    }
+
+    fun clearDevices() {
+        endSession()
+        _terminals.value.forEach(::endTerminal)
+        devices.clear()
+    }
+
+    fun setSharing(server: String, enabled: Boolean) {
+        updateSettings { it.withSharing(server, enabled) }
+    }
+
+    /** 只清除这个地址的控制码和配对；即使紧接着停止共享，也不再取回旧码。 */
+    fun newHostCode(server: String) {
+        HostService.newCode(server)
+        hostCodes.reset(server)
+    }
+
+    fun forgetPaired(server: String) {
+        HostService.forgetPaired(server)
+        pairing.forget(server)
     }
 
     private fun selectedController(): ControllerClient {
-        val address = settings.value.selectedRelay.server
+        val address = settings.value.controllerServer
         return controllers.getOrPut(address) { ControllerClient(settings, address, devices) }
     }
 
-    fun serverInUse(address: String) = _session.value?.server == address || _terminals.value.any { it.server == address } ||
-        controllers[address]?.pendingActions?.value?.isNotEmpty() == true
+    fun serverInUse(address: String) = address.isNotEmpty() && (_session.value?.server == address ||
+        _terminals.value.any { it.server == address } || controllers[address]?.pendingActions?.value?.isNotEmpty() == true)
 
     /** 选中服务器只转移前台连接，仍有会话使用的连接由 acquire/release 保持。 */
     fun updateSettings(f: (Settings) -> Settings) {
-        val old = settings.value
-        settings.update(f)
-        val now = settings.value
+        val (old, now) = settings.update(f)
         if (old.hostViewOnly != now.hostViewOnly) HostService.setViewOnly(now.hostViewOnly)
         if (old.updateChannel != now.updateChannel || old.updateProxy != now.updateProxy) updater.sourceChanged()
         if (!old.checkUpdates && now.checkUpdates) updater.autoCheck()
         val renamed = old.deviceName != now.deviceName
-        if (old.server != now.server) {
-            // 取回本机控制码的密钥只能交给当初分配它的主服务器。
-            hostCodes.save(null)
-            HostState.update { it.copy(code = null) }
-        }
-        if (renamed || old.primaryRelay.needsRestart(now.primaryRelay)) {
-            HostService.restartIfRunning(this)
-        }
-        if (!renamed && old.primaryRelay == now.primaryRelay && old.relays == now.relays && old.selectedServer == now.selectedServer) return
+        if (renamed || old.relays != now.relays || old.hosts.keys != now.hosts.keys ||
+            old.lanEnabled != now.lanEnabled || old.lanPort != now.lanPort) HostService.reconcile(old)
+        if (!renamed && old.relays == now.relays && old.controllerServer == now.controllerServer) return
         for ((address, client) in controllers.toMap()) {
-            if (!renamed && old.relay(address)?.needsRestart(now.relay(address)) == false) continue
+            if (!renamed && (address == Lan.SERVER || old.relay(address)?.needsRestart(now.relay(address)) == false)) continue
             _session.value?.takeIf { it.server == address }?.let { endSession(it) }
             _terminals.value.filter { it.server == address }.forEach { endTerminal(it) }
             controllers.remove(address)
@@ -229,7 +246,7 @@ class AirhandApp : Application() {
         }
         val next = selectedController()
         if (controller !== next) {
-            controller.setForeground(false)
+            controller.setForeground(false, stopIdle = next.address == Lan.SERVER)
             controller = next
             if (foreground) next.setForeground(true)
         }

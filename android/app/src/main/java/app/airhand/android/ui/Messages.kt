@@ -75,9 +75,8 @@ object Messages {
                 MicState.PREPARING -> R.string.mic_preparing
                 MicState.BUSY -> R.string.mic_busy
                 MicState.NO_DRIVER -> R.string.mic_no_driver
-                MicState.FAILED, MicState.SETUP_FAILED ->
-                    if (mic.detail.isNullOrBlank()) R.string.mic_unavailable else R.string.mic_failed
-                MicState.NO_DEVICE, MicState.STEAM_MISSING, MicState.UNSUPPORTED -> R.string.mic_unavailable
+                MicState.FAILED -> if (mic.detail.isNullOrBlank()) R.string.mic_unavailable else R.string.mic_failed
+                MicState.UNSUPPORTED -> R.string.mic_unavailable
             }
         }
         return ctx.getString(res, mic.detail.orEmpty())
@@ -109,6 +108,7 @@ object Messages {
         "serverLost" -> R.string.problem_server_lost
         "notConnected" -> R.string.problem_not_connected
         "invalidCode" -> R.string.problem_invalid_code
+        "invalidLanAddress" -> R.string.lan_invalid_address
         "codeNotFound" -> R.string.problem_code_not_found
         "rateLimited" -> R.string.problem_rate_limited
         "hostBusy" -> R.string.problem_host_busy
@@ -138,9 +138,12 @@ object Messages {
         else -> null
     }
 
-    /** 远程终端开不了的原因（Rust 的 `TermError`，不认识的当作 unavailable），带 `detail` 的用 `%1$s` 显示它 */
+    /** 远程终端开不了的原因（本地超时或 Rust 的 `TermError`），不认识的当作 unavailable。 */
     @StringRes
     fun termErrorRes(error: String): Int = when (error) {
+        "listTimeout" -> R.string.terminal_error_list_timeout
+        "openTimeout" -> R.string.terminal_error_open_timeout
+        "openInterrupted" -> R.string.terminal_error_open_interrupted
         "noUser" -> R.string.terminal_error_no_user
         "tooMany" -> R.string.terminal_error_too_many
         "expired" -> R.string.terminal_error_expired

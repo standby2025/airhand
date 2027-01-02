@@ -1,25 +1,17 @@
-//! A local screen lives as long as its tab, across multiple (sid, term) bindings.
-//! Parse on the session poller, not on the network or UI thread. Only the visible
-//! view pulls frames; the history and all terminal modes stay here.
+//! Native screen handles and the JNI / C ABI display list. Parse on the
+//! session poller; only the visible view pulls frames.
 
-mod frame;
-mod input;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Instant;
 
-use alacritty_terminal::Term;
-use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::{Config, Osc52, TermMode};
-use alacritty_terminal::vte::ansi::{CursorStyle, Processor};
-use serde::Deserialize;
+use airhand_terminal::{Action, frame::CursorShape};
 use serde_json::json;
+
+pub(crate) struct Screen(airhand_terminal::Screen);
 
 type Shared = Arc<Mutex<Screen>>;
 static SCREENS: LazyLock<Mutex<HashMap<i64, Shared>>> = LazyLock::new(Mutex::default);
@@ -27,7 +19,7 @@ static NEXT: AtomicI64 = AtomicI64::new(1);
 
 pub fn create(cols: usize, rows: usize) -> i64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let screen = Screen::new(Size::new(cols, rows));
+    let screen = Screen::new(cols, rows);
     SCREENS
         .lock()
         .unwrap()
@@ -60,169 +52,91 @@ pub fn frame(id: i64, full: bool) -> Option<Vec<u8>> {
     Some(screen.frame(full))
 }
 
-#[derive(Clone, Copy)]
-struct Size(usize, usize);
-
-impl Size {
-    fn new(cols: usize, rows: usize) -> Self {
-        Self(cols.clamp(2, 500), rows.clamp(1, 300))
-    }
-}
-
-impl Dimensions for Size {
-    fn columns(&self) -> usize {
-        self.0
-    }
-    fn screen_lines(&self) -> usize {
-        self.1
-    }
-    fn total_lines(&self) -> usize {
-        self.1
-    }
-}
-
-#[derive(Default, Clone)]
-struct Listener(Arc<Mutex<Vec<Event>>>);
-
-impl EventListener for Listener {
-    fn send_event(&self, event: Event) {
-        if matches!(
-            event,
-            Event::Bell
-                | Event::PtyWrite(_)
-                | Event::ColorRequest(..)
-                | Event::TextAreaSizeRequest(_)
-        ) {
-            self.0.lock().unwrap().push(event);
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "camelCase")]
-enum Action {
-    Resize { cols: usize, rows: usize },
-    Key { name: String, mods: u8 },
-    Text { text: String, mods: u8 },
-    Paste { text: String, enter: bool },
-    Scroll { lines: i32, x: usize, y: usize },
-    Bottom,
-    Copy,
-}
-
-pub(crate) struct Screen {
-    term: Term<Listener>,
-    parser: Processor,
-    listener: Listener,
+fn put(out: &mut Vec<u8>, value: usize) {
+    out.extend_from_slice(&(value as u16).to_le_bytes());
 }
 
 impl Screen {
-    fn config(size: Size) -> Config {
-        Config {
-            // Bound even wide (tablet) tabs by number of cells, not just lines.
-            scrolling_history: (200_000 / size.columns()).min(4000),
-            osc52: Osc52::Disabled,
-            default_cursor_style: CursorStyle {
-                blinking: true,
-                ..Default::default()
-            },
-            ..Config::default()
-        }
-    }
-
-    fn new(size: Size) -> Self {
-        let listener = Listener::default();
-        Self {
-            term: Term::new(Self::config(size), &size, listener.clone()),
-            parser: Processor::new(),
-            listener,
-        }
-    }
-
-    fn flush_expired(&mut self) {
-        if self
-            .parser
-            .sync_timeout()
-            .sync_timeout()
-            .is_some_and(|t| Instant::now() >= t)
-        {
-            self.parser.stop_sync(&mut self.term);
-        }
-    }
-
-    /// Keep the wire byte count (not the decoded string length) for ACK and resume.
-    pub(crate) fn feed(&mut self, term: u32, data: &str, bytes: u32) -> Vec<u8> {
-        self.flush_expired();
-        self.parser.advance(&mut self.term, data.as_bytes());
-        let mut reply = String::new();
-        let mut bell = false;
-        for event in self.listener.0.lock().unwrap().drain(..) {
-            match event {
-                Event::Bell => bell = true,
-                Event::PtyWrite(s) => reply += &s,
-                Event::ColorRequest(index, format) => reply += &format(self.rgb(index)),
-                Event::TextAreaSizeRequest(format) => {
-                    reply += &format(WindowSize {
-                        num_cols: self.term.columns() as u16,
-                        num_lines: self.term.screen_lines() as u16,
-                        cell_width: 1,
-                        cell_height: 1,
-                    })
-                }
-                _ => (),
-            }
-        }
-        json!({"type":"terminalUpdate", "term":term, "bytes":bytes, "reply":reply, "bell":bell})
-            .to_string()
-            .into_bytes()
+    fn new(cols: usize, rows: usize) -> Self {
+        Self(airhand_terminal::Screen::new(cols, rows))
     }
 
     fn action(&mut self, action: Action) -> String {
-        let mode = *self.term.mode();
-        let data = match action {
-            Action::Resize { cols, rows } => {
-                let size = Size::new(cols, rows);
-                self.term.set_options(Self::config(size));
-                self.term.resize(size);
-                return String::new();
-            }
-            Action::Scroll { lines, x, y } => {
-                if let Some(data) = input::wheel(
-                    mode,
-                    lines,
-                    x.min(self.term.columns() - 1),
-                    y.min(self.term.screen_lines() - 1),
-                ) {
-                    return data;
-                }
-                self.term
-                    .scroll_display(Scroll::Delta(lines.clamp(-10000, 10000)));
-                return String::new();
-            }
-            Action::Bottom => String::new(),
-            Action::Copy => {
-                let first =
-                    self.term.screen_lines() as i32 - self.term.total_lines().min(2000) as i32;
-                return self
-                    .term
-                    .bounds_to_string(
-                        Point::new(Line(first), Column(0)),
-                        Point::new(self.term.bottommost_line(), self.term.last_column()),
-                    )
-                    .trim_end()
-                    .to_owned();
-            }
-            Action::Key { name, mods } => {
-                input::key(&name, mods, mode.contains(TermMode::APP_CURSOR))
-            }
-            Action::Text { text, mods } => input::text(&text, mods),
-            Action::Paste { text, enter } => {
-                input::paste(&text, enter, mode.contains(TermMode::BRACKETED_PASTE))
-            }
-        };
-        if self.term.grid().display_offset() != 0 {
-            self.term.scroll_display(Scroll::Bottom);
+        self.0.action(action)
+    }
+
+    #[cfg(test)]
+    fn feed(&mut self, term: u32, data: &str, bytes: u32) -> Vec<u8> {
+        self.feed_output(term, data, bytes, false)
+    }
+
+    pub(crate) fn feed_output(
+        &mut self,
+        term: u32,
+        data: &str,
+        bytes: u32,
+        historical: bool,
+    ) -> Vec<u8> {
+        let mut update = self.0.update(data);
+        if historical {
+            update.reply.clear();
+            update.bell = false;
         }
-        data
+        json!({"type":"terminalUpdate", "term":term, "bytes":bytes,
+               "reply":update.reply, "bell":update.bell})
+        .to_string()
+        .into_bytes()
+    }
+
+    /// Incremental binary display list, little endian. Header (all u16): columns,
+    /// rows, cursor column/row, flags, scroll offset, history length. Then until EOF:
+    /// row number, run count, [column, width, fg (u32), bg (u32), style, byte count,
+    /// UTF-8]. A row replaces the entire cached row, including when empty.
+    fn frame(&mut self, full: bool) -> Vec<u8> {
+        let frame = self.0.display(full);
+        let mut out = Vec::with_capacity(if full { frame.rows * 80 } else { 256 });
+        let shape = match frame.cursor {
+            CursorShape::Hidden => 0,
+            CursorShape::Underline => 2,
+            CursorShape::Beam => 3,
+            _ => 1,
+        };
+        let flags = shape
+            | usize::from(frame.blinking) << 2
+            | usize::from(frame.alternate_or_mouse) << 3
+            | usize::from(frame.syncing) << 4;
+        for n in [
+            frame.cols,
+            frame.rows,
+            frame.cursor_x,
+            frame.cursor_y,
+            flags,
+            frame.offset,
+            frame.history,
+        ] {
+            put(&mut out, n);
+        }
+        for &y in &frame.lines {
+            put(&mut out, y);
+            let count_at = out.len();
+            put(&mut out, 0);
+            let mut count = 0u16;
+            frame.runs(y, |run| {
+                put(&mut out, run.column);
+                put(&mut out, run.width);
+                out.extend_from_slice(&(0xff000000 | run.fg).to_le_bytes());
+                out.extend_from_slice(&(0xff000000 | run.bg).to_le_bytes());
+                let style = usize::from(run.bold)
+                    | usize::from(run.italic) << 1
+                    | usize::from(run.underline) << 2
+                    | usize::from(run.strikeout) << 3;
+                put(&mut out, style);
+                put(&mut out, run.text.len());
+                out.extend_from_slice(run.text.as_bytes());
+                count += 1;
+            });
+            out[count_at..count_at + 2].copy_from_slice(&count.to_le_bytes());
+        }
+        out
     }
 }

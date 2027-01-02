@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use airhand_link::controller::{SessionEvent, SessionUi};
 use airhand_proto::terminal::{CHUNK, MAX_TERMINALS, WINDOW};
@@ -52,6 +52,35 @@ fn mobile_screen_command_keeps_resume_and_64_bit_handle() {
         (2, 37, 1 << 42, 60, 25)
     );
     assert_eq!(resume.unwrap().offset, 1 << 39);
+}
+
+#[test]
+fn replay_and_live_queries_queued_together_produce_only_the_live_reply() {
+    let queue = SessionQueue::default();
+    let id = create(40, 6);
+    queue.bind(3, &lookup(id).unwrap());
+    queue
+        .event(SessionEvent::TerminalOpened {
+            term: 3,
+            token: "ab".repeat(16),
+            offset: 100,
+            number: 7,
+            replay: 109,
+        })
+        .unwrap();
+    output(&queue, 3, "�", 1);
+    output(&queue, 3, "old\x07\x1b[6n", 8);
+    output(&queue, 3, "live\x07\x1b[6n", 9);
+    assert_eq!(poll(&queue)["type"], "terminalOpened");
+    assert_eq!(
+        poll(&queue),
+        json!({"type":"terminalUpdate","term":3,"bytes":9,"reply":"","bell":false})
+    );
+    assert_eq!(
+        poll(&queue),
+        json!({"type":"terminalUpdate","term":3,"bytes":9,"reply":"\x1b[1;9R","bell":true})
+    );
+    release(id);
 }
 
 #[test]
@@ -128,7 +157,7 @@ fn rows(b: &[u8]) -> Vec<usize> {
 
 #[test]
 fn frame_tracks_damage_colors_unicode_and_cursor() {
-    let mut s = Screen::new(Size(40, 4));
+    let mut s = Screen::new(40, 4);
     s.feed(1, "\x1b[1;4;38;2;1;2;3;48;5;196mABC\x1b[0m中e\u{301}🙂", 0);
     let f = s.frame(true);
     assert_eq!(rows(&f), [0, 1, 2, 3]);
@@ -151,7 +180,7 @@ fn frame_tracks_damage_colors_unicode_and_cursor() {
 
 #[test]
 fn fullscreen_color_queries_and_sgr_wheel() {
-    let mut s = Screen::new(Size(48, 14));
+    let mut s = Screen::new(48, 14);
     // A TUI may enable several mouse modes before querying its theme, across packets.
     s.feed(
         1,
@@ -180,7 +209,7 @@ fn fullscreen_color_queries_and_sgr_wheel() {
 
 #[test]
 fn scrollback_and_full_screen_wheel_do_not_mix() {
-    let mut s = Screen::new(Size(10, 3));
+    let mut s = Screen::new(10, 3);
     s.feed(1, "1\r\n2\r\n3\r\n4\r\n5", 0);
     let scroll = || Action::Scroll {
         lines: 1,

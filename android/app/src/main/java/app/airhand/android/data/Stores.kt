@@ -5,7 +5,6 @@ import android.os.Build
 import android.provider.Settings as SystemSettings
 import android.util.AtomicFile
 import android.util.Log
-import app.airhand.android.BuildConfig
 import app.airhand.android.core.Codec
 import app.airhand.android.core.Preset
 import app.airhand.android.core.Quality
@@ -19,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 
 /**
  * 应用的全部数据：都是 JSON 文件，放在应用自己的数据目录（`filesDir`）里。
@@ -26,21 +26,52 @@ import java.io.File
  */
 internal object JsonFile {
     fun read(file: File): String? = try {
-        if (file.exists()) String(AtomicFile(file).readFully(), Charsets.UTF_8) else null
+        // Let AtomicFile restore its backup before deciding this is a new install.
+        String(AtomicFile(file).readFully(), Charsets.UTF_8)
     } catch (e: Exception) {
-        Log.w("airhand", "can't read ${file.name}: $e")
-        null
+        if (e is java.io.FileNotFoundException && !file.exists()) null else {
+            Log.w("airhand", "can't read ${file.name}: $e")
+            "" // Invalid data, not permission to re-enable the build-time relay.
+        }
     }
 
     fun write(file: File, text: String) {
+        try {
+            commit(file, text)
+        } catch (e: Exception) {
+            Log.w("airhand", "can't write ${file.name}: $e")
+        }
+    }
+
+    fun commit(file: File, text: String) {
         val af = AtomicFile(file)
+        val bytes = text.toByteArray(Charsets.UTF_8)
         val out = af.startWrite()
         try {
-            out.write(text.toByteArray(Charsets.UTF_8))
-            af.finishWrite(out)
+            out.write(bytes)
         } catch (e: Exception) {
             af.failWrite(out)
-            Log.w("airhand", "can't write ${file.name}: $e")
+            throw e
+        }
+        af.finishWrite(out)
+        // Some Android versions only log a failed rename in finishWrite.
+        if (!af.readFully().contentEquals(bytes)) throw IOException("save not committed")
+    }
+}
+
+/** Called under the owning store's lock. Retry serializes the latest state,
+ * never a snapshot from before an intervening revocation or deletion. */
+private class JsonCommit(private val write: (String) -> Unit) {
+    private val failed = MutableStateFlow(false)
+    val unsaved = failed.asStateFlow()
+
+    fun save(text: String) {
+        failed.value = try {
+            write(text)
+            false
+        } catch (e: Exception) {
+            Log.w("airhand", "Storage unavailable: ${e.javaClass.simpleName}")
+            true
         }
     }
 }
@@ -85,18 +116,20 @@ enum class WheelMode(val id: String) {
     }
 }
 
+/** 首页输入或粘贴控制码时的连接方式。 */
+enum class CodeMode(val id: String) {
+    CONTROL("control"), VIEW_ONLY("viewOnly"), EXTENSION("extension"), TERMINAL("terminal");
+
+    companion object {
+        fun of(id: String?) = entries.firstOrNull { it.id == id } ?: CONTROL
+    }
+}
+
 data class Settings(
-    /** 主服务器 host:port，共享本机始终用它。 */
-    val server: String = BuildConfig.DEFAULT_SERVER.trim(),
+    val relays: List<Relay> = Relay.seed(),
+    /** 最近选中的中转服务器。切换到局域网时保留。 */
+    val selectedServer: String = relays.firstOrNull()?.server.orEmpty(),
     val route: RoutePolicy = RoutePolicy.AUTO,
-    /** 服务器证书指纹，空字符串表示第一次连上时记下服务器的证书（[trustedFp]），之后只认它 */
-    val fingerprint: String = BuildConfig.DEFAULT_SERVER_FP,
-    /** 没有填指纹时，第一次连上服务器时记下的指纹（Rust 的 serverTrust 事件），和记下它时的服务器地址 */
-    val trustedServer: String = "",
-    val trustedFp: String = "",
-    val relays: List<Relay> = emptyList(),
-    /** 远程页选中的额外服务器；空表示主服务器。 */
-    val selectedServer: String = "",
     /** 告诉对方的本机名称，空字符串表示用系统里的设备名称 */
     val deviceName: String = "",
     /** Android 12 及以下的界面语言；Android 13 起由系统保存。 */
@@ -104,13 +137,14 @@ data class Settings(
     val fps: Int = Preset.DEFAULT.fps,
     val kbps: Int = Preset.DEFAULT.kbps,
     val maxShort: Int = Preset.DEFAULT.maxShort,
+    val autoResolution: Boolean = true,
     val adaptive: Boolean = true,
     val touchMode: TouchMode = TouchMode.AUTO,
     /** 连接后播放对方的声音 */
     val audio: Boolean = true,
     /** 看视频时让画面与声音对齐，关闭时优先操作延迟。 */
     val avSync: Boolean = false,
-    /** 视频编码格式：空字符串表示自动（双方都支持的压缩率最高的格式），否则是 `Codec.wire` */
+    /** 视频编码格式：空字符串表示自动（优先 RIV），否则是 `Codec.wire` */
     val codec: String = "",
     /** 电视上画面的缩放方式 */
     val tvScale: ScaleMode = ScaleMode.AUTO,
@@ -144,11 +178,10 @@ data class Settings(
     val touchScrollFling: Boolean = false,
     /** 已经看过的手势说明（trackpad / touch / tv） */
     val tipsSeen: Set<String> = emptySet(),
-    /**
-     * 本机的端到端加密身份：64 位十六进制的私钥（X25519，见 Rust 的 `airhand_link::secure::Identity`）。
-     * 做被控端和做控制端用同一个；配对过的电脑靠它认出本机。空字符串表示还没有（见 [SettingsStore.identity]）
-     */
-    val identity: String = "",
+    /** 控制端的端到端加密身份，不作被控端使用。 */
+    internal val controllerIdentity: String = "",
+    /** 被控端的身份和配对按地址独立。和列表一起原子写入，移除后不会留下可复用的密钥。 */
+    internal val hosts: Map<String, HostCredentials> = emptyMap(),
     /** 更新通道：正式版（默认）/ 预发布版（见 core/Update.kt） */
     val updateChannel: UpdateChannel = UpdateChannel.STABLE,
     /** 检查和下载更新用的 HTTPS 前缀；空串表示直连。 */
@@ -159,36 +192,37 @@ data class Settings(
     val terminalFont: Int = TERMINAL_FONT_DEFAULT,
     val terminalAutoKeyboard: Boolean = false,
     val terminalHaptics: Boolean = true,
-    /** 仅用于首页输入、粘贴控制码的连接偏好。保留旧版的三个 JSON 字段。 */
-    val preferTerminal: Boolean = false,
-    val preferViewOnly: Boolean = false,
-    val preferExtension: Boolean = false,
+    val codeMode: CodeMode = CodeMode.CONTROL,
     /** 共享本机时只允许观看，与作为控制端时的连接偏好无关。 */
     val hostViewOnly: Boolean = false,
+    /** 控制端选局域网和本机开放监听是两个独立的选择。 */
+    val lanControl: Boolean = false,
+    val lanEnabled: Boolean = false,
+    val lanPort: Int = Lan.DEFAULT_PORT,
 ) {
-    fun quality(effective: Codec = Codec.fromWire(codec) ?: Codec.H264) =
-        Quality(fps, kbps, maxShort, adaptive, effective)
+    val controllerServer get() = if (lanControl || relays.isEmpty()) Lan.SERVER else selectedRelay.server
+
+    fun quality(effective: Codec = Codec.fromWire(codec) ?: Codec.RIV) =
+        Quality(fps, kbps, maxShort, adaptive, effective, autoResolution = autoResolution)
 
     /** 只存用户设置，不把协商结果、自动回退或屏幕缩放写成偏好。 */
-    fun withQuality(q: Quality) = copy(fps = q.fps, kbps = q.kbps, maxShort = q.maxShort, adaptive = q.adaptive)
-
-    /** 为现在的服务器记下的指纹（换了服务器就不算） */
-    val learnedFp: String? get() = trustedFp.takeIf { it.isNotBlank() && trustedServer.trim() == server.trim() }
+    fun withQuality(q: Quality) = copy(
+        fps = q.fps, kbps = q.kbps, maxShort = q.maxShort, adaptive = q.adaptive, autoResolution = q.autoResolution,
+    )
 
     fun toJson(): JSONObject = JSONObject()
-        .put("server", server)
         .put("route", route.wire)
-        .put("fingerprint", fingerprint)
-        .put("trustedServer", trustedServer)
-        .put("trustedFp", trustedFp)
         .put("relays", JSONArray(relays.map { it.toJson() }))
         .put("selectedServer", selectedServer)
+        .put("lanControl", lanControl)
+        .put("lanEnabled", lanEnabled)
+        .put("lanPort", lanPort)
         .put("deviceName", deviceName)
         .put("language", language.tag.ifEmpty { null })
-        .put("preset", (Preset.match(quality()) ?: Preset.DEFAULT).id)
         .put("fps", fps)
         .put("bitrateKbps", kbps)
         .put("maxShort", maxShort)
+        .put("autoResolution", autoResolution)
         .put("adaptive", adaptive)
         .put("touchMode", touchMode.id)
         .put("audio", audio)
@@ -207,17 +241,19 @@ data class Settings(
         .put("touchScrollSpeed", touchScrollSpeed)
         .put("touchScrollFling", touchScrollFling)
         .put("tipsSeen", JSONArray(tipsSeen.toList()))
-        .put("identity", identity)
+        .put("controllerIdentity", controllerIdentity)
+        .put("hosts", JSONObject().apply {
+            for (relay in relays) hosts[relay.server]?.let { put(relay.server, it.toJson()) }
+            hosts[Lan.SERVER]?.let { put(Lan.SERVER, it.toJson()) }
+        })
         .put("updateChannel", updateChannel.id)
         .put("updateProxy", updateProxy)
         .put("checkUpdates", checkUpdates)
         .put("terminalFont", terminalFont)
         .put("terminalAutoKeyboard", terminalAutoKeyboard)
         .put("terminalHaptics", terminalHaptics)
-        .put("preferTerminal", preferTerminal)
-        .put("preferViewOnly", preferViewOnly)
+        .put("codeMode", codeMode.id)
         .put("hostViewOnly", hostViewOnly)
-        .put("preferExtension", preferExtension)
 
     companion object {
         const val WHEEL_SPEED_MIN = 5
@@ -235,24 +271,27 @@ data class Settings(
         const val TERMINAL_FONT_DEFAULT = 13
 
         fun parse(o: JSONObject): Settings {
-            val d = Settings()
-            val preset = Preset.of(o.optString("preset"))
+            val d = Settings(relays = emptyList())
             val tips = o.optJSONArray("tipsSeen")
-            val primary = o.optString("server", d.server).ifBlank { d.server }.trim()
-            val relays = Relay.parseList(o.optJSONArray("relays"), primary)
+            val relays = Relay.parseList(o.optJSONArray("relays"))
+            val selected = Relay.canonicalAddress(o.optString("selectedServer"))
+            val lanPort = (o.opt("lanPort") as? Int)?.takeIf { it in 1..65535 }
+            val identity = validIdentity(o.optString("controllerIdentity")).orEmpty()
+            val savedShort = o.optInt("maxShort", -1).takeIf(Quality::validShort)
             return Settings(
-                server = primary,
                 relays = relays,
-                selectedServer = relays.firstOrNull { it.server == o.optString("selectedServer") }?.server.orEmpty(),
+                selectedServer = relays.firstOrNull { it.server == selected }?.server ?: relays.firstOrNull()?.server.orEmpty(),
+                lanControl = o.opt("lanControl") == true,
+                lanEnabled = o.opt("lanEnabled") == true && lanPort != null,
+                lanPort = lanPort ?: Lan.DEFAULT_PORT,
                 route = RoutePolicy.of(o.optStringOrNull("route")),
-                fingerprint = o.optString("fingerprint", d.fingerprint),
-                trustedServer = o.optString("trustedServer", ""),
-                trustedFp = o.optString("trustedFp", ""),
                 deviceName = o.optString("deviceName", ""),
                 language = AppLanguage.of(o.optStringOrNull("language")),
-                fps = o.optInt("fps", preset.fps).takeIf { it in Quality.FPS } ?: preset.fps,
-                kbps = o.optInt("bitrateKbps", preset.kbps).takeIf { it in Quality.KBPS } ?: preset.kbps,
-                maxShort = o.optInt("maxShort", preset.maxShort).takeIf(Quality::validShort) ?: preset.maxShort,
+                fps = o.optInt("fps", d.fps).takeIf { it in Quality.FPS } ?: d.fps,
+                kbps = o.optInt("bitrateKbps", d.kbps).takeIf { it in Quality.KBPS } ?: d.kbps,
+                maxShort = savedShort ?: d.maxShort,
+                // 旧设置只有固定上限，不能把用户保存的原始分辨率 (0) 解释成自动。
+                autoResolution = o.optBoolean("autoResolution", savedShort == null),
                 adaptive = o.optBoolean("adaptive", d.adaptive),
                 touchMode = TouchMode.of(o.optStringOrNull("touchMode")),
                 audio = o.optBoolean("audio", d.audio),
@@ -271,7 +310,8 @@ data class Settings(
                 touchScrollSpeed = o.optInt("touchScrollSpeed", d.touchScrollSpeed).takeIf { it in TOUCH_SCROLL_MIN..TOUCH_SCROLL_MAX } ?: d.touchScrollSpeed,
                 touchScrollFling = o.optBoolean("touchScrollFling", d.touchScrollFling),
                 tipsSeen = if (tips == null) emptySet() else (0 until tips.length()).map { tips.getString(it) }.toSet(),
-                identity = o.optString("identity", ""),
+                controllerIdentity = identity,
+                hosts = HostCredentials.parse(o.optJSONObject("hosts"), relays, identity),
                 updateChannel = UpdateChannel.of(o.optStringOrNull("updateChannel")),
                 updateProxy = UpdateProxy.normalize(o.optString("updateProxy", "")).orEmpty(),
                 checkUpdates = o.optBoolean("checkUpdates", d.checkUpdates),
@@ -279,57 +319,66 @@ data class Settings(
                     .takeIf { it in TERMINAL_FONT_MIN..TERMINAL_FONT_MAX } ?: d.terminalFont,
                 terminalAutoKeyboard = o.optBoolean("terminalAutoKeyboard", d.terminalAutoKeyboard),
                 terminalHaptics = o.optBoolean("terminalHaptics", d.terminalHaptics),
-                preferTerminal = o.optBoolean("preferTerminal", d.preferTerminal),
-                preferViewOnly = o.optBoolean("preferViewOnly", d.preferViewOnly),
+                codeMode = CodeMode.of(o.optStringOrNull("codeMode")),
                 hostViewOnly = o.optBoolean("hostViewOnly", d.hostViewOnly),
-                preferExtension = o.optBoolean("preferExtension", d.preferExtension),
             )
         }
     }
 }
 
-class SettingsStore(context: Context) {
-    private val file = File(context.filesDir, "settings.json")
-    private val _flow = MutableStateFlow(load())
+class SettingsStore internal constructor(text: String?, private val systemName: String, write: (String) -> Unit) {
+    constructor(context: Context) : this(File(context.filesDir, "settings.json"), defaultDeviceName(context))
+    private constructor(file: File, name: String) : this(JsonFile.read(file), name, { JsonFile.commit(file, it) })
+
+    private val commit = JsonCommit(write)
+    val unsaved = commit.unsaved
+
+    @Synchronized
+    fun retrySave() {
+        if (unsaved.value) commit.save(value.toJson().toString())
+    }
+
+    private val _flow = MutableStateFlow(load(text))
     val flow: StateFlow<Settings> = _flow.asStateFlow()
     val value: Settings get() = _flow.value
 
-    private val systemName: String = defaultDeviceName(context)
-
-    private fun load(): Settings =
-        JsonFile.read(file)?.let { runCatching { Settings.parse(JSONObject(it)) }.getOrNull() } ?: Settings()
-
-    @Synchronized
-    fun update(f: (Settings) -> Settings) {
-        val next = f(_flow.value)
-        if (next == _flow.value) return
-        _flow.value = next
-        JsonFile.write(file, next.toJson().toString())
+    private fun load(text: String?): Settings {
+        if (text == null) return Settings()
+        // 文件损坏不代表用户同意在构建时预置的服务器上共享。
+        return runCatching { Settings.parse(JSONObject(text)) }.getOrElse { Settings(relays = emptyList()) }
     }
 
-    /** 第一次连上服务器时记下的证书指纹（Rust 的 serverTrust 事件）。 */
-    fun learnTrust(server: String, fp: String) {
-        update { it.withTrust(server, fp) }
+    @Synchronized
+    fun update(f: (Settings) -> Settings): Pair<Settings, Settings> {
+        val old = value
+        val next = f(old)
+        if (next != old) {
+            commit.save(next.toJson().toString())
+            _flow.value = next
+        }
+        return old to next
+    }
+
+    /** 控制和共享可能同时首次连接。后到的证书必须与先记下的一致，不能让两条连接各信一张。 */
+    fun learnTrust(server: String, fp: String): Boolean {
+        val learned = Relay.normalizeFp(fp)?.ifEmpty { null } ?: return false
+        val saved = update { it.withTrust(server, learned) }.second.relay(server) ?: return false
+        return saved.fingerprint.ifEmpty { saved.remembered } == learned
     }
 
     /** 告诉对方的本机名称 */
     fun deviceName(): String = value.deviceName.trim().ifEmpty { systemName }
 
-    /** 本机的端到端加密身份（传给 Rust 的 `identity`）。还没有就生成一个并保存：X25519 的私钥就是 32 个随机字节 */
+    /** 在启动各自的连接前先保存身份，避免快速停用后错过 identity 事件。 */
     @Synchronized
-    fun identity(): String {
-        value.identity.takeIf { it.length == 64 }?.let { return it }
-        val bytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
-        val hex = bytes.joinToString("") { "%02x".format(it) }
-        update { it.copy(identity = hex) }
-        return hex
+    fun controllerIdentity(): String {
+        value.controllerIdentity.takeIf { it.isNotEmpty() }?.let { return it }
+        val key = newIdentity()
+        update { it.copy(controllerIdentity = key) }
+        return key
     }
 
-    /** Rust 生成了身份（没有传给它时的 identity 事件）：还没有的话记下来 */
-    @Synchronized
-    fun learnIdentity(key: String) {
-        if (value.identity.length != 64 && key.length == 64) update { it.copy(identity = key) }
-    }
+    internal fun hostSettings(): Settings = update { it.withHostIdentities() }.second
 
     companion object {
         fun defaultDeviceName(context: Context): String {
@@ -346,13 +395,16 @@ class SettingsStore(context: Context) {
     }
 }
 
-/** 同一个控制码在不同中转服务器上是不同设备。只在本机存储用，协议里仍然传六位码。 */
-fun deviceKey(server: String, code: String) = "${server.trim().lowercase()}/$code"
+/** 中转用服务器和控制码；局域网独立按规范 IP:端口记住公钥。 */
+fun deviceKey(server: String, code: String) = if (server == Lan.SERVER) {
+    "${Lan.SERVER}/${Lan.address(code) ?: code}"
+} else "${Relay.canonicalAddress(server) ?: server.trim().lowercase()}/$code"
 
 /** 连接过的设备 */
 data class SavedDevice(
-    /** 6 位控制码 */
+    /** 中转的 6 位控制码或局域网的 IP:端口 */
     val code: String,
+    val server: String,
     /** 用户起的名字，null 表示用对方的设备名 */
     val alias: String? = null,
     val hostName: String = "",
@@ -368,7 +420,6 @@ data class SavedDevice(
     val autoPrivacy: Boolean = false,
     /** 新建远程控制会话时请求静音对方的默认输出。 */
     val autoHostMute: Boolean = false,
-    val server: String = "",
 ) {
     val id get() = deviceKey(server, code)
 
@@ -388,42 +439,48 @@ data class SavedDevice(
         .put("autoHostMute", autoHostMute)
 
     companion object {
-        fun parse(o: JSONObject) = SavedDevice(
-            code = o.getString("code"),
-            server = o.optString("server").trim(),
-            alias = o.optStringOrNull("alias"),
-            hostName = o.optString("hostName"),
-            hostOs = o.optString("hostOs"),
-            resume = o.optStringOrNull("resume"),
-            lastUsed = o.optLong("lastUsed"),
-            hostKey = o.optStringOrNull("hostKey"),
-            swapCtrlCommand = o.optBoolean("swapCtrlCommand"),
-            autoPrivacy = o.opt("autoPrivacy") == true,
-            autoHostMute = o.opt("autoHostMute") == true,
-        )
+        fun parse(o: JSONObject): SavedDevice {
+            val server = o.optString("server")
+            val lan = server == Lan.SERVER
+            val code = o.getString("code")
+            return SavedDevice(
+                code = if (lan) requireNotNull(Lan.address(code)) else code,
+                server = if (lan) Lan.SERVER else requireNotNull(Relay.canonicalAddress(server)),
+                alias = o.optStringOrNull("alias"),
+                hostName = o.optString("hostName"),
+                hostOs = o.optString("hostOs"),
+                resume = if (lan) null else o.optStringOrNull("resume"),
+                lastUsed = o.optLong("lastUsed"),
+                hostKey = o.optStringOrNull("hostKey"),
+                swapCtrlCommand = o.optBoolean("swapCtrlCommand"),
+                autoPrivacy = o.opt("autoPrivacy") == true,
+                autoHostMute = o.opt("autoHostMute") == true,
+            )
+        }
     }
 }
 
-class DeviceStore internal constructor(primary: String, text: String?, private val write: (String) -> Unit) {
-    constructor(context: Context, primary: String) : this(primary, File(context.filesDir, "devices.json"))
-    private constructor(primary: String, file: File) : this(primary, JsonFile.read(file), { JsonFile.write(file, it) })
+class DeviceStore internal constructor(text: String?, write: (String) -> Unit) {
+    constructor(context: Context) : this(File(context.filesDir, "devices.json"))
+    private constructor(file: File) : this(JsonFile.read(file), { JsonFile.commit(file, it) })
+
+    private val commit = JsonCommit(write)
+    val unsaved = commit.unsaved
+
+    @Synchronized
+    fun retrySave() {
+        if (unsaved.value) commit.save(JSONArray(_flow.value.map { it.toJson() }).toString())
+    }
 
     private val _flow = MutableStateFlow(load(text))
     val flow: StateFlow<List<SavedDevice>> = _flow.asStateFlow()
-
-    init {
-        // 更换主服务器前就固定旧设备的归属，不能把重连凭证发送给新服务器。
-        if (_flow.value.any { it.server.isEmpty() }) {
-            set(_flow.value.map { if (it.server.isEmpty()) it.copy(server = primary) else it })
-        }
-    }
 
     private fun load(text: String?): List<SavedDevice> {
         if (text == null) return emptyList()
         return runCatching {
             val a = JSONArray(text)
             (0 until a.length()).mapNotNull { runCatching { SavedDevice.parse(a.getJSONObject(it)) }.getOrNull() }
-        }.getOrDefault(emptyList()).sortedByDescending { it.lastUsed }
+        }.getOrDefault(emptyList()).sortedByDescending { it.lastUsed }.distinctBy { it.id }
     }
 
     @Synchronized
@@ -436,23 +493,28 @@ class DeviceStore internal constructor(primary: String, text: String?, private v
             count <= MAX
         }
         _flow.value = sorted
-        write(JSONArray(sorted.map { it.toJson() }).toString())
+        commit.save(JSONArray(sorted.map { it.toJson() }).toString())
     }
 
     fun get(id: String): SavedDevice? = _flow.value.firstOrNull { it.id == id }
 
     /** 连上了：记下（或者更新）这台设备。`hostKey` 是这次确认过的对方公钥（第一次连上、或者用户信任了新的身份） */
     @Synchronized
-    fun connected(server: String, code: String, hostName: String, hostOs: String, resume: String, hostKey: String?) {
-        val old = get(deviceKey(server, code))
-        val d = (old ?: SavedDevice(code, server = server)).copy(
+    fun connected(server: String, code: String, hostName: String, hostOs: String, resume: String?, hostKey: String?,
+                  active: () -> Boolean = { true }) {
+        // close() sets the connection's volatile cancellation flag before
+        // delete/clear takes this lock. A late grant must not recreate it.
+        if (!active()) return
+        val target = if (server == Lan.SERVER) Lan.address(code) ?: return else code
+        val old = get(deviceKey(server, target))
+        val d = (old ?: SavedDevice(target, server = server)).copy(
             hostName = hostName.ifBlank { old?.hostName ?: "" },
             hostOs = hostOs.ifBlank { old?.hostOs ?: "" },
-            resume = resume,
+            resume = if (server == Lan.SERVER) null else resume,
             lastUsed = System.currentTimeMillis(),
             hostKey = hostKey?.takeIf { it.isNotBlank() } ?: old?.hostKey,
         )
-        restore(d)
+        set(_flow.value.filter { it.id != d.id } + d)
     }
 
     @Synchronized
@@ -480,37 +542,15 @@ class DeviceStore internal constructor(primary: String, text: String?, private v
 
     /** 撤销删除 */
     @Synchronized
-    fun restore(d: SavedDevice) = set(_flow.value.filter { it.id != d.id } + d)
+    fun restore(d: SavedDevice) {
+        if (get(d.id) == null) set(_flow.value + d)
+    }
 
     @Synchronized
     fun clear() = set(emptyList())
 
     companion object {
         const val MAX = 50
-    }
-}
-
-/** 本机作为被控端时服务器分配的控制码和取回它用的密钥 */
-data class HostCode(val code: Int, val secret: String)
-
-class HostCodeStore(context: Context) {
-    private val file = File(context.filesDir, "host.json")
-
-    @Synchronized
-    fun load(): HostCode? = JsonFile.read(file)?.let {
-        runCatching {
-            val o = JSONObject(it)
-            HostCode(o.getInt("code"), o.getString("secret"))
-        }.getOrNull()
-    }
-
-    @Synchronized
-    fun save(c: HostCode?) {
-        if (c == null) {
-            AtomicFile(file).delete()
-        } else {
-            JsonFile.write(file, JSONObject().put("code", c.code).put("secret", c.secret).toString())
-        }
     }
 }
 
@@ -538,31 +578,5 @@ data class Pairing(val code: String, val locked: Boolean, val paired: List<Paire
                 },
             )
         }
-    }
-}
-
-/**
- * 配对状态（`pairing.json`）。共享的时候由 Rust 维护：每次变化发 `pairing` 事件，这里保存下来，下次开始共享时传回去。
- * 没在共享时才直接改它（忘掉配对过的、更换控制码时一起重来）
- */
-class PairingStore(context: Context) {
-    private val file = File(context.filesDir, "pairing.json")
-    private val _flow = MutableStateFlow(load())
-    val flow: StateFlow<Pairing?> = _flow.asStateFlow()
-    val value: Pairing? get() = _flow.value
-
-    private fun load(): Pairing? = JsonFile.read(file)?.let { runCatching { Pairing.parse(JSONObject(it)) }.getOrNull() }
-
-    /** `null`：全部重来（下次开始共享时生成新的配对码，配对过的都忘掉） */
-    @Synchronized
-    fun save(p: Pairing?) {
-        if (p == null) AtomicFile(file).delete() else JsonFile.write(file, p.toJson().toString())
-        _flow.value = p
-    }
-
-    /** 忘掉配对过的控制端（配对码不变） */
-    @Synchronized
-    fun forget() {
-        value?.let { save(it.copy(paired = emptyList())) }
     }
 }

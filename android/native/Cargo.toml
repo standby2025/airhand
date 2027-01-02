@@ -1,12 +1,12 @@
 [package]
 name = "airhand-android"
 description = "Airhand Android core: relay link, controller sessions and the host service, exposed to Kotlin through JNI"
-version = "0.5.8"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 publish = false
 
-# 独立的 Cargo 工作区（和 client/src-tauri、web/ 一样），通过路径依赖使用 crates/ 里的库。
+# 独立的 Cargo 工作区（和 desktop、web/ 一样），通过路径依赖使用 crates/ 里的库。
 # 由 Gradle 用 cargo-ndk 为各个 ABI 编译成 libairhand_android.so（见 ../app/build.gradle.kts）。
 [workspace]
 

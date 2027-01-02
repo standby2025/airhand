@@ -177,10 +177,10 @@ async fn write_frames(
                 }
             }
         }
-        let mut s = open_lane(paths.relay(), session_id, lane).await?;
+        let mut s = open_lane(paths.primary(), session_id, lane).await?;
         match write_frame(&mut s, sealed, Instant::now() + WRITE_TIMEOUT).await {
             Ok(()) => streams.add(seq, s),
-            Err(e) if paths.relay().close_reason().is_some() => return Err(e),
+            Err(e) if paths.primary().close_reason().is_some() => return Err(e),
             Err(e) => debug!(stream, seq, "a video frame couldn't be written: {e:#}"),
         }
     }
@@ -222,7 +222,7 @@ async fn write_audio(
             continue;
         };
         let direct = paths.media();
-        let conn = direct.as_ref().unwrap_or(paths.relay());
+        let conn = direct.as_ref().unwrap_or(paths.primary());
         let d = sealer.seal_datagram(session_id, datagram::AUDIO, &plain)?;
         match send_datagram(conn, Bytes::from(d), AUDIO_WAIT).await {
             Ok(()) => {}
@@ -243,10 +243,21 @@ mod tests {
     use airhand_proto::session::Codec;
     use tokio::time::Instant;
 
+    const TEST_FPS: u8 = 60;
+
+    /// 模拟实时采集，不把测试线程被抢占期间错过的帧突发地塞进 QUIC。
+    /// 发帧周期和每帧字节预算使用同一帧率（16 ms 实际是 62.5 fps）。
+    fn capture_ticks() -> tokio::time::Interval {
+        let mut tick = tokio::time::interval(Duration::from_secs(1) / u32::from(TEST_FPS));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick
+    }
+
     /// 一帧画面（带长度前缀的明文，写任务收的那种）
     fn video(seq: u32, key: bool, reference: Option<u32>, size: usize) -> Bytes {
         let h = VideoHeader {
             seq,
+            generation: 0,
             stream: 0,
             key,
             codec: Codec::H264,
@@ -421,7 +432,7 @@ mod tests {
         };
         // 60 fps，每帧 15 KB（十几个包），只有第一帧是关键帧
         let _source = crate::tasks::OwnedTask(tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(16));
+            let mut tick = capture_ticks();
             for seq in 1u32.. {
                 tick.tick().await;
                 let f = video(seq, seq == 1, (seq > 1).then(|| seq - 1), 15_000);
@@ -517,14 +528,14 @@ mod tests {
                 let flow = flow.clone();
                 crate::tasks::OwnedTask(tokio::spawn(async move {
                     let stop = AtomicBool::new(false);
-                    let mut tick = tokio::time::interval(Duration::from_millis(16));
+                    let mut tick = capture_ticks();
                     let mut prev = None;
                     loop {
                         tick.tick().await;
-                        if !flow.wait_window(60, &stop, Duration::ZERO) {
+                        if !flow.wait_window(TEST_FPS, &stop, Duration::ZERO) {
                             continue;
                         }
-                        let size = frame_bytes(flow.bitrate_kbps(), 60);
+                        let size = frame_bytes(flow.bitrate_kbps(), TEST_FPS);
                         let seq = flow.sent(size);
                         let f = video(seq, prev.is_none(), prev, size);
                         prev = Some(seq);

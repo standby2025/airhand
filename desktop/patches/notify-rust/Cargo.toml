@@ -1,0 +1,13 @@
+[package]
+name = "notify-rust"
+version = "4.19.1"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Airhand's Linux-only GPUI notification adapter, not a general notify-rust replacement"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow = "1"
+gio = "0.20"
+glib = "0.20"
+tokio = { version = "1", features = ["sync", "macros"] }

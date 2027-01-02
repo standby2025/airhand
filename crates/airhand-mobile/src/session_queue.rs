@@ -13,7 +13,10 @@ const RELIABLE_MESSAGES: usize = 256;
 const RELIABLE_BYTES: usize = 32 * 1024 * 1024;
 const AUDIO_MESSAGES: usize = 16;
 
-type Binding = Weak<Mutex<Screen>>;
+struct Binding {
+    screen: Weak<Mutex<Screen>>,
+    replay_left: u64,
+}
 
 enum Message {
     Bytes(Vec<u8>),
@@ -21,7 +24,8 @@ enum Message {
         term: u32,
         data: String,
         bytes: u32,
-        screen: Binding,
+        screen: Weak<Mutex<Screen>>,
+        historical: bool,
     },
 }
 
@@ -68,11 +72,13 @@ pub(crate) struct SessionQueue {
 
 impl SessionQueue {
     pub fn bind(&self, term: u32, screen: &Arc<Mutex<Screen>>) {
-        self.state
-            .lock()
-            .unwrap()
-            .screens
-            .insert(term, Arc::downgrade(screen));
+        self.state.lock().unwrap().screens.insert(
+            term,
+            Binding {
+                screen: Arc::downgrade(screen),
+                replay_left: 0,
+            },
+        );
     }
 
     pub fn unbind(&self, term: u32) {
@@ -88,18 +94,26 @@ impl SessionQueue {
         if s.closed {
             return Err(UiClosed);
         }
-        // Merge adjacent small writes, never across tabs, lifecycle events or ACK windows.
+        // Never merge replay with live data: replies to old terminal queries
+        // must not be sent again when the two arrive before the same poll.
         if message.len() <= RELIABLE_BYTES - s.bytes
             && let Message::Output {
-                term, data, bytes, ..
+                term,
+                data,
+                bytes,
+                historical,
+                screen,
             } = &message
             && let Some(Message::Output {
                 term: last,
                 data: buf,
                 bytes: n,
-                ..
+                historical: prior,
+                screen: previous,
             }) = s.reliable.back_mut()
             && last == term
+            && prior == historical
+            && previous.ptr_eq(screen)
             && n.saturating_add(*bytes) <= 32 * 1024
             && buf.len() + data.len() <= 64 * 1024
         {
@@ -114,10 +128,9 @@ impl SessionQueue {
                 queued_messages = s.reliable.len(),
                 "Android session consumer fell behind"
             );
-            s.end(SessionEvent::Closed {
-                reason: Problem::failed("the Android session queue exceeded its budget"),
-                retry: true,
-            });
+            s.end(SessionEvent::closed(Problem::failed(
+                "the Android session queue exceeded its budget",
+            )));
             drop(s);
             self.ready.notify_all();
             return Err(UiClosed);
@@ -148,13 +161,19 @@ impl SessionQueue {
                     data,
                     bytes,
                     screen,
+                    historical,
                 } => {
                     // On the blocking poller, outside the queue lock. No terminal
                     // contents get JSON-encoded or copied across JNI / C ABI.
                     let Some(screen) = screen.upgrade() else {
                         return Some(Vec::new());
                     };
-                    Some(screen.lock().unwrap().feed(term, &data, bytes))
+                    Some(
+                        screen
+                            .lock()
+                            .unwrap()
+                            .feed_output(term, &data, bytes, historical),
+                    )
                 }
             };
         }
@@ -195,9 +214,31 @@ impl SessionUi for SessionQueue {
     }
 
     fn event(&self, event: SessionEvent) -> Result<(), UiClosed> {
-        if let SessionEvent::TerminalOutput { term, .. } = &event {
-            let screen = self.state.lock().unwrap().screens.get(term).cloned();
-            if let Some(screen) = screen
+        if let SessionEvent::TerminalOpened {
+            term,
+            offset,
+            replay,
+            ..
+        } = &event
+            && let Some(binding) = self.state.lock().unwrap().screens.get_mut(term)
+        {
+            binding.replay_left = replay.saturating_sub(*offset);
+        }
+        if let SessionEvent::TerminalOutput { term, bytes, .. } = &event {
+            // The host splits at the replay high-water mark. Count wire bytes,
+            // not the length of the decoded (possibly lossy) UTF-8 string.
+            let target = self
+                .state
+                .lock()
+                .unwrap()
+                .screens
+                .get_mut(term)
+                .map(|binding| {
+                    let historical = binding.replay_left >= u64::from(*bytes);
+                    binding.replay_left = binding.replay_left.saturating_sub(u64::from(*bytes));
+                    (binding.screen.clone(), historical)
+                });
+            if let Some((screen, historical)) = target
                 && let SessionEvent::TerminalOutput { term, data, bytes } = event
             {
                 return self.enqueue(Message::Output {
@@ -205,6 +246,7 @@ impl SessionUi for SessionQueue {
                     data,
                     bytes,
                     screen,
+                    historical,
                 });
             }
         }
@@ -250,6 +292,7 @@ mod tests {
         for seq in 1..=MAX_WINDOW {
             let p = VideoHeader {
                 seq,
+                generation: 0,
                 stream: 0,
                 key: seq == 1,
                 codec: Codec::H264,
@@ -312,7 +355,10 @@ mod tests {
             let end: serde_json::Value =
                 serde_json::from_slice(&q.pop(Duration::ZERO).unwrap()).unwrap();
             assert_eq!(end["type"], "closed");
-            assert_eq!(end["retry"], true);
+            assert_eq!(
+                end["recovery"],
+                serde_json::json!({"action":"after","delayMs":1000,"failures":0})
+            );
             assert!(q.pop(Duration::ZERO).is_none());
         }
     }

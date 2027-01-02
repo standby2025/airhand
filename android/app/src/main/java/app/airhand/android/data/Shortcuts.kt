@@ -99,10 +99,7 @@ object ShortcutDefaults {
         else -> emptyList()
     }
 
-    /**
-     * 保存过的列表 + 后来新加的内置快捷键：内置的删不掉，保存的列表里没有的就是新版本加的，放在最后；
-     * 新版本去掉了的内置快捷键也不再显示。没保存过（[saved] 为 null）就是内置的
-     */
+    /** 按保存的顺序显示自定义和本系统的内置快捷键，缺失的内置项补在最后。 */
     fun merge(os: OsKind, saved: List<SavedShortcut>?): List<SavedShortcut> {
         val presets = forOs(os)
         if (saved == null) return presets.map(ShortcutPreset::saved)

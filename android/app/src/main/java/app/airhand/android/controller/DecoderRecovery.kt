@@ -8,18 +8,27 @@ internal class CodecSelection(private val local: List<Codec>) {
 
     fun rejected(codec: Codec) = codec in failed
 
-    fun available(host: List<Codec>) = Codec.PRIORITY.filter { it in local && it in host }
+    private val initialMask = local.fold(0) { bits, codec -> bits or codec.rivBit }
+    @Volatile var rivMask = initialMask
+        private set
+
+    fun rejectLayer(codec: Codec) {
+        rivMask = rivMask and codec.rivBit.inv()
+    }
+
+    fun available(host: List<Codec>) = Codec.ANDROID.filter { it in local && it in host }
 
     fun pick(host: List<Codec>, preferred: Codec?): Codec {
         val usable = available(host).filterNot { it in failed }
         if (preferred in failed) {
-            return Codec.PRIORITY.dropWhile { it != preferred }.firstOrNull { it in usable } ?: Codec.H264
+            return Codec.ANDROID.dropWhile { it != preferred }.firstOrNull { it in usable } ?: Codec.H264
         }
         return preferred?.takeIf { it in usable } ?: usable.firstOrNull() ?: Codec.H264
     }
 
     fun retry(codec: Codec) {
         failed -= codec
+        if (codec == Codec.RIV) rivMask = initialMask
     }
 
     fun reject(codec: Codec, host: List<Codec>): Codec {

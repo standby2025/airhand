@@ -464,6 +464,7 @@ impl Receiver {
                 }
             })
             .await
+            .map(|taken| taken.bytes)
     }
 }
 
@@ -567,6 +568,31 @@ mod tests {
                 InputEvent::ReleaseAll
             ]
         );
+    }
+
+    #[test]
+    fn view_ready_separates_input_for_different_owners_of_one_slot() {
+        use airhand_proto::session::DisplayStream;
+        let (tx, _rx) = channel();
+        let movement = |x| {
+            input(vec![InputEvent::MouseMove {
+                x,
+                y: 0.5,
+                stream: 0,
+            }])
+        };
+        tx.send(movement(0.25)).unwrap();
+        let owner = DisplayStream {
+            display: 1,
+            generation: 7,
+        };
+        tx.send(ControllerMsg::ViewReady(vec![owner])).unwrap();
+        tx.send(movement(0.75)).unwrap();
+        let queue = queued(&tx);
+        assert_eq!(queue.len(), 3);
+        assert_eq!(events(&queue[0]), events(&movement(0.25)));
+        assert!(matches!(&queue[1], ControllerMsg::ViewReady(shown) if shown == &[owner]));
+        assert_eq!(events(&queue[2]), events(&movement(0.75)));
     }
 
     #[test]
@@ -878,7 +904,10 @@ mod tests {
             }])
         };
         tx.send(key(true)).unwrap();
-        tx.send(ControllerMsg::SelectDisplay { index: 1 }).unwrap();
+        tx.send(ControllerMsg::View {
+            streams: vec![airhand_proto::session::StreamView::display(1)],
+        })
+        .unwrap();
         tx.send(key(false)).unwrap();
         for i in tx.0.mail.lock().items_mut() {
             i.meta.at = Instant::now() - INPUT_MAX_AGE - Duration::from_millis(1);
@@ -886,7 +915,7 @@ mod tests {
         assert!(is_release(&decode(&rx.recv().await.unwrap())));
         assert!(matches!(
             decode(&rx.recv().await.unwrap()),
-            ControllerMsg::SelectDisplay { index: 1 }
+            ControllerMsg::View { streams } if streams == [airhand_proto::session::StreamView::display(1)]
         ));
         // 之后的输入照常发
         tx.send(key(true)).unwrap();

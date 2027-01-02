@@ -1,11 +1,11 @@
-//! 被控端的单个远控会话：手机的 [`Platform`]（对应桌面版的 `client/src-tauri/src/host/session.rs`）。
+//! 被控端的单个远控会话：手机的 [`Platform`]（对应桌面版的 `desktop/host/src/runtime/session.rs`）。
 //!
 //! 协议层的事（Pong、失联检测、踢人时发 Bye、画质设置的校验）和桌面版一样在 [`airhand_link::host::serve`]。
-//! 让不让这个控制端进来和桌面版一样看配对（[`Shared`] 的 `Gate`）：配对过的直接连上，控制端确认了握手之后
+//! 让不让这个控制端进来和桌面版一样看对应中转的配对：配对过的直接连上，控制端确认了握手之后
 //! Kotlin 提醒手机前的人有人连上来了（[`Platform::confirmed`]）。
 //!
 //! 采集、编码、注入输入都在 Kotlin 那边：画面、声音由 [`Shared`] 的分发器交给会话，控制端的输入和剪贴板变成给 Kotlin 的事件，
-//! 显示器、编码器、权限这些变化经广播（[`Shared::broadcast`]）发给所有会话。
+//! 显示器、编码器、权限这些变化经广播发给所有会话。
 
 use std::sync::Arc;
 
@@ -23,26 +23,24 @@ use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
 use tracing::warn;
 
-use super::{Shared, audio, video};
+use super::{Shared, audio, registration::Session, video};
 use airhand_link::host::Incoming;
 
-pub async fn run(inc: Incoming, shared: Arc<Shared>) -> Result<()> {
-    let id = inc.session_id;
+pub(super) async fn run(inc: Incoming, local: Arc<Session>) -> Result<()> {
     let ip = inc.peer.ip;
-    let sh = shared.clone();
     serve(
         inc,
-        &*shared,
+        &*local.relay,
         video::QUEUE,
         audio::QUEUE,
         |admitted, action| {
-            shared.admitted(id, ip, admitted);
-            std::future::ready(device_action(&shared, action))
+            local.admitted(ip, admitted, None);
+            std::future::ready(device_action(&local, action))
         },
-        move |admitted, senders| {
+        |admitted, senders| {
             // 控制端确认了握手才在列表里显示它、提醒本机用户（Platform::confirmed）
             let view_only = admitted.mode == airhand_proto::handshake::SessionMode::ViewOnly;
-            let mut phone = Phone::new(sh, id, senders, view_only);
+            let mut phone = Phone::new(local.clone(), senders, view_only);
             phone.publish = Some((ip, admitted.clone()));
             phone
         },
@@ -51,13 +49,14 @@ pub async fn run(inc: Incoming, shared: Arc<Shared>) -> Result<()> {
 }
 
 /// 只提交 Android 无障碍服务已经声明可用的操作。手机不能直接重启、关机。
-fn device_action(shared: &Shared, action: DeviceAction) -> DeviceActionStatus {
+fn device_action(local: &Session, action: DeviceAction) -> DeviceActionStatus {
     use airhand_proto::session::Platform;
     let action = match action {
         DeviceAction::LockScreen => SystemAction::LockScreen,
         DeviceAction::PowerMenu => SystemAction::PowerMenu,
         DeviceAction::Restart | DeviceAction::Shutdown => return DeviceActionStatus::Unavailable,
     };
+    let shared = &local.relay.shared;
     let info = shared.info.lock().unwrap();
     if *shared.view_only.borrow()
         || info.platform != Platform::Android
@@ -68,7 +67,7 @@ fn device_action(shared: &Shared, action: DeviceAction) -> DeviceActionStatus {
     }
     drop(info);
     let event = json!({ "type": "input", "events": [InputEvent::System { action }] });
-    if shared.events.push(event.to_string()) {
+    if local.event(event) {
         DeviceActionStatus::Accepted
     } else {
         DeviceActionStatus::Failed
@@ -76,9 +75,9 @@ fn device_action(shared: &Shared, action: DeviceAction) -> DeviceActionStatus {
 }
 
 /// 手机上的一个会话
-pub(crate) struct Phone {
-    shared: Arc<Shared>,
-    id: u64,
+struct Phone {
+    local: Arc<Session>,
+    files: Option<airhand_link::files::Files>,
     view_only: bool,
     out: Outbox,
     video: mpsc::Sender<Bytes>,
@@ -90,14 +89,10 @@ pub(crate) struct Phone {
 }
 
 impl Phone {
-    pub(crate) fn new(shared: Arc<Shared>, id: u64, senders: Senders, view_only: bool) -> Self {
-        // 剪贴板里的文件（控制端也支持时）：手机分享给 Airhand 的文件公告给这个会话的控制端（见 crate::files）
-        if let Some(f) = &senders.files {
-            shared.files.lock().unwrap().insert(id, f.clone());
-        }
+    fn new(local: Arc<Session>, senders: Senders, view_only: bool) -> Self {
         Self {
-            shared,
-            id,
+            local,
+            files: senders.files,
             view_only,
             out: senders.out,
             // 手机只有一块屏幕：只有第 0 路画面
@@ -116,14 +111,12 @@ impl Phone {
 /// 会话随时可能在某个 await 处被取消（断网、更换控制码、停止共享）：清理工作放在 Drop 里
 impl Drop for Phone {
     fn drop(&mut self) {
-        self.shared.files.lock().unwrap().remove(&self.id);
-        self.shared.video.remove(self.id);
-        self.shared.audio.unsubscribe(self.id);
         // 观看者没有按下任何键，退出时也不能打断别的会话的手势。
         if !self.view_only {
-            self.shared
+            self.local
                 .event(json!({ "type": "input", "events": [InputEvent::ReleaseAll] }));
         }
+        self.local.finish();
     }
 }
 
@@ -164,22 +157,22 @@ impl Platform for Phone {
 
     fn acks(&self) -> Arc<dyn Acks> {
         Arc::new(VideoAcks {
-            shared: self.shared.clone(),
-            id: self.id,
+            shared: self.local.relay.shared.clone(),
+            id: self.local.id,
         })
     }
 
     /// 控制端确认了握手：这时才在列表里显示它（Kotlin 随之提醒本机用户）。会话这时已经开始了（看得到画面）
     fn confirmed(&mut self) {
         if let Some((ip, admitted)) = self.publish.take() {
-            self.shared.admitted(self.id, ip, &admitted);
+            self.local.admitted(ip, &admitted, self.files.take());
         }
     }
 
     async fn start(&mut self, start: Start) -> Result<()> {
-        let sh = &self.shared;
+        let sh = &self.local.relay.shared;
         // 先订阅再读现在的状态：之后的变化都会收到，之前的都在 Hello 里
-        self.broadcasts = Some(sh.broadcast.subscribe());
+        self.broadcasts = Some(self.local.relay.broadcast.subscribe());
         {
             let info = sh.info.lock().unwrap();
             self.out.send(&HostMsg::Hello(HostHello {
@@ -187,14 +180,13 @@ impl Platform for Phone {
                 os: info.os.clone(),
                 version: info.version.clone(),
                 displays: info.displays.clone(),
-                current_display: 0,
                 codecs: info.codecs.clone(),
                 platform: info.platform,
                 // 设备能力不随观看模式变化；实际权限由 ViewOnly 消息控制。
                 touch: info.touch,
                 actions: info.actions.clone(),
                 // 只有一块屏幕：一路画面
-                shown: vec![0],
+                shown: info.shown(),
                 streams: 1,
             }))?;
             // iOS 本来就只能看（系统不允许注入触摸），不是缺了什么权限
@@ -217,16 +209,23 @@ impl Platform for Phone {
                 })))?;
             }
         }
-        sh.video.set_settings(self.id, &self.video, start.settings);
-        if start.audio {
-            sh.audio
-                .subscribe(self.id, self.audio.clone(), self.out.clone());
-        }
+        anyhow::ensure!(
+            self.local.while_active(|sh| {
+                sh.video
+                    .set_settings(self.local.id, &self.video, start.settings);
+                if start.audio {
+                    sh.audio
+                        .subscribe(self.local.id, self.audio.clone(), self.out.clone());
+                }
+            }),
+            "relay no longer active"
+        );
         Ok(())
     }
 
     async fn request(&mut self, req: Request) -> Result<()> {
-        let sh = &self.shared;
+        let sh = &self.local.relay.shared;
+        let id = self.local.id;
         match req {
             Request::ViewOnly(on) => {
                 self.view_only = on;
@@ -237,19 +236,11 @@ impl Platform for Phone {
                         SessionMode::Desktop
                     };
                 } else {
-                    if let Some(c) = sh
-                        .controllers
-                        .lock()
-                        .unwrap()
-                        .iter_mut()
-                        .find(|c| c.id == self.id)
-                    {
-                        c.view_only = on;
-                    }
-                    sh.report_controllers();
+                    self.local.set_view_only(on);
                 }
                 if on {
-                    sh.event(json!({ "type": "input", "events": [InputEvent::ReleaseAll] }));
+                    self.local
+                        .event(json!({ "type": "input", "events": [InputEvent::ReleaseAll] }));
                 } else if !sh.info.lock().unwrap().input {
                     self.out
                         .send(&HostMsg::Notice(Some(Notice::MissingPermissions {
@@ -259,31 +250,46 @@ impl Platform for Phone {
                 }
             }
             // 晚到太久的输入已经换成了"释放所有按键"
-            Request::Input(events) => sh.event(json!({ "type": "input", "events": events })),
-            Request::Settings(s) => sh.video.set_settings(self.id, &self.video, s),
-            Request::Keyframe(Some((0, after))) => sh.video.request_keyframe(self.id, Some(after)),
-            Request::Keyframe(None) => sh.video.request_keyframe(self.id, None),
+            Request::Input(events) => {
+                self.local
+                    .event(json!({ "type": "input", "events": events }));
+            }
+            Request::Settings(s) => {
+                self.local
+                    .while_active(|sh| sh.video.set_settings(id, &self.video, s));
+            }
+            Request::Keyframe(Some((0, after))) => sh.video.request_keyframe(id, Some(after)),
+            Request::Keyframe(None) => sh.video.request_keyframe(id, None),
             // 手机只有一块屏幕、一路画面
             Request::Keyframe(Some(_))
             | Request::View(_)
+            | Request::ViewReady(_)
             | Request::Application(_)
             | Request::ResizeApplication { .. } => {}
-            Request::Clipboard(text) => sh.event(json!({ "type": "clipboard", "text": text })),
+            Request::Clipboard(text) => {
+                self.local
+                    .event(json!({ "type": "clipboard", "text": text }));
+            }
             // 控制端复制了文件：交给 Kotlin 放进手机的剪贴板（content URI，别的应用读的时候才取，见 crate::files）
             Request::ClipboardFiles(offer) => {
                 let key = crate::files::register(offer.clone());
-                sh.events.push(crate::files::event(key, &offer));
+                if !self
+                    .local
+                    .event(json!({ "type": "clipboardFiles", "key": key, "items": offer.items() }))
+                {
+                    offer.ready();
+                }
             }
             Request::Audio(true) => {
-                sh.audio
-                    .subscribe(self.id, self.audio.clone(), self.out.clone())
+                self.local.while_active(|sh| {
+                    sh.audio.subscribe(id, self.audio.clone(), self.out.clone())
+                });
             }
-            Request::Audio(false) => sh.audio.unsubscribe(self.id),
+            Request::Audio(false) => sh.audio.unsubscribe(id),
             // 手机不接控制端的麦克风：没有 Platform::mic，也不发 HostMsg::Mic，控制端不会显示麦克风
             Request::Mic(_) | Request::Camera(_) | Request::CameraFrame { .. } => {}
-            // 手机被控端没有防窥模式和扩展屏：不发状态，控制端不会显示开关
+            // 手机被控端不提供防窥模式、独立扩展屏或虚拟显示器设置。
             Request::Privacy(_)
-            | Request::Extend(_)
             | Request::OrientExtension(_)
             | Request::PositionExtension(_)
             | Request::VirtualDisplay(_)
@@ -308,29 +314,31 @@ impl Platform for Phone {
             Ok(msg) => {
                 let lane = msg.lane();
                 // 手机的广播中只有剪贴板走大块通道。
-                if self.view_only && lane == SessionLane::Bulk {
+                if (self.view_only || *self.local.relay.shared.view_only.borrow())
+                    && lane == SessionLane::Bulk
+                {
                     return Ok(None);
                 }
                 match self.out.send_encoded(msg) {
                     Ok(()) => {}
                     // 剪贴板：网络慢、前面排满了就丢掉这一次
                     Err(SendError::Full) if lane == SessionLane::Bulk => {
-                        warn!(session_id = self.id, "dropped a clipboard update");
+                        warn!(session_id = self.local.id, "dropped a clipboard update");
                     }
                     Err(e) => return Err(e.into()),
                 }
             }
             Err(broadcast::error::RecvError::Lagged(n)) => {
-                warn!(session_id = self.id, n, "missed broadcast messages");
+                warn!(session_id = self.local.id, n, "missed broadcast messages");
             }
-            // 发送端在 Shared 里，会话拿着 Shared：不会发生
+            // 会话持有中转的广播发送端。
             Err(broadcast::error::RecvError::Closed) => bail!("the broadcast channel closed"),
         }
         Ok(None)
     }
 
     fn video_stalled(&self) -> bool {
-        self.shared.video.ack_stalled(self.id)
+        self.local.relay.shared.video.ack_stalled(self.local.id)
     }
 
     /// 清理在 Drop 里（会话被取消时也要做）
@@ -340,27 +348,22 @@ impl Platform for Phone {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{Host, HostConfig};
+    use crate::host::{Host, tests::test_session};
     use airhand_link::host::queue;
     use std::time::Duration;
 
     #[test]
     fn phone_actions_require_input_permission_and_platform_support() {
-        let cfg: HostConfig = serde_json::from_value(json!({
-            "server": "127.0.0.1:1", "version": "test", "displays": [], "codecs": [],
-            "input": false, "actions": ["lockScreen"]
-        }))
-        .unwrap();
-        let host = Host::start(cfg).unwrap();
+        let (host, local) = test_session();
         let sh = &host.shared;
         assert_eq!(
-            device_action(sh, DeviceAction::LockScreen),
+            device_action(&local, DeviceAction::LockScreen),
             DeviceActionStatus::Unavailable
         );
         sh.info.lock().unwrap().input = true;
         host.call(r#"{"op":"viewOnly","on":true}"#).unwrap();
         assert_eq!(
-            device_action(sh, DeviceAction::LockScreen),
+            device_action(&local, DeviceAction::LockScreen),
             DeviceActionStatus::Unavailable
         );
         host.call(r#"{"op":"viewOnly","on":false}"#).unwrap();
@@ -369,15 +372,18 @@ mod tests {
             DeviceAction::Shutdown,
             DeviceAction::PowerMenu,
         ] {
-            assert_eq!(device_action(sh, action), DeviceActionStatus::Unavailable);
+            assert_eq!(
+                device_action(&local, action),
+                DeviceActionStatus::Unavailable
+            );
         }
         assert_eq!(
-            device_action(sh, DeviceAction::LockScreen),
+            device_action(&local, DeviceAction::LockScreen),
             DeviceActionStatus::Accepted
         );
         sh.info.lock().unwrap().platform = airhand_proto::session::Platform::Ios;
         assert_eq!(
-            device_action(sh, DeviceAction::LockScreen),
+            device_action(&local, DeviceAction::LockScreen),
             DeviceActionStatus::Unavailable
         );
         let input: Vec<_> = std::iter::from_fn(|| host.poll_event(Duration::ZERO))
@@ -386,19 +392,15 @@ mod tests {
             .collect();
         assert_eq!(
             input,
-            [json!({"type": "input", "events": [{"type":"system", "action":"lockScreen"}]})]
+            [
+                json!({"type": "input", "server":"home:1", "token":"home", "session":local.id.to_string(), "events": [{"type":"system", "action":"lockScreen"}]})
+            ]
         );
     }
 
     #[tokio::test]
     async fn cancellation_releases_subscriptions() {
-        let cfg: HostConfig = serde_json::from_value(json!({
-            "server": "127.0.0.1:1", "fingerprint": "", "name": "test", "os": "test",
-            "version": "test", "reclaim": null, "displays": [], "codecs": ["h264"],
-            "input": false
-        }))
-        .unwrap();
-        let host = Host::start(cfg).unwrap();
+        let (host, local) = test_session();
         let sh = host.shared.clone();
         let (video_tx, _video_rx) = mpsc::channel(video::QUEUE);
         let (audio_tx, _audio_rx) = mpsc::channel(audio::QUEUE);
@@ -406,8 +408,7 @@ mod tests {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let mut phone = Phone::new(
-                sh.clone(),
-                7,
+                local,
                 Senders {
                     out,
                     video: vec![video_tx],
@@ -463,19 +464,13 @@ mod tests {
     /// 仅观看也要正常通知本机用户，但不转发剪贴板，退出时也不释放其他控制端的输入。
     #[tokio::test]
     async fn confirmed_viewers_are_listed_without_clipboard_or_input() {
-        let cfg: HostConfig = serde_json::from_value(json!({
-            "server": "127.0.0.1:1", "fingerprint": "", "name": "test", "os": "test",
-            "version": "test", "reclaim": null, "displays": [], "codecs": ["h264"],
-            "input": false
-        }))
-        .unwrap();
-        let host = Host::start(cfg).unwrap();
+        let (host, local) = test_session();
+        let id = local.id.to_string();
         let (video_tx, _video_rx) = mpsc::channel(video::QUEUE);
         let (audio_tx, _audio_rx) = mpsc::channel(audio::QUEUE);
         let (out, _control, mut bulk) = queue::channel();
         let mut phone = Phone::new(
-            host.shared.clone(),
-            9,
+            local,
             Senders {
                 out,
                 video: vec![video_tx],
@@ -497,7 +492,6 @@ mod tests {
                 view: Vec::new(),
                 privacy: false,
                 mode: airhand_proto::handshake::SessionMode::ViewOnly,
-                extension_position: None,
             },
         ));
         let lists = |host: &Host| -> Vec<serde_json::Value> {
@@ -511,7 +505,7 @@ mod tests {
         let got = lists(&host);
         assert_eq!(
             got[0]["list"],
-            json!([{ "id": "9", "key": "00".repeat(32), "name": "PC", "ip": "10.0.0.2", "safety": "482-913", "justPaired": true, "viewOnly": true }])
+            json!([{ "id": id, "key": "00".repeat(32), "name": "PC", "ip": "10.0.0.2", "safety": "482-913", "justPaired": true, "viewOnly": true }])
         );
         // 只发布一次
         phone.confirmed();

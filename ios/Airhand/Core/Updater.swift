@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import UIKit
 
-// 检查更新（iOS）：从 GitHub Releases 查新版本，规则和桌面版（client/src-tauri/src/update/）、Android（core/Update.kt）一样：
+// 检查更新（iOS）：从 GitHub Releases 查新版本，规则和桌面版（desktop/updater/src/runtime.rs）、Android（core/Update.kt）一样：
 //
 // * 更新源：构建时的 AIRHAND_UPDATE_REPO（Info.plist 的 AirhandUpdateRepo）。发布流程设成仓库自己；
 //   自己构建、没有设置的不检查更新（发布的 IPA 里编译进去的是发布者的中转服务器）；

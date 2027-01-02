@@ -1,0 +1,39 @@
+name: Shared Rust and relay checks
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "server/**"
+      - "web/ui/tests/protocol-contract.ts"
+      - ".cargo/**"
+      - ".github/workflows/core.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Test the root workspace
+        env:
+          AIRHAND_RELAY_DATA_DIR: ${{ runner.temp }}/airhand-relay
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked -p airhand-link --example check_release_relay
+      - name: Test one mobile broadcast across two independent relays
+        run: |
+          cargo build --locked -p airhand-server
+          cargo test --locked -p airhand-mobile --test multi_relay -- --ignored --exact e2e_two_relays_remain_independent
+      # Run separately so other workspace members cannot enable the client feature.
+      - name: Test the relay-only link
+        run: cargo test --locked -p airhand-link --no-default-features

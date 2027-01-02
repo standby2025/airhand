@@ -9,6 +9,7 @@
     <string name="clear">清除</string>
     <string name="back">返回</string>
     <string name="retry">立即重试</string>
+    <string name="storage_unsaved">更改未保存，重启可能恢复已删除的设备或授权。请检查存储空间，正在自动重试。</string>
     <string name="undo">撤销</string>
     <string name="copy">复制</string>
     <string name="copied">已复制</string>
@@ -48,6 +49,46 @@
     <string name="server_connecting">正在连接服务器…</string>
     <string name="server_connected">已连接到服务器</string>
 
+    <!-- 局域网直连 -->
+    <string name="lan_via_code">控制码</string>
+    <string name="lan_direct">局域网直连</string>
+    <string name="lan_connect_hint">两台设备在同一局域网时，输入对方的 IP 地址即可（默认端口 4434），无需外网或中转服务器。</string>
+    <string name="lan_address">IP 地址和端口</string>
+    <string name="lan_invalid_address">请输入私有 IPv4 或 IPv6 ULA 地址和 UDP 端口，例如 192.168.1.2:4434 或 [fd00::1]:4434。</string>
+    <string name="lan_copy_address">复制地址</string>
+    <string name="lan_paste_address">粘贴地址</string>
+    <string name="lan_delete_text">断开与“%1$s”的所有会话并删除已记住的局域网设备身份？下次连接时需要重新输入地址。</string>
+    <string name="lan_scan">扫码连接</string>
+    <string name="lan_scan_prompt">请扫描对方 Airhand 显示的局域网二维码</string>
+    <string name="lan_invalid_qr">这不是有效的 Airhand 局域网二维码，请扫描对方显示的二维码。</string>
+    <string name="lan_camera_denied">无法使用相机。请在系统设置中允许相机权限，或手动输入地址。</string>
+    <string name="lan_qr">二维码</string>
+    <string name="lan_qr_hint">在对方的 Airhand 中选择“局域网直连 → 扫码连接”。二维码只包含地址，首次连接仍需单独输入配对码。</string>
+    <string name="lan_sharing_hint">允许同一局域网内的设备输入 IP 地址或扫码直连，无需中转服务器。</string>
+    <string name="lan_only">将仅在局域网内共享。</string>
+    <plurals name="lan_and_relays">
+        <item quantity="other">将同时在局域网和 %1$d 台中转服务器上共享。</item>
+    </plurals>
+    <string name="lan_enable">开启局域网共享？</string>
+    <string name="lan_enable_hint">开始共享后，同一局域网内的设备可以直连本机。之前在局域网中配对过的设备无需再输入配对码。</string>
+    <string name="lan_enable_live">屏幕正在共享，开启后已在局域网中配对的设备可以立即重新连接，Android 不会再次请求录屏授权。</string>
+    <string name="lan_disable">关闭局域网共享？</string>
+    <string name="lan_disable_hint">下次共享时不再接受局域网直连，已有的局域网配对记录会保留。</string>
+    <string name="lan_disable_live">将断开局域网直连的设备并保留配对记录。中转共享不受影响；如果没有启用中转共享，录屏也会停止。</string>
+    <string name="lan_starting">正在开启局域网监听…</string>
+    <string name="lan_no_address">暂无可用的局域网地址，请检查无线网络或网线连接及 UDP 端口。</string>
+    <string name="lan_address_hint">请在对方设备上输入下方地址，或让对方扫描对应的二维码。</string>
+    <string name="lan_port">局域网 UDP 端口</string>
+    <string name="lan_port_value">UDP 端口：%1$d</string>
+    <string name="lan_port_invalid">请输入 1 到 65535 之间的端口号。</string>
+    <string name="lan_port_hint">默认端口为 4434，对方连接时需使用相同的端口。</string>
+    <string name="lan_port_live">更改端口会断开当前局域网直连的设备，对方需使用新地址重新连接。</string>
+    <string name="lan_pairing_hint">请只把配对码告诉信任的人。已在局域网中配对的设备下次直连无需再输入。</string>
+    <string name="lan_new_pairing_hint">更换局域网配对码并重新允许配对？已配对的设备不受影响。</string>
+    <string name="lan_forget_hint">局域网设备下次直连时要重新输入配对码。当前连接不会断开。</string>
+    <string name="lan_kick">断开局域网直连的设备</string>
+    <string name="lan_kick_hint">断开所有通过局域网直连的设备？已配对的设备可以重新连接，若不希望它们再连，请忘掉已配对的设备。</string>
+
     <!-- 远程页 -->
     <string name="connect_title">连接到设备</string>
     <string name="connect_hint">6 位控制码 · 输满自动连接</string>
@@ -58,14 +99,14 @@
     <string name="quality_custom">自定义</string>
     <string name="quality_presets">画质预设</string>
     <string name="quality_auto">自动</string>
-    <string name="quality_native">原画</string>
+    <string name="quality_native">原始</string>
     <string name="quality_short">短边上限（像素）</string>
-    <string name="quality_short_hint">0 表示原画，也可输入 64–65535。保持原比例，不超过对方屏幕的实际分辨率。</string>
+    <string name="quality_short_hint">自动按显示区域调整，不超过画质上限。原始（0）不限分辨率，也可输入固定短边上限 64–65535。</string>
     <string name="quality_fps_hint">1–120 fps。画面静止时实际帧率会降低。</string>
     <string name="quality_bitrate_hint">0.1–100 Mbps，最多保留三位小数。</string>
     <string name="quality_adaptive">自适应码率</string>
     <string name="quality_adaptive_hint">网络拥塞时降低码率，恢复后逐步升至设定上限。</string>
-    <string name="quality_codec_hint">自动优先使用 AV1，其次是 HEVC、H.264。灰色表示不支持。</string>
+    <string name="quality_codec_hint">自动优先使用 RIV，其次是 AV1、HEVC、H.264。灰色表示不支持。</string>
     <string name="quality_live_hint">当前请求 %1$s。修改会记为默认画质，自动回退不改变你的偏好。</string>
     <string name="decoder_fallback">%1$s 解码失败，本次连接已切换到 %2$s。</string>
     <string name="decoder_failed">%1$s 解码失败，请尝试在「画质」里降低分辨率。</string>
@@ -82,7 +123,7 @@
     <string name="device_auto_host_mute">连接时自动静音被控端</string>
     <string name="copy_code">复制控制码</string>
     <string name="device_delete_title">删除设备？</string>
-    <string name="device_delete_text">从“我的设备”里删除“%1$s”。之后需要重新输入控制码才能连接。</string>
+    <string name="device_delete_text">断开与“%1$s”的所有会话并从“我的设备”里删除？之后需要重新输入控制码才能连接。</string>
     <string name="device_deleted">已删除</string>
     <string name="action_restart">重启</string>
     <string name="action_shutdown">关机</string>
@@ -93,50 +134,63 @@
     <string name="device_action_received">“%1$s”已收到%2$s请求</string>
     <string name="device_action_unavailable">对方设备不支持此操作，或尚未开启远程操作权限。</string>
     <string name="device_action_failed">对方系统未能执行此操作，请检查权限和设备状态。</string>
-    <string name="device_action_unknown">未收到操作确认。请检查对方设备的状态和 Airhand 版本，不会自动重试。</string>
+    <string name="device_action_unknown">未收到操作确认。请检查对方设备的状态，不会自动重试。</string>
 
     <!-- 共享本机 -->
     <string name="share_title">共享本机</string>
     <string name="share_intro_title">请他人远程协助</string>
-    <string name="share_intro_body">对方在 Airhand 输入控制码即可查看屏幕，首次连接还需配对码。请只把这两个码告诉信任的人。</string>
+    <string name="share_intro_body">每次共享只需在 Android 中确认一次录屏。局域网和各中转服务器的配对码相互独立，请只把配对码告诉信任的人。</string>
     <string name="share_control_active">远程操作已开启，对方可以操作这台手机。</string>
     <string name="share_start">开始共享屏幕</string>
     <string name="share_cancelled">已取消，没有开始共享</string>
+    <string name="share_servers">共享方式</string>
+    <string name="share_enable_hint">请先在下方开启局域网直连或中转服务器，再点“开始共享屏幕”。</string>
+    <plurals name="share_targets">
+        <item quantity="other">将在 %1$d 台服务器上开始共享。</item>
+    </plurals>
+    <string name="share_disabled">未开启共享</string>
+    <string name="share_enabled">下次开始共享时使用</string>
+    <string name="share_registering">正在获取控制码…</string>
+    <string name="share_enable_title">通过这台服务器共享本机？</string>
+    <string name="share_enable_text">开始共享后，对方也能通过这台服务器连接本机。在此配对过的设备无需再输入配对码。</string>
+    <string name="share_enable_live">屏幕正在共享。开启后将立即增加一个连接本机的入口，Android 不会再次请求录屏授权。在此配对过的设备现在就能重新连接。</string>
+    <string name="share_disable">关闭共享</string>
+    <string name="share_disable_title">关闭这台服务器上的共享？</string>
+    <string name="share_disable_text">下次共享时不再使用这台服务器。已有的控制码、配对码和配对记录会保留。</string>
+    <string name="share_disable_live">只断开通过这台服务器连接的设备。若没有开启局域网直连或其他中转服务器，录屏也会停止。</string>
+    <string name="share_send_text">要发送这台服务器的地址和控制码吗？请只发给信任的人。</string>
+    <string name="share_send_both_text">要发送这台服务器的地址、控制码和配对码吗？收到的人都可以连接本机，请只发给信任的人。</string>
     <string name="share_your_code">本机控制码</string>
     <string name="share_ready">等待对方连接</string>
-    <string name="share_code_message">用 Airhand 连接我的手机，控制码：%1$s</string>
-    <string name="share_codes_message">用 Airhand 连接我的手机，控制码：%1$s，配对码（只在第一次连接时要）：%2$s</string>
+    <string name="share_code_message">Airhand 控制码：%1$s\n服务器：%2$s</string>
+    <string name="share_codes_message">Airhand 控制码：%1$s\n配对码（首次连接时使用）：%2$s\n服务器：%3$s</string>
     <string name="share_pairing">配对码</string>
     <string name="share_pairing_desc">第一次连接本机的设备还要输入这个配对码，配对之后只用控制码就能连</string>
     <string name="share_pairing_locked">有人多次输错配对码，配对已暂停。换一个配对码就恢复</string>
     <string name="share_pairing_new">换一个配对码</string>
+    <string name="share_pairing_new_text">更换这台服务器上的配对码并重新允许配对？已配对的设备不受影响。</string>
     <plurals name="share_forget_paired">
         <item quantity="other">忘掉已配对的 %1$d 台设备</item>
     </plurals>
     <string name="share_forget_paired_title">忘掉已配对的设备？</string>
-    <string name="share_forget_paired_text">它们下次连接时要重新输入配对码。正连着的设备不会被断开。</string>
+    <string name="share_forget_paired_text">在这台服务器上配对过的设备下次连接时要重新输入配对码。正连着的设备不会被断开。</string>
     <string name="forget">忘掉</string>
     <string name="connections_channel">连接提醒</string>
     <string name="connected_title">%1$s 连上了本机</string>
     <string name="connected_paired_title">%1$s 刚刚配对并连上了本机</string>
     <string name="connected_can_control">对方能看到并操作这台手机。</string>
     <string name="connected_can_view">对方能看到这台手机的屏幕。</string>
-    <string name="connected_text">%1$s来自 %2$s。安全码 %3$s：中间没有人的话，对方显示的是同一个。</string>
-    <string name="settings_paired">配对过的设备</string>
-    <string name="settings_paired_none">还没有（第一次连接本机的设备要输入配对码）</string>
-    <plurals name="settings_paired_count">
-        <item quantity="other">%1$d 台设备只用控制码就能连本机 · 点一下忘掉它们</item>
-    </plurals>
     <string name="share_viewers">正在查看本机</string>
     <string name="share_no_viewers">还没有人连接</string>
-    <string name="share_kick_all">全部断开</string>
-    <string name="share_kick_text">断开所有正在查看 / 操作本机的设备？配对过的设备之后仍可以重新连接；不想让它们再连，请忘掉已配对的设备或更换控制码。</string>
+    <string name="share_kick_all">断开所有观看设备</string>
+    <string name="share_kick_relay">断开这台服务器上的观看设备</string>
+    <string name="share_kick_text">断开所有通过这台服务器查看或操作本机的设备？配对过的设备之后仍可以重新连接；不想让它们再连，请忘掉已配对的设备或更换控制码。</string>
     <string name="share_new_code">更换控制码</string>
     <string name="share_new_code_button">更换控制码</string>
     <string name="share_new_code_title">更换控制码？</string>
-    <string name="share_new_code_text">旧的控制码立即失效，正在连接的设备会被断开，之前保存了本机的设备也连不上了。配对码也会换一个，配对过的设备全部忘掉。</string>
-    <string name="share_stop">停止共享</string>
-    <string name="share_stop_title">停止共享？</string>
+    <string name="share_new_code_text">仅影响这台服务器：旧控制码立即失效，正在连接的设备会被断开，配对码也会更换，已配对的设备全部忘掉。</string>
+    <string name="share_stop">停止全部共享</string>
+    <string name="share_stop_title">停止全部屏幕共享？</string>
     <plurals name="share_stop_text">
         <item quantity="other">有 %1$d 台设备正在查看本机，停止共享会断开它们。</item>
     </plurals>
@@ -148,7 +202,7 @@
     <string name="perm_audio">共享声音</string>
     <string name="perm_audio_desc">把手机正在播放的声音传给对方（不会录麦克风）</string>
     <string name="perm_notifications">通知</string>
-    <string name="perm_notifications_desc">共享时在通知栏显示控制码和“停止共享”，有设备连上来时提醒你</string>
+    <string name="perm_notifications_desc">通知栏显示共享状态和“停止全部共享”按钮，有设备连上来时提醒你。</string>
     <string name="session_safety">安全码 %1$s</string>
     <string name="pairing_title">输入配对码</string>
     <string name="pairing_label">配对码</string>
@@ -180,8 +234,7 @@
     <plurals name="notification_viewers">
         <item quantity="other">%1$d 台设备正在查看本机</item>
     </plurals>
-    <string name="notification_code">控制码 %1$s</string>
-    <string name="notification_connecting">正在连接服务器…</string>
+    <string name="notification_connecting">正在准备接收连接…</string>
 
     <!-- 设置 -->
     <string name="cat_video">视频与画面</string>
@@ -192,29 +245,35 @@
     <string name="menu_gaming">游戏</string>
     <string name="on_screen_keys_game_note">控制电脑时，在菜单 → 游戏里设置手柄和屏幕按键。每台电脑分别记住布局。</string>
     <string name="settings_server">服务器</string>
-    <string name="server_primary">主服务器</string>
+    <string name="server_empty">尚未添加中转服务器。添加后可使用控制码连接，也可以直接使用局域网直连。</string>
+    <string name="server_choose">选择服务器</string>
+    <string name="server_limit">最多可添加 %1$d 台服务器。</string>
     <string name="server_add">添加服务器</string>
     <string name="server_edit">编辑服务器</string>
     <string name="server_name">备注名（可选）</string>
     <string name="server_duplicate">已添加这个服务器地址</string>
-    <string name="server_multi_hint">在“远程”页切换服务器和设备列表，不影响已打开的会话。“共享本机”只使用主服务器。</string>
-    <string name="server_in_use">请先断开此服务器上的会话或停止共享，再修改连接设置或移除服务器。</string>
+    <string name="server_multi_hint">在“远程”页切换服务器，不影响已有会话。各服务器的共享开关相互独立，添加时默认关闭。点按服务器可以编辑。</string>
+    <string name="server_in_use">要修改地址、证书或移除服务器，请先关闭这台服务器上的共享，并断开通过它建立的远程会话。</string>
     <string name="server_remove">移除服务器</string>
-    <string name="server_remove_text">移除 %1$s 和它的证书记录？重新添加同一地址后，已保存的设备会再次显示。</string>
+    <string name="server_remove_text">移除 %1$s 并删除它的证书记录、本机控制码、配对码和配对记录？重新添加同一地址后，已保存的远程设备会再次显示。</string>
     <string name="server_forget">忘掉已记住的证书</string>
+    <string name="server_replace_warning">更换地址将删除这台服务器上的本机控制码、配对码和配对记录。新地址默认关闭共享。已保存的远程设备仍属于原地址。</string>
+    <string name="server_forget_warning">忘掉证书将删除这台服务器上的本机控制码、配对码和配对记录。请先核实服务器的新证书。</string>
     <string name="server_address">服务器地址</string>
     <string name="server_address_hint">中转服务器的 地址:端口，例如 relay.example.com:4433</string>
     <string name="server_address_invalid">格式应为 地址:端口</string>
     <string name="server_fingerprint">证书指纹</string>
     <string name="fingerprint_none">未设置：第一次连接时记住服务器的证书</string>
-    <string name="fingerprint_learned">已记住首次连接时的证书（%1$s）</string>
+    <string name="fingerprint_learned">已记住的证书（%1$s）</string>
     <string name="fingerprint_hint">服务器日志里的 SHA-256 指纹（64 位十六进制，可带冒号）。留空则记住首次连接时的证书，证书变化时拒绝连接。</string>
     <string name="fingerprint_invalid">指纹应为 64 位十六进制数字</string>
     <string name="settings_this_device">本机</string>
     <string name="device_name">设备名称</string>
     <string name="device_name_hint">连接时对方看到的名字</string>
-    <string name="settings_current_code">当前 %1$s · 更换后旧控制码立即失效</string>
+    <string name="device_name_in_use">请先停止共享并断开远程会话，再修改设备名称。</string>
+    <string name="settings_saved_code">已保存：%1$s</string>
     <string name="settings_no_code">还没有控制码（第一次共享时分配）</string>
+    <string name="settings_code_reset_text">清除这台服务器上的本机控制码和配对记录？下次在这里共享时会分配新的控制码和配对码。</string>
     <string name="settings_code_reset">下次共享时会分配新的控制码</string>
     <string name="default_quality">默认画质</string>
     <string name="touch_mode">操作方式</string>
@@ -241,7 +300,7 @@
     <string name="mic_stop">关闭麦克风转发</string>
     <string name="mic_stopped">麦克风转发已停止，请重新打开。</string>
     <string name="mic_busy">另一台设备正在使用对方的虚拟麦克风</string>
-    <string name="mic_no_driver">请在对方电脑上重新运行 Airhand 安装程序，安装 usbip-win2 驱动。</string>
+    <string name="mic_no_driver">转发麦克风前，请在对方电脑的 Airhand「设置 → 组件」安装 usbip-win2。</string>
     <string name="mic_unavailable">对方电脑暂时无法接收麦克风</string>
     <string name="mic_failed">对方电脑无法打开虚拟麦克风（%1$s）</string>
     <string name="mic_denied">请在系统设置里允许 Airhand 使用麦克风，再重新打开转发。</string>
@@ -277,8 +336,8 @@
     <string name="settings_data">数据</string>
     <string name="clear_devices">清除已保存的设备</string>
     <string name="clear_devices_desc">共 %1$d 台</string>
-    <string name="clear_devices_confirm">将清除所有服务器上的已保存设备，包括已移除的服务器。</string>
-    <string name="data_note">所有数据（设置、保存的设备、本机控制码、崩溃日志）只保存在本应用的私有目录里，不会备份到其他地方，卸载应用时一并删除。</string>
+    <string name="clear_devices_confirm">将断开到其他设备的所有会话，并清除局域网和所有中转服务器上的已保存设备，包括已移除的服务器。</string>
+    <string name="data_note">所有数据（设置、保存的设备、各服务器上的共享凭据、崩溃日志）只保存在本应用的私有目录里，不会备份到其他地方，卸载应用时一并删除。</string>
     <string name="settings_about">关于</string>
     <string name="version">版本</string>
     <string name="version_value">%1$s · 协议版本 %2$d</string>
@@ -364,7 +423,6 @@
     <string name="terminal_failed">打不开终端</string>
     <string name="terminal_restart">重新打开终端</string>
     <string name="terminal_gap">……断开期间的输出太多，有一段没有留住……</string>
-    <string name="terminal_new_shell">（原来的终端已经不在了，这是一个新的终端）</string>
     <string name="terminal_new_tab">新建终端</string>
     <string name="terminal_rename">重命名标签</string>
     <string name="terminal_font_smaller">缩小字号</string>
@@ -403,6 +461,9 @@
     <string name="terminal_direct">返回直接输入</string>
     <string name="terminal_once">仅下一个键</string>
     <string name="terminal_locked">已锁定</string>
+    <string name="terminal_error_list_timeout">等待对方发送终端列表超时</string>
+    <string name="terminal_error_open_timeout">仍在等待远端确认。可以继续等待或断开连接。</string>
+    <string name="terminal_error_open_interrupted">打开时连接中断，无法确定对应的终端。重新打开将新建终端。</string>
     <string name="terminal_error_unavailable">对方开不了终端（%1$s）</string>
     <string name="terminal_error_no_user">对方电脑上没有登录的用户（停在登录界面）：终端要以登录的用户的身份运行</string>
     <string name="terminal_error_too_many">对方开的终端太多了，先关掉几个</string>
@@ -512,7 +573,7 @@
     <string name="extension_starting">正在添加独立显示器，画面会自动切换</string>
     <string name="extension_privacy">扩展屏与防窥模式不能同时使用。请关闭防窥模式后重新连接。</string>
     <string name="extension_failed">无法使用此分辨率的扩展屏。请确认电脑主屏已点亮，且其他扩展屏会话使用相同分辨率，然后重新连接。</string>
-    <string name="problem_extension_unavailable">对方无法创建扩展屏。请使用 Mac 或为所有用户安装了 Airhand 和虚拟显示器驱动的 Windows 电脑，并更新两端的 Airhand。</string>
+    <string name="problem_extension_unavailable">对方无法创建扩展屏。请使用 Mac；若对方是 Windows，请为所有用户安装 Airhand，再在对方电脑的「设置 → 组件」安装 VDD。</string>
     <string name="menu_fit">适应屏幕</string>
     <string name="menu_fit_desc">将放大后的画面恢复为适应屏幕大小</string>
     <string name="menu_to_landscape">切到横屏</string>
@@ -536,7 +597,7 @@
     <string name="privacy_on">防窥已打开，对方键盘鼠标已停用。断开后自动恢复，断线时等待重连 30 秒</string>
     <string name="privacy_screen_only">隐私屏保已打开，正在优先使用 USB HID。对方电脑上的键盘和鼠标仍可操作</string>
     <string name="privacy_failed">防窥模式未开启，对方的屏幕可能仍然可见（%1$s）</string>
-    <string name="privacy_unavailable">对方电脑无法使用当前防窥方式。隔离需要虚拟显示器驱动；Windows 10 2004 及以上可在对方的设置 → 本机里选择隐私屏保</string>
+    <string name="privacy_unavailable">对方无法使用当前防窥方式。Windows 物理隔离需在对方电脑的「设置 → 组件」安装 VDD，或改用隐私屏保。</string>
     <string name="privacy_unavailable_mac">对方 Mac 无法使用防窥模式。请在那台 Mac 的“系统设置 → 隐私与安全性 → 辅助功能”里允许 Airhand</string>
     <string name="privacy_not_allowed">对方电脑已禁止使用防窥模式</string>
     <string name="privacy_not_started">防窥模式未开启，对方的屏幕可能仍然可见</string>
@@ -546,7 +607,7 @@
     <string name="gamepads">手柄</string>
     <string name="gamepad_toggle">把手柄插到对方电脑上</string>
     <string name="gamepad_ready">这里接着的每个手柄都会作为一个 Xbox 360 手柄插到对方电脑上，游戏可以让它震动</string>
-    <string name="gamepad_no_driver_windows">对方电脑要先装手柄驱动 usbip-win2：在那台电脑上重新运行 Airhand 的安装程序，选择安装它（也可以从 github.com/vadimgrn/usbip-win2/releases 下载），不用重启 Airhand</string>
+    <string name="gamepad_no_driver_windows">转发手柄前，请在对方电脑的 Airhand「设置 → 组件」安装 usbip-win2。</string>
     <string name="gamepad_no_driver_linux">对方电脑既没有 uinput 也没有 vhci-hcd：在那台电脑上运行 sudo modprobe uinput</string>
     <string name="gamepad_no_permission">对方电脑上的 Airhand 不能用 /dev/uinput：装上 Steam 的手柄规则（steam-devices），或者照 Airhand 文档加一条 udev 规则</string>
     <string name="gamepad_failed">对方电脑没能插上虚拟手柄（%1$s），再用手柄时会重试</string>
@@ -559,7 +620,6 @@
     <string name="gamepad_tv_hint">在手柄上同时按 Select 和 Start 打开这个菜单</string>
     <string name="gamepad_screen">屏幕上的手柄（游戏按键）</string>
     <string name="gamepad_screen_off">屏幕上的手柄没有发给对方：请在游戏 → 手柄里打开手柄开关。</string>
-    <string name="gamepad_screen_unknown">屏幕上的手柄没有发给对方：对方电脑上的 Airhand 版本太旧，不能接手柄，在那台电脑上更新一下</string>
 
     <!-- 游戏按键：控制电脑时叠在画面上的按钮和摇杆 -->
     <string name="game_show">显示游戏按键</string>
@@ -780,7 +840,8 @@
     <string name="tv_enter_code_hint">用遥控器的数字键或下面的键盘输入 6 位控制码</string>
     <string name="tv_recent">最近连接</string>
     <string name="tv_recent_empty">连接过的设备会显示在这里</string>
-    <string name="tv_edit_hint">按确认键编辑，改好后选择“保存”</string>
+    <string name="tv_server_empty">还没有服务器。请打开“设置”，选择“添加服务器”。</string>
+    <string name="tv_edit_hint">按确认键切换服务器。要修改地址或证书，请选择“编辑服务器”。</string>
     <string name="tv_done">完成</string>
     <string name="tv_quality_preset">预设</string>
     <string name="tv_quality_hint">方向键选择 · 确认键应用</string>

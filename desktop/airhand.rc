@@ -1,0 +1,29 @@
+#include <winres.h>
+
+1 ICON "../assets/icons/icon.ico"
+// GPUI embeds the process manifest (asInvoker, PerMonitorV2, Common Controls 6).
+
+1 VERSIONINFO
+FILEVERSION AIRHAND_VERSION_NUM
+PRODUCTVERSION AIRHAND_VERSION_NUM
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Airhand"
+      VALUE "FileDescription", "Airhand"
+      VALUE "FileVersion", AIRHAND_VERSION
+      VALUE "InternalName", "airhand"
+      VALUE "OriginalFilename", "airhand.exe"
+      VALUE "ProductName", "Airhand"
+      VALUE "ProductVersion", AIRHAND_VERSION
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

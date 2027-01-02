@@ -7,14 +7,31 @@ import UIKit
 final class AppModel {
     static let shared = AppModel()
 
+    @ObservationIgnored private var readingProfile = false
     var settings: AppSettings {
         didSet {
-            guard settings != oldValue else { return }
-            if oldValue.server != settings.server { SavedHostCode.clear() }
-            if oldValue.primaryRelay.needsRestart(settings.primaryRelay) { SharedStore.remove(SharedStore.hostTrustFile) }
-            settings.save()
-            if oldValue.deviceName != settings.deviceName || oldValue.primaryRelay != settings.primaryRelay ||
-                oldValue.relays != settings.relays || oldValue.selectedServer != settings.selectedServer {
+            guard !readingProfile, settings != oldValue else { return }
+            do {
+                let snapshot = try HostStore.shared.transaction { state in
+                    // The extension can start after the settings form opened.
+                    if settings.deviceName != oldValue.deviceName && state.live.isLive {
+                        return (state.settings, state.live)
+                    }
+                    state.apply(settings, replacing: oldValue)
+                    return (state.settings, state.live)
+                }
+                readProfile(snapshot.0, live: snapshot.1)
+            } catch {
+                readProfile(oldValue, live: hostLive)
+                Log.warn("Can't save settings: \(error)")
+                show(L.t("settings_save_failed"))
+                return
+            }
+            let hostChanged = oldValue.deviceName != settings.deviceName || oldValue.relays != settings.relays
+            if hostChanged || oldValue.lanEnabled != settings.lanEnabled || oldValue.lanPort != settings.lanPort {
+                IPC.post(IPC.hostCommand)
+            }
+            if hostChanged || oldValue.controllerServer != settings.controllerServer {
                 updateControllers(from: oldValue)
             }
         }
@@ -50,13 +67,16 @@ final class AppModel {
     }
     /// 只有当前服务器的连接进度才显示在输入框和设备行里。
     var connectingCode: String? {
-        guard let session, session.server == controller.address, session.phase == .connecting else { return nil }
+        guard let session, session.server == controller.address, session.phase.isDialing else { return nil }
         return session.code
     }
     func terminal(onSelectedServer code: String) -> TerminalSession? {
         terminals.first { $0.server == controller.address && $0.code == code }
     }
     var connectError: String?
+    /// 外部链接和扫码都只填入地址；用户核对、选好模式再发起连接。
+    var lanInput = ""
+    let lanAccess = LocalNetworkAccess()
     /// 对方要求配对码：弹出对话框
     var pairingFor: PairingRequest?
     /// 广播扩展的实时状态
@@ -70,11 +90,9 @@ final class AppModel {
         var server: String
         var code: String
         var problem: Problem
-        /// 是在开终端（输入配对码之后接着开终端）
-        var terminal = false
-        var viewOnly = false
-        var extensionSize: ExtensionResolution? = nil
-        var id: String { deviceKey(server, code) + problem.kind + (terminal ? "/terminal" : viewOnly ? "/viewOnly" : extensionSize != nil ? "/extension" : "") }
+        /// 输入配对码后沿用原会话的模式，不读可能已变化的首页选项。
+        var mode: SessionMode
+        var id: String { deviceKey(server, code) + problem.kind + "/" + mode.kind }
     }
 
     struct Toast: Equatable, Identifiable {
@@ -88,60 +106,85 @@ final class AppModel {
     @ObservationIgnored private var phaseWatch: Timer?
 
     private init() {
-        let initial = AppSettings.load()
+        let initial = (try? HostStore.shared.initialSettings()) ?? AppSettings(seed: "")
         settings = initial
-        devices = DeviceStore(primary: initial.server)
-        games = GameStore(primary: initial.server)
-        controller = Self.makeController(initial.selectedRelay.server)
+        devices = DeviceStore()
+        games = GameStore()
+        controller = Self.makeController(initial.controllerServer)
         controllers[controller.address] = controller
         hostLive = HostLive.load()
         devices.onChange = { [weak self] list in
             guard let self, self.foreground else { return }
             self.controller.watchDevices(list)
         }
-        IPC.observe(IPC.hostLive) { [weak self] in
-            self?.hostLive = HostLive.load()
-            self?.settings.readHostTrust()
-        }
+        IPC.observe(IPC.hostLive) { [weak self] in self?.refreshHost() }
         // 扩展被系统停掉时来不及说：隔一会儿看一下状态是不是太旧了
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            let live = HostLive.load()
-            if live != self.hostLive { self.hostLive = live }
+            self?.devices.retrySave()
+            self?.refreshHost()
         }
     }
 
+    /// 扩展只能新增该地址的首次信任记录，不回写 App 的选择、名称或其它设置。
+    private func readProfile(_ profile: AppSettings, live: HostLive?) {
+        if profile != settings {
+            readingProfile = true
+            settings = profile
+            readingProfile = false
+        }
+        let current = live?.isLive == true ? live : nil
+        if current != hostLive { hostLive = current }
+    }
+
+    private func refreshHost() {
+        guard let snapshot = try? HostStore.shared.transaction({ ($0.settings, $0.live) }) else { return }
+        var next = settings
+        for row in snapshot.0.relays {
+            if let fp = row.remembered { next.learnTrust(row.server, fp: fp) }
+        }
+        readProfile(next, live: snapshot.1)
+    }
+
     private static func makeController(_ address: String) -> ControllerClient {
-        ControllerClient(address: address, settings: { AppModel.shared.settings }, learnTrust: { server, fp in
-            AppModel.shared.settings.learnTrust(server, fp: fp)
+        ControllerClient(address: address, settings: AppSettings.load, learnTrust: { server, fp in
+            let accepted = try? HostStore.shared.transaction { $0.learnTrust(server, fp: fp) }
+            let app = AppModel.shared
+            app.refreshHost()
+            if accepted != true {
+                // 扩展已经记下了不同的证书，不能保留本次未按该证书验证的连接。
+                app.updateControllers(from: app.settings, invalidating: server)
+            }
         })
     }
 
     func setForeground(_ active: Bool) {
         foreground = active
-        if active { settings.readHostTrust() }
+        if active { refreshHost() }
         controller.setForeground(active)
         controller.watchDevices(active ? devices.list : [])
     }
 
     func serverInUse(_ address: String) -> Bool {
-        (address == settings.server && sharing) || session?.server == address || terminals.contains { $0.server == address }
+        guard let server = Relay.canonicalAddress(address) else { return false }
+        return (sharing && (hostLive?.relays[server] != nil || settings.relay(server)?.share == true))
+            || session?.server == server || terminals.contains { $0.server == server }
     }
 
-    private func updateControllers(from old: AppSettings) {
+    private func updateControllers(from old: AppSettings, invalidating: String? = nil) {
         for (address, client) in controllers {
-            if old.deviceName == settings.deviceName, old.relay(address)?.needsRestart(settings.relay(address)) == false { continue }
+            if address != invalidating, old.deviceName == settings.deviceName,
+               address == LANEndpoint.server || old.relay(address)?.needsRestart(settings.relay(address)) == false { continue }
             if session?.server == address { closeSession() }
             for t in terminals where t.server == address { closeTerminal(t) }
             controllers[address] = nil
             client.dispose()
         }
-        let address = settings.selectedRelay.server
+        let address = settings.controllerServer
         let next = controllers[address] ?? Self.makeController(address)
         guard controller !== next else { return }
         controllers[address] = next
         controller.watchDevices([])
-        controller.setForeground(false)
+        controller.setForeground(false, stopIdle: address == LANEndpoint.server)
         controller = next
         connectError = nil
         pairingFor = nil
@@ -179,19 +222,26 @@ final class AppModel {
     // ───────────────────────────── 远程会话 ─────────────────────────────
 
     /// 连接一台设备（首页输入的控制码、我的设备、配对码对话框）。连接过程留在首页，连上了才进入远程画面
-    func connect(code: String, pairing: String? = nil, forgetKey: Bool = false, viewOnly: Bool? = nil,
-                 extensionSize: ExtensionResolution? = nil) {
-        let only = extensionSize == nil && (viewOnly ?? settings.preferViewOnly)
+    func connect(code: String, pairing: String? = nil, forgetKey: Bool = false, mode: SessionMode? = nil) {
+        guard !controller.address.isEmpty else { connectError = L.t("server_not_set"); return }
+        if controller.address == LANEndpoint.server {
+            guard let endpoint = LANEndpoint(code), endpoint.address == code else { connectError = L.t("lan_invalid"); return }
+            lanAccess.request(to: endpoint)
+        } else if Code.parse(code) != code {
+            connectError = L.t("problem_invalid_code")
+            return
+        }
+        let mode = mode ?? (settings.codeMode == .viewOnly ? .viewOnly : .desktop)
+        if mode == .terminal { openTerminal(code: code, pairing: pairing); return }
         if let s = session {
-            if s.server == controller.address, s.code == code, s.requestedViewOnly == only, s.extensionSize == extensionSize,
-               pairing == nil, s.phase.isActive {
+            if s.server == controller.address, s.code == code, s.mode == mode, pairing == nil, s.phase.isActive {
                 if s.phase == .live { showingSession = true }
                 return
             }
             s.close()
             session = nil
         }
-        let s = RemoteSession(app: self, code: code, forgetKey: forgetKey, pairing: pairing, viewOnly: only, extensionSize: extensionSize)
+        let s = RemoteSession(app: self, code: code, forgetKey: forgetKey, pairing: pairing, mode: mode)
         session = s
         connectError = nil
         s.onPhase = { [weak self, weak s] phase in
@@ -210,7 +260,7 @@ final class AppModel {
             showingSession = false
             guard s.server == controller.address else { return }
             if p.needsPairing {
-                pairingFor = PairingRequest(server: s.server, code: s.code, problem: p, viewOnly: s.requestedViewOnly, extensionSize: s.extensionSize)
+                pairingFor = PairingRequest(server: s.server, code: s.code, problem: p, mode: s.mode)
             } else {
                 connectError = Messages.problem(p)
             }
@@ -241,7 +291,8 @@ final class AppModel {
         showingTerminal = true
     }
 
-    func openTerminal(code: String, pairing: String? = nil) {
+    private func openTerminal(code: String, pairing: String? = nil) {
+        guard !controller.address.isEmpty else { connectError = L.t("server_not_set"); return }
         if let t = terminal(onSelectedServer: code) {
             if pairing == nil, t.phase.isActive {
                 if t.phase == .live || t.presented { showTerminal(t) }
@@ -268,7 +319,7 @@ final class AppModel {
             closeTerminal(s)
             guard s.server == controller.address else { return }
             if p.needsPairing {
-                pairingFor = PairingRequest(server: s.server, code: s.code, problem: p, terminal: true)
+                pairingFor = PairingRequest(server: s.server, code: s.code, problem: p, mode: .terminal)
             } else {
                 connectError = Messages.problem(p)
             }
@@ -297,33 +348,63 @@ final class AppModel {
         for t in terminals { closeTerminal(t) }
     }
 
-    /// 链接：`airhand://connect/123456?pairing=654321`（分享控制码时可以发这样的链接，点一下就连）
+    func prepareLAN(_ endpoint: LANEndpoint) {
+        tab = .connect
+        settings.useLAN = true
+        lanInput = endpoint.address
+        connectError = nil
+    }
+
+    /// 局域网只预填地址。原来的 `airhand://connect/123456?pairing=654321` 仍使用中转。
     func open(_ url: URL) {
+        if let endpoint = LANEndpoint.opened(url) {
+            prepareLAN(endpoint)
+            return
+        }
         guard url.scheme == "airhand", url.host == "connect" || url.host == "c" else { return }
         let code = Code.parse(url.lastPathComponent) ?? Code.find(url.absoluteString)
         guard let code else { return }
         let pairing = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "pairing" }?.value
             .flatMap { $0.count == 6 && $0.allSatisfy(\.isNumber) ? $0 : nil }
         tab = .connect
+        guard !settings.relays.isEmpty else { show(L.t("server_not_set")); return }
+        settings.useLAN = false
         connect(code: code, pairing: pairing)
     }
 
     // ───────────────────────────── 共享本机 ─────────────────────────────
 
     var sharing: Bool { hostLive?.isLive == true }
+    var canRenameDevice: Bool { !sharing && session == nil && terminals.isEmpty }
 
-    /// 更换控制码（没在共享时：下次共享时分配新的；配对码也换一个、配对过的全部忘掉）
-    func newHostCode() {
-        if sharing {
-            HostCommand.send("newCode")
-        } else {
-            SavedHostCode.clear()
-            PairingFile.reset()
-            show(L.t("settings_code_reset"))
+    /// 开关只修改期望的注册集合，从不在 App 里启动共享。
+    func setSharing(_ server: String, enabled: Bool, broadcast: String?, token: String?, lanPort: Int? = nil) {
+        guard let saved = try? HostStore.shared.transaction({ state -> (AppSettings, HostLive)? in
+            guard state.setSharing(server, enabled: enabled, broadcast: broadcast, token: token, lanPort: lanPort) else { return nil }
+            return (state.settings, state.live)
+        }) else {
+            refreshHost()
+            show(L.t("share_changed"))
+            return
         }
+        readProfile(saved.0, live: saved.1)
+        IPC.post(IPC.hostCommand)
     }
 
-    func forgetPaired() {
-        if sharing { HostCommand.send("forgetPaired") } else { PairingFile.forgetPaired() }
+    func newHostCode(_ server: String) { changeHost("newCode", server: server) }
+    func forgetPaired(_ server: String) { changeHost("forgetPaired", server: server) }
+
+    private func changeHost(_ op: String, server: String) {
+        guard let address = server == LANEndpoint.server ? server : settings.relay(server)?.server,
+              let offline = try? HostStore.shared.transaction({ state -> Bool in
+                  // 在线操作由共享页带着确认时的 token 发送，这里只允许重置离线凭证。
+                  guard !state.live.isLive || state.live.relays[address] == nil else { return false }
+                  return state.changeCodeOrPairing(op, server: address)
+              }), offline else {
+            show(L.t("share_changed"))
+            return
+        }
+        IPC.post(IPC.hostCommand)
+        if op == "newCode" { show(L.t("settings_code_reset")) }
     }
 }

@@ -2,6 +2,16 @@ import Foundation
 import Observation
 import UIKit
 
+extension AppSettings {
+    /// 在 `lan` 模式下不取中转证书，也不要求用户配置过中转。
+    func controllerConfig(address: String, identity: String, name: String, os: String) -> JSON? {
+        let relay = self.relay(address)
+        guard address == LANEndpoint.server || relay?.server == address else { return nil }
+        return ["server": address, "fingerprint": relay?.fingerprint ?? "", "trust": relay?.trustJson ?? NSNull(),
+                "name": name, "os": os, "identity": identity]
+    }
+}
+
 /// 控制端与中转服务器的连接（Rust 的 `ControllerService`）：应用在前台、或者有会话时保持连接，
 /// 掉线后 Rust 那边自动重连。应用退到后台、也没有会话一段时间后断开，省电。
 @Observable
@@ -16,12 +26,10 @@ final class ControllerClient {
     @ObservationIgnored private var _handle: Int64 = 0
     @ObservationIgnored private var foreground = false
     @ObservationIgnored private var disposed = false
-    @ObservationIgnored private var users = 0
+    @ObservationIgnored private var sessions: [SessionConnection] = []
     @ObservationIgnored private var stopWork: DispatchWorkItem?
     @ObservationIgnored private let settings: () -> AppSettings
     @ObservationIgnored private let learnTrust: (String, String) -> Void
-    @ObservationIgnored private var hostOnlineHandlers: [UUID: (String) -> Void] = [:]
-    @ObservationIgnored private var serverHandlers: [UUID: (ServerState) -> Void] = [:]
 
     init(address: String, settings: @escaping () -> AppSettings, learnTrust: @escaping (String, String) -> Void) {
         self.address = address
@@ -35,7 +43,6 @@ final class ControllerClient {
 
     /// 当前的服务器状态（任意线程）
     @ObservationIgnored private var _state: ServerState = .connecting
-    var state: ServerState { lock.lock(); defer { lock.unlock() }; return _state }
 
     /// 在主队列按顺序更新 Rust 本地订阅；不等网络，快照从事件队列返回。
     func watchDevices(_ devices: [SavedDevice]) {
@@ -48,43 +55,34 @@ final class ControllerClient {
         if h != 0 { _ = Native.ctlCall(h, Json.string(command)) }
     }
 
-    func onHostOnline(_ f: @escaping (String) -> Void) -> UUID {
-        let id = UUID()
-        lock.lock(); hostOnlineHandlers[id] = f; lock.unlock()
-        return id
-    }
-
-    func onServer(_ f: @escaping (ServerState) -> Void) -> UUID {
-        let id = UUID()
-        lock.lock(); serverHandlers[id] = f; lock.unlock()
-        return id
-    }
-
-    func removeHandler(_ id: UUID) {
-        lock.lock(); hostOnlineHandlers[id] = nil; serverHandlers[id] = nil; lock.unlock()
-    }
-
-    func setForeground(_ fg: Bool) {
+    func setForeground(_ fg: Bool, stopIdle: Bool = false) {
         lock.lock()
         foreground = fg
         lock.unlock()
         if fg {
             stopWork?.cancel()
-            start()
+            if !address.isEmpty { start() }
+        } else if stopIdle {
+            // 进入局域网模式不再维持空闲的中转连接。已经打开的会话仍持有自己的连接。
+            stopWork?.cancel()
+            stop()
         } else {
             scheduleStop()
         }
     }
 
     /// 会话开始用这条连接（会话结束时 release）
-    func acquire() {
-        lock.lock(); users += 1; lock.unlock()
+    func acquire(_ session: SessionConnection) {
+        lock.lock(); sessions.append(session); lock.unlock()
         DispatchQueue.main.async { self.stopWork?.cancel() }
         start()
+        lock.lock()
+        session.relay(_handle, _state)
+        lock.unlock()
     }
 
-    func release() {
-        lock.lock(); users = max(0, users - 1); lock.unlock()
+    func release(_ session: SessionConnection) {
+        lock.lock(); sessions.removeAll { $0 === session }; lock.unlock()
         DispatchQueue.main.async { self.scheduleStop() }
     }
 
@@ -96,14 +94,10 @@ final class ControllerClient {
     }
 
     private func scheduleStop() {
-        lock.lock(); let idle = !foreground && users == 0; lock.unlock()
+        lock.lock(); let idle = !foreground && sessions.isEmpty; lock.unlock()
         guard idle else { return }
         stopWork?.cancel()
-        let w = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.lock.lock(); let idle = !self.foreground && self.users == 0; self.lock.unlock()
-            if idle { self.stop() }
-        }
+        let w = DispatchWorkItem { [weak self] in self?.stop() }
         stopWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: w)
     }
@@ -112,16 +106,13 @@ final class ControllerClient {
         lock.lock()
         if disposed || _handle != 0 { lock.unlock(); return }
         let s = settings()
-        guard let relay = s.relay(address), !address.isEmpty else {
-            lock.unlock()
-            setState(.disconnected(Problem(kind: "failed", detail: L.t("server_not_set"))), error: L.t("server_not_set"))
-            return
-        }
-        let cfg: JSON = [
-            "server": relay.server, "fingerprint": relay.fingerprint, "trust": relay.trustJson,
-            "name": AppModel.deviceName(s), "os": AppModel.osName, "identity": IdentityStore.load() ?? NSNull(),
-        ]
         do {
+            guard let cfg = s.controllerConfig(address: address, identity: try IdentityStore.controllerKey(),
+                                               name: AppModel.deviceName(s), os: AppModel.osName) else {
+                lock.unlock()
+                setState(.disconnected(Problem(kind: "failed", detail: L.t("server_not_set"))), error: L.t("server_not_set"))
+                return
+            }
             let h = try Native.ctlStart(Json.string(cfg))
             _handle = h
             _state = .connecting
@@ -139,9 +130,11 @@ final class ControllerClient {
 
     private func stop() {
         lock.lock()
+        guard disposed || (!foreground && sessions.isEmpty) else { lock.unlock(); return }
         let h = _handle
         _handle = 0
         _state = .connecting
+        sessions.forEach { $0.relay(0, .connecting) }
         lock.unlock()
         if h != 0 {
             DispatchQueue.global().async { Native.ctlStop(h) }
@@ -157,9 +150,8 @@ final class ControllerClient {
         lock.lock()
         guard _handle == h else { lock.unlock(); return }
         _state = s
-        let handlers = Array(serverHandlers.values)
+        sessions.forEach { $0.relay(h, s) }
         lock.unlock()
-        handlers.forEach { $0(s) }
         DispatchQueue.main.async {
             guard self.handle == h else { return }
             self.server = s
@@ -181,16 +173,16 @@ final class ControllerClient {
                 }
             case "hostOnline":
                 let code = String(e.int("code") ?? 0)
-                lock.lock(); let handlers = Array(hostOnlineHandlers.values); lock.unlock()
-                handlers.forEach { $0(code) }
+                lock.lock()
+                if _handle == h { sessions.forEach { $0.hostOnline(code) } }
+                lock.unlock()
             case "serverTrust":
-                if e.str("server") == address, let fp = e.str("fp") {
-                    DispatchQueue.main.async {
+                if address != LANEndpoint.server, e.str("server") == address, let fp = e.str("fp") {
+                    // 和扩展的首次信任冲突时先撤销句柄，不让后续 connected 唤醒等待中的会话。
+                    DispatchQueue.main.sync {
                         if self.handle == h { self.learnTrust(self.address, fp) }
                     }
                 }
-            case "identity":
-                if let k = e.str("key") { IdentityStore.save(k) }
             default: break
             }
         }

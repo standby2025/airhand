@@ -1,12 +1,13 @@
-//! 一个会话的两条路（两端共用，见 `airhand_proto` 的"直连"）：中转一直在，直连通了才有。
+//! Each session has a reliable primary path. Standalone LAN uses just that
+//! path; only a brokered session may add the secondary punched path below.
 //!
-//! * 控制通道的每一帧（[`Paths::mirror`]）、Ping / Pong / 画面确认（[`DatagramSender::send`]）两条路都发：
+//! * 控制通道的每一帧（`Paths::mirror`）、Ping / Pong / 画面确认（[`DatagramSender::send`]）两条路都发：
 //!   中转上是完整的一份，直连上的那份先到就用它（接收端按计数合并、去重，见 `crate::merge`）；
-//! * 画面、声音只走一条路（[`Paths::media`]），被控端的直连任务按两条路的时延决定（[`Paths::set_media`]）；
-//!   往直连上写画面失败了，写任务告诉直连任务（[`Paths::report_broken`] / [`Paths::broken`]）；
+//! * 画面、声音只走一条路（[`Paths::media`]），被控端的直连任务按两条路的时延决定（`Paths::set_media`）；
+//!   往直连上写画面失败了，写任务告诉直连任务（`Paths::report_broken` / `Paths::broken`）；
 //! * 探测和回声只发在要量的那条路上（[`DatagramSender::send_on`]）。
 //!
-//! 直连任务在直连通了、断了的时候改它（[`Paths::attach`] / [`Paths::detach`]），写任务每一帧、每个数据报看一眼。
+//! 直连任务在直连通了、断了的时候改它（`Paths::attach` / `Paths::detach`），写任务每一帧、每个数据报看一眼。
 //!
 //! 声音发送时可短暂等发送缓冲。只关心最新值的控制数据报直接入队，满时由 QUIC 优先丢掉旧数据报。
 
@@ -50,7 +51,8 @@ pub(crate) async fn send_datagram(
 pub struct Paths(Arc<Shared>);
 
 struct Shared {
-    relay: Connection,
+    primary: Connection,
+    lan: bool,
     /// 已接上的直连（控制、文件能用）。修改媒体选路时也持有这把锁，不能换到已被摘掉的连接上。
     direct: Mutex<Option<Direct>>,
     /// 媒体实际选中的直连，None 表示中转。发送端和界面读的是同一个值。
@@ -66,22 +68,34 @@ struct Direct {
 }
 
 impl Paths {
-    /// 只有中转（直连通了由直连任务接上，[`Paths::attach`]）
+    /// 只有中转（直连通了由直连任务接上，`Paths::attach`）
     pub fn new(relay: Connection) -> Self {
+        Self::primary_path(relay, false)
+    }
+
+    pub(crate) fn primary_path(primary: Connection, lan: bool) -> Self {
         Self(Arc::new(Shared {
-            relay,
+            primary,
+            lan,
             direct: Mutex::default(),
             media: watch::Sender::new(None),
             broken: watch::Sender::new(0),
         }))
     }
 
-    pub fn relay(&self) -> &Connection {
-        &self.0.relay
+    pub fn primary(&self) -> &Connection {
+        &self.0.primary
+    }
+
+    pub fn is_lan(&self) -> bool {
+        self.0.lan
     }
 
     /// 通着的直连
     pub fn direct(&self) -> Option<Connection> {
+        if self.0.lan {
+            return None;
+        }
         self.0
             .direct
             .lock()
@@ -90,8 +104,11 @@ impl Paths {
             .map(|d| d.conn.clone())
     }
 
-    /// 画面、声音现在走的直连；`None`：走中转
+    /// Optional secondary path. `None` means use `primary()` by reference.
     pub fn media(&self) -> Option<Connection> {
+        if self.0.lan {
+            return None;
+        }
         self.0.media.borrow().clone()
     }
 
@@ -149,6 +166,9 @@ impl Paths {
     /// 控制通道的写任务每加密一帧就调用一次（`sealed`：带长度前缀的密文）：直连通着的话也从直连发一份。
     /// 直连上排不下就不发了（中转上还有一份）
     pub(crate) fn mirror(&self, sealed: &Bytes) {
+        if self.0.lan {
+            return;
+        }
         let mut direct = self.0.direct.lock().unwrap();
         let Some(d) = &mut *direct else { return };
         if let Some(c) = &d.control
@@ -189,6 +209,10 @@ struct Datagrams {
 }
 
 impl DatagramSender {
+    pub(crate) fn is_lan(&self) -> bool {
+        self.0.paths.is_lan()
+    }
+
     /// `sealer`：`Secured::datagrams` 的发送端
     pub fn new(session_id: u64, paths: Paths, sealer: Sealer) -> Self {
         Self(Arc::new(Datagrams {
@@ -204,7 +228,7 @@ impl DatagramSender {
         if let Some(direct) = self.0.paths.direct() {
             let _ = direct.send_datagram(d.clone());
         }
-        if let Err(e) = self.0.paths.relay().send_datagram(d) {
+        if let Err(e) = self.0.paths.primary().send_datagram(d) {
             debug!("dropped a control datagram: {e}");
         }
     }
@@ -213,14 +237,14 @@ impl DatagramSender {
     pub fn send_on<T: Encode<()>>(&self, via: Via, msg: &T) {
         let paths = &self.0.paths;
         let direct = match via {
-            Via::Relay => None,
+            Via::Primary => None,
             Via::Direct => match paths.direct() {
                 Some(conn) => Some(conn),
                 None => return,
             },
         };
         if let Some(d) = self.seal(msg) {
-            let _ = direct.as_ref().unwrap_or(paths.relay()).send_datagram(d);
+            let _ = direct.as_ref().unwrap_or(paths.primary()).send_datagram(d);
         }
     }
 

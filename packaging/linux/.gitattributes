@@ -1,0 +1,5 @@
+# Keep package metadata and build inputs usable from WSL.
+build-deps.txt text eol=lf
+prerm text eol=lf
+control text eol=lf
+*.desktop text eol=lf

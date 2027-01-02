@@ -81,7 +81,7 @@ pub struct Bindings {
     entries: HashMap<u32, Binding>,
     /// 作废了的控制码和作废的时间（[`Bindings::retire`]）。和 `entries` 不会有同一个控制码
     retired: HashMap<u32, i64>,
-    store: Option<Arc<Store>>,
+    writer: Option<(Arc<Store>, std::thread::JoinHandle<()>)>,
     key: [u8; 32],
 }
 
@@ -125,33 +125,23 @@ fn open(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version > SCHEMA_VERSION {
-        bail!("database schema {version} is newer than this server");
+    if version != SCHEMA_VERSION
+        && (version != 0
+            || db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {
+                row.get::<_, bool>(0)
+            })?)
+    {
+        bail!("unsupported control code database schema {version}, expected {SCHEMA_VERSION}");
     }
     db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
-    if version < 1 {
-        db.execute_batch("BEGIN;
-            CREATE TABLE fixed_codes (code INTEGER PRIMARY KEY, secret_hash BLOB NOT NULL, last_seen INTEGER NOT NULL);
+    if version == 0 {
+        db.execute_batch(&format!("BEGIN;
+            CREATE TABLE fixed_codes (code INTEGER PRIMARY KEY, secret_hash BLOB NOT NULL, last_seen INTEGER NOT NULL, prev_hash BLOB);
             CREATE INDEX fixed_codes_last_seen ON fixed_codes (last_seen);
-            PRAGMA user_version = 1; COMMIT;")?;
-    }
-    if version < 2 {
-        // 2：换密钥时记下旧密钥的哈希；服务器自己的密钥
-        db.execute_batch(
-            "BEGIN;
-            ALTER TABLE fixed_codes ADD COLUMN prev_hash BLOB;
             CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
-            PRAGMA user_version = 2; COMMIT;",
-        )?;
-    }
-    if version < 3 {
-        // 3：作废了的控制码（被控端更换了控制码）
-        db.execute_batch(
-            "BEGIN;
             CREATE TABLE retired_codes (code INTEGER PRIMARY KEY, retired_at INTEGER NOT NULL);
             CREATE INDEX retired_codes_retired_at ON retired_codes (retired_at);
-            PRAGMA user_version = 3; COMMIT;",
-        )?;
+            PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
     }
     Ok(db)
 }
@@ -278,7 +268,7 @@ impl Bindings {
             return Ok(Self {
                 entries: HashMap::new(),
                 retired: HashMap::new(),
-                store: None,
+                writer: None,
                 key: rand::random(),
             });
         };
@@ -299,14 +289,14 @@ impl Bindings {
             committed: watch::Sender::new(0),
         });
         let worker = store.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("airhand-codes".into())
             .spawn(move || writer(db, worker))
             .context("can't start the code persistence worker")?;
         Ok(Self {
             entries,
             retired,
-            store: Some(store),
+            writer: Some((store, handle)),
             key,
         })
     }
@@ -368,7 +358,7 @@ impl Bindings {
     }
 
     fn persist(&self, code: u32) {
-        if let Some(store) = &self.store {
+        if let Some((store, _)) = &self.writer {
             let row = match (self.entries.get(&code), self.retired.get(&code)) {
                 (Some(b), _) => Some(Row::Bound(b.clone())),
                 (None, Some(at)) => Some(Row::Retired(*at)),
@@ -447,8 +437,8 @@ impl Bindings {
 
     /// 到现在为止排进来的写入的屏障：在持有 broker 锁时取，**放开锁之后**再等（[`Barrier::wait`]）
     pub fn barrier(&self) -> Barrier {
-        match &self.store {
-            Some(store) => Barrier {
+        match &self.writer {
+            Some((store, _)) => Barrier {
                 target: store.state.lock().unwrap().queued,
                 committed: Some(store.committed.subscribe()),
             },
@@ -462,23 +452,31 @@ impl Bindings {
 
 impl Drop for Bindings {
     fn drop(&mut self) {
-        if let Some(store) = &self.store {
-            store.state.lock().unwrap().stop = true;
-            store.cv.notify_one();
+        let Some((store, worker)) = self.writer.take() else {
+            return;
+        };
+        store.state.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+        store.cv.notify_one();
+        // 不能拿着队列锁等。写线程会先处理剩下的写入，退出时才关闭 SQLite（包括 WAL 文件）。
+        if worker.join().is_err() {
+            warn!("control code database: persistence worker panicked");
         }
     }
+}
+
+/// 目录守卫必须比所有打开这个文件的连接和服务器活得久（Windows 上打开的文件不能删除）。
+#[cfg(test)]
+pub(crate) fn temp_db() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    // 仍然让开库代码负责创建缺少的父目录。
+    let file = dir.path().join("data").join("airhand.db");
+    (dir, file)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Instant;
-
-    fn temp() -> std::path::PathBuf {
-        std::env::temp_dir()
-            .join(format!("airhand-codes-test-{:016x}", rand::random::<u64>()))
-            .join("airhand.db")
-    }
 
     /// 数据库里 `code` 在 `(fixed_codes, retired_codes)` 里各有几行
     fn rows(path: &Path, code: u32) -> (i64, i64) {
@@ -494,9 +492,25 @@ mod tests {
         (count("fixed_codes"), count("retired_codes"))
     }
 
+    #[test]
+    fn drop_drains_the_writer_and_releases_the_test_directory() {
+        let (dir, path) = temp_db();
+        let mut b = Bindings::open(Some(&path)).unwrap();
+        b.bind(123456, &[1; 16], None);
+        b.retire(654321);
+        let committed = b.barrier().committed.unwrap();
+        drop(b); // 不等屏障，直接关库
+        assert!(committed.has_changed().is_err(), "writer still running");
+        assert_eq!(rows(&path, 123456), (1, 0));
+        assert_eq!(rows(&path, 654321), (0, 1));
+        let root = dir.path().to_owned();
+        drop(dir);
+        assert!(!root.try_exists().unwrap());
+    }
+
     #[tokio::test]
     async fn roundtrip_and_expiry() {
-        let path = temp();
+        let (_dir, path) = temp_db();
         let mut b = Bindings::open(Some(&path)).unwrap();
         let key = b.server_key();
         assert!(b.bind(123456, &[1; 16], None));
@@ -525,7 +539,7 @@ mod tests {
 
     #[tokio::test]
     async fn rekey_keeps_the_previous_secret_until_confirmed() {
-        let path = temp();
+        let (_dir, path) = temp_db();
         let mut b = Bindings::open(Some(&path)).unwrap();
         b.bind(123456, &[1; 16], None);
         assert!(b.bind(123456, &[2; 16], Some(&[1; 16])));
@@ -543,7 +557,7 @@ mod tests {
     /// [`RETIRED_HOLD`] 之内不分给别人，之后可以分了（分出去之前旧密钥照样不认），[`BINDING_TTL`] 之后清理
     #[tokio::test]
     async fn retired_codes_accept_no_secret() {
-        let path = temp();
+        let (_dir, path) = temp_db();
         let mut b = Bindings::open(Some(&path)).unwrap();
         b.bind(123456, &[2; 16], Some(&[1; 16]));
         b.retire(123456);
@@ -607,7 +621,7 @@ mod tests {
     /// 别人一直在写，屏障也只等调用之前的那些
     #[test]
     fn barrier_does_not_wait_for_later_writes() {
-        let path = temp();
+        let (_dir, path) = temp_db();
         let mut b = Bindings::open(Some(&path)).unwrap();
         b.bind(100000, &[1; 16], None);
         let barrier = b.barrier();
@@ -635,7 +649,7 @@ mod tests {
 
     #[tokio::test]
     async fn locked_database_does_not_block_broker_or_lose_ownership() {
-        let path = temp();
+        let (_dir, path) = temp_db();
         let mut b = Bindings::open(Some(&path)).unwrap();
         let db = Connection::open(&path).unwrap();
         db.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -650,7 +664,7 @@ mod tests {
 
     #[test]
     fn newer_schema_is_left_alone() {
-        let path = temp();
+        let (_dir, path) = temp_db();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         Connection::open(&path)
             .unwrap()
@@ -666,7 +680,7 @@ mod tests {
 
     #[test]
     fn startup_failure_preserves_saved_ownership_and_server_key() {
-        let path = temp();
+        let (_dir, path) = temp_db();
         let db = open(&path).unwrap();
         let key = load_key(&db).unwrap();
         db.execute(
@@ -689,30 +703,25 @@ mod tests {
         assert_eq!(Bindings::open(None).unwrap().len(), 0);
     }
 
-    /// 版本 1 的数据库（之前的服务器建的）一路升级到现在的版本，原来的绑定都还在，有了记作废的表
     #[test]
-    fn upgrades_a_version_1_database() {
-        let path = temp();
+    fn never_initialize_over_an_unknown_database() {
+        let (_dir, path) = temp_db();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let db = Connection::open(&path).unwrap();
-        db.execute_batch("BEGIN;
-            CREATE TABLE fixed_codes (code INTEGER PRIMARY KEY, secret_hash BLOB NOT NULL, last_seen INTEGER NOT NULL);
-            CREATE INDEX fixed_codes_last_seen ON fixed_codes (last_seen);
-            PRAGMA user_version = 1; COMMIT;").unwrap();
-        db.execute(
-            "INSERT INTO fixed_codes (code, secret_hash, last_seen) VALUES (?1, ?2, ?3)",
-            params![123456, secret_hash(&[7; 16]), now()],
-        )
-        .unwrap();
-        drop(db);
-        let b = Bindings::open(Some(&path)).unwrap();
-        assert_eq!(b.check(123456, &[7; 16]), Owner::Current);
-        assert_eq!(b.retired_len(), 0);
-        let v: i64 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
+        db.execute_batch("CREATE TABLE untouched (id INTEGER)")
             .unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(rows(&path, 123456), (1, 0));
+        for version in [0, 1, 2] {
+            db.pragma_update(None, "user_version", version).unwrap();
+            assert!(Bindings::open(Some(&path)).is_err());
+            let n: i64 = db
+                .query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(
+                db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                version
+            );
+        }
     }
 }

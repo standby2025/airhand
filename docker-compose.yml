@@ -1,7 +1,8 @@
 # Airhand 中转服务器
-#   启动：docker compose up -d（拉取发布的镜像；拉不到时从源码构建）
+#   启动：docker compose up -d
+#   数据保存在本文件旁的 data/。如需更换目录，只改挂载路径冒号左侧的 ./data。
 #   查看证书指纹：docker compose logs airhand | grep fingerprint
-#   升级：先备份 data/，再 docker compose pull && docker compose up -d
+#   升级：先备份上述目录，再 docker compose pull && docker compose up -d
 #   从源码构建：docker compose up -d --build
 #   固定版本：在本目录的 .env 文件里写 AIRHAND_VERSION=0.4.2（见 docs/deploy.zh-CN.md 的“镜像与升级”）
 #   Linux 宿主机上先调大 UDP 缓冲区的上限（容器里改不了，见 docs/deploy.zh-CN.md）：
@@ -21,7 +22,8 @@ services:
     ports:
       - "4433:4433/udp" # QUIC 只需要 UDP
     volumes:
-      - ./data:/data # 自动生成的 TLS 证书（保持不变，客户端靠指纹校验）和 SQLite 数据库 airhand.db（固定的控制码、给控制码密钥签名的服务器密钥）
+      # TLS 证书、私钥和固定控制码数据库。升级时沿用同一目录。
+      - ./data:/data
     environment:
       RUST_LOG: info
       # 默认 UDP 双栈，系统不支持时回退 IPv4。只监听 IPv4 时取消下一行注释。
@@ -41,7 +43,7 @@ services:
       # 如需使用自己的证书，挂载到 /data 并修改以下路径
       # AIRHAND_CERT: /data/cert.pem
       # AIRHAND_KEY: /data/key.pem
-      # SQLite 数据库：固定控制码的绑定表（保存了控制码的被控端离线多久都能取回原来的控制码），默认在证书旁边
+      # SQLite 数据库：固定控制码的绑定表，默认在 /data 下，不跟随自定义证书路径
       # AIRHAND_DB: /data/airhand.db
     logging:
       driver: json-file

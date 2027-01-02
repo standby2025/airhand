@@ -7,7 +7,7 @@
 //! * 直连上对方的流和数据报由 [`crate::lanes::accept_direct`] 交给会话，和中转上来的放在一起合并（`crate::merge`）；
 //! * 本端往哪条路发由会话的 [`Paths`] 决定：直连通了接上去（控制通道每一帧、Ping / Pong / 确认两条路都发），
 //!   断了拿下来；
-//! * 候选地址两种地址族都给（[`candidates`]）：同一 socket 可以通过同一中转的 A、AAAA 两个地址分别观察映射。中转走 IPv4 时
+//! * 候选地址两种地址族都给（`candidates`）：同一 socket 可以通过同一中转的 A、AAAA 两个地址分别观察映射。中转走 IPv4 时
 //!   两端也能用公网 IPv6 直连：IPv6 一般没有 NAT，打洞只是让两边的防火墙放行，IPv4 打不通（对称 NAT、运营商级 NAT）时往往通；
 //! * 画面、声音走哪条路由被控端决定（[`Paths::media`]，`select` 里的规则）：它在两条路上各发探测
 //!   （`HostDatagram::Probe`），控制端从同一条路弹回来（见 [`crate::controller::HostReceiver`]）；

@@ -4,6 +4,11 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 仅手机主动扫码时申请；手动输入地址不需要摄像头。 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <!-- 控制端：API 36.1 起，只有获得焦点的远程画面窗口能接管系统快捷键 -->
     <uses-permission android:name="android.permission.CAPTURE_KEYBOARD" />
     <!-- 被控端：前台服务 + 屏幕录制 -->
@@ -53,6 +58,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name="com.journeyapps.barcodescanner.CaptureActivity"
+            android:exported="false"
+            android:screenOrientation="unspecified"
+            tools:replace="android:screenOrientation" />
 
         <!-- 电视：从电视的桌面打开是这个界面（只能看画面） -->
         <activity

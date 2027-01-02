@@ -12,7 +12,6 @@ import app.airhand.android.core.Native
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.Problem
 import app.airhand.android.core.Quality
-import app.airhand.android.core.ServerState
 import app.airhand.android.core.optStringOrNull
 import app.airhand.android.data.Settings
 import app.airhand.android.data.deviceKey
@@ -40,8 +39,48 @@ class TerminalSession(
     /** 终端现在怎么样（会话连着的时候）：正在开 / 接回、开着、里面的程序退出了、开不了 */
     enum class TermState { OPENING, OPEN, EXITED, FAILED }
 
-    /** 开不了的原因（Rust 的 `TermError`：unavailable / noUser / tooMany / expired / spawnFailed）和技术信息 */
+    /** 开不了的原因（Rust 的 `TermError` 或本地超时）和技术信息 */
     data class TermError(val error: String, val detail: String?)
+
+    internal class TabTitle(private val id: Int) {
+        var number: Long? = null
+        var custom: String? = null
+        val text get() = custom ?: "#${number ?: id}"
+    }
+
+    /** 首次列表只处理一次。只有明确的空列表才需要新建终端（一个 null 凭证）。 */
+    internal class InitialTerminals {
+        private enum class State { WAITING, ACCEPTED, TIMED_OUT }
+        private var state = State.WAITING
+        val waiting get() = state == State.WAITING
+
+        // 收到列表后可能还没分配第一个 termId 就断线。超时后则只接回用户手动开的标签。
+        fun shouldReopen(nextTerm: Int) = state == State.ACCEPTED || nextTerm > 0
+
+        // An unacknowledged Open may already have spawned a shell. Never
+        // substitute another tab's token or silently issue a second creation.
+        fun recover(event: JSONObject, known: Set<String>, pending: Int): String? {
+            if (pending != 1) return null
+            return InitialTerminals().accept(event)?.filterNotNull()?.filterNot { it in known }?.singleOrNull()
+        }
+
+        fun accept(event: JSONObject): List<String?>? {
+            if (!waiting) return null
+            val list = event.optJSONArray("terminals") ?: return null
+            val tokens = (0 until minOf(list.length(), MAX_TABS)).map { i ->
+                val token = list.optJSONObject(i)?.opt("token") as? String ?: return null
+                token.takeIf { it.isNotBlank() } ?: return null
+            }
+            state = State.ACCEPTED
+            return if (tokens.isEmpty()) listOf(null) else tokens
+        }
+
+        fun timeout(): TermError? {
+            if (!waiting) return null
+            state = State.TIMED_OUT
+            return TermError("listTimeout", null)
+        }
+    }
 
     /** 终端上的手势，界面来处理 */
     enum class Gesture { TAP, LONG_PRESS, BELL }
@@ -85,15 +124,15 @@ class TerminalSession(
     @Volatile
     private var sid = -1
 
-    @Volatile
-    private var closed = false
-    private var connectedOnce = false
-    private val wake = Object()
-    private var woken = false
+    private val connection = SessionConnection(code)
+    private val closed get() = connection.closed
 
     // ── 终端的状态（主线程）──
 
+    private val initialTerminals = InitialTerminals()
     private var nextTerm = 0
+    private val _listReady = MutableStateFlow(false)
+    val listReady = _listReady.asStateFlow()
     private var nextNumber = 1
     private val _active = MutableStateFlow(Tab(nextNumber, initialSize()))
     val active = _active.asStateFlow()
@@ -107,7 +146,7 @@ class TerminalSession(
     }
 
     fun addTab() {
-        if (closed || nextTerm == 0 || phase.value != RemoteSession.Phase.Live || tabs.value.size >= MAX_TABS) return
+        if (closed || !listReady.value || phase.value != RemoteSession.Phase.Live || tabs.value.size >= MAX_TABS) return
         val tab = Tab(++nextNumber, active.value.size)
         _tabs.value += tab
         select(tab)
@@ -126,128 +165,39 @@ class TerminalSession(
     }
 
     fun start() {
-        // 等的被控端上线了 / 与服务器重新连上了：叫醒等待中的连接线程
-        scope.launch { client.hostOnline.collect { if (it == code) signal() } }
-        scope.launch {
-            var was: ServerState? = null
-            client.server.collect {
-                if (it is ServerState.Connected && was !is ServerState.Connected) signal()
-                was = it
-            }
-        }
         thread(name = "airhand-terminal") { run() }
     }
 
     // ───────────────────────────── 连接 ─────────────────────────────
-
-    private fun signal() = synchronized(wake) {
-        woken = true
-        wake.notifyAll()
-    }
-
-    private fun sleep(ms: Long) = synchronized(wake) {
-        if (!woken && !closed) wake.wait(ms)
-        woken = false
-    }
 
     private fun ui(f: () -> Unit) {
         main.post { if (!closed) f() }
     }
 
     private fun run() {
-        client.acquire()
+        client.acquire(connection)
         try {
-            var attempts = 0
-            while (!closed) {
-                val serverProblem = waitServer(if (connectedOnce) Long.MAX_VALUE else FIRST_SERVER_WAIT_MS)
-                if (closed) break
-                if (serverProblem != null) {
-                    _phase.value = RemoteSession.Phase.Failed(serverProblem)
-                    break
-                }
-                val h = client.handle()
-                // 终端会话用不上画质和声音（对方不采集画面）
-                val cmd = Commands.connect(code, resume, SETTINGS, hostKey, pairing, terminal = true, route = app.settings.value.route)
-                val r = runCatching { JSONObject(Native.ctlCall(h, cmd.toString())) }
-                    .getOrElse { JSONObject().put("err", JSONObject().put("kind", "failed").put("detail", it.toString())) }
-                if (closed) {
-                    r.optJSONObject("ok")?.let { Native.ctlCall(h, Commands.disconnect(it.getInt("sid")).toString()) }
-                    break
-                }
-                val ok = r.optJSONObject("ok")
-                if (ok != null) {
-                    attempts = 0
-                    onConnected(h, ok)
-                    val end = pump(h, ok.getInt("sid")) ?: break
-                    sid = -1
-                    rttMs.value = null
-                    if (closed) break
-                    if (!end.second) {
-                        // 对方断开了我们、换了控制码：终端也结束了，凭证不再有用
-                        if (end.first.kind == "kicked" || end.first.kind == "codeChanged") {
-                            resume = null
-                        }
-                        _phase.value = RemoteSession.Phase.Ended(end.first)
-                        break
-                    }
-                    _phase.value = RemoteSession.Phase.Reconnecting(end.first)
-                    sleep(RETRY_MS)
-                    continue
-                }
-                val p = Problem.parse(r.optJSONObject("err"))
-                attempts++
-                when (p.kind) {
-                    // 和远程画面一样：带着凭证而对方不在线时等它上线
-                    "hostOffline" -> {
-                        _phase.value = RemoteSession.Phase.WaitingHost(p)
-                        sleep(OFFLINE_RECHECK_MS)
-                    }
-                    // 重连凭证作废了：还没连上过就丢掉凭证、用控制码直接连；连上过就不再自动重连
-                    "kicked" -> {
-                        val retryPlain = resume != null && !connectedOnce
-                        resume = null
-                        if (retryPlain) continue
-                        _phase.value = if (connectedOnce) RemoteSession.Phase.Ended(p) else RemoteSession.Phase.Failed(p)
-                        break
-                    }
-                    "notConnected", "serverTimeout", "serverLost" -> {
-                        if (!connectedOnce && attempts >= 3) {
-                            _phase.value = RemoteSession.Phase.Failed(p)
-                            break
-                        }
-                        if (connectedOnce) _phase.value = RemoteSession.Phase.Reconnecting(p)
-                        sleep(RETRY_MS * 2)
-                    }
-                    else -> {
-                        _phase.value = if (connectedOnce) RemoteSession.Phase.Ended(p) else RemoteSession.Phase.Failed(p)
-                        break
-                    }
-                }
+            connection.run(
+                pairing = pairing.also { pairing = null },
+                phase = { _phase.value = it },
+                command = { pin, failures, automatic ->
+                    Commands.connect(code, resume, SETTINGS, SessionMode.Terminal, hostKey, pin,
+                        route = client.route, automatic = automatic, failures = failures)
+                },
+            ) { h, ok ->
+                onConnected(h, ok)
+                val end = pump(h, ok.getInt("sid"))
+                sid = -1
+                rttMs.value = null
+                end
             }
         } catch (e: Exception) {
             Log.e(TAG, "terminal thread failed", e)
             _phase.value = RemoteSession.Phase.Failed(Problem("failed", e.toString()))
         } finally {
-            client.release()
+            client.release(connection)
             if (closed) _phase.value = RemoteSession.Phase.Closed
         }
-    }
-
-    /** 等到连上服务器。返回 null 表示连上了；第一次连接时等不到就返回原因（和 [RemoteSession] 一样） */
-    private fun waitServer(limitMs: Long): Problem? {
-        val start = SystemClock.elapsedRealtime()
-        while (!closed) {
-            when (val s = client.server.value) {
-                is ServerState.Connected -> if (client.handle() != 0L) return null
-                is ServerState.Disconnected -> {
-                    if (!connectedOnce && s.reason.kind in listOf("incompatible", "certMismatch", "failed")) return s.reason
-                    if (SystemClock.elapsedRealtime() - start > limitMs) return s.reason
-                }
-                else -> if (SystemClock.elapsedRealtime() - start > limitMs) return Problem("serverTimeout")
-            }
-            Thread.sleep(100)
-        }
-        return null
     }
 
     /** 连上了（第一次和每次重连）：记进"我的设备"，开终端（断线前开着的就接回来） */
@@ -264,42 +214,35 @@ class TerminalSession(
         if (name.isNotBlank() && saved?.alias.isNullOrBlank()) hostName.value = name
         if (os.isNotBlank()) hostOs.value = os
         // 和桌面一样：画质这些远程画面的偏好不动，只记下这台电脑和重连凭证
-        app.devices.connected(server, code, name, os, resume ?: "", hostKey)
-        connectedOnce = true
+        app.devices.connected(server, code, name, os, resume, hostKey) { !closed }
         ui {
             if (handle != h || sid != connectedSid) return@ui
-            if (nextTerm == 0) {
-                // 新页面先等被控端的列表；旧版不会发列表。
-                main.postDelayed({
-                    if (!closed && handle == h && sid == connectedSid) restore(emptyList())
-                }, 3_000)
-            } else {
-                tabs.value.forEach { it.open() }
+            if (initialTerminals.waiting) {
+                active.value.waitForOpen()
+            } else if (initialTerminals.shouldReopen(nextTerm)) {
+                tabs.value.forEach { it.reconnect() }
             }
             _phase.value = RemoteSession.Phase.Live
         }
         Log.i(TAG, "terminal session connected to $code ($name, $os)")
     }
 
-    /** 读会话数据直到会话结束。返回 (原因, 是否重连)；用户关闭时返回 null */
-    private fun pump(h: Long, sid: Int): Pair<Problem, Boolean>? {
+    /** 读到 Rust 的 closed 事件；用户关闭时返回 null。 */
+    private fun pump(h: Long, sid: Int): SessionFailure? {
         var quickNulls = 0
         while (!closed) {
-            if (client.handle() != h) return Problem("serverLost", "connection restarted") to true
+            if (client.handle() != h) return SessionFailure.bridgeLost(Problem("serverLost", "connection restarted"))
             val t0 = SystemClock.elapsedRealtime()
             val b = Native.ctlPollSession(h, sid, 250)
             if (b == null) {
-                if (SystemClock.elapsedRealtime() - t0 < 50 && ++quickNulls > 20) return Problem("sessionEnded") to true
+                if (SystemClock.elapsedRealtime() - t0 < 50 && ++quickNulls > 20) return SessionFailure.bridgeLost(Problem("sessionEnded"))
                 continue
             }
             quickNulls = 0
             // 终端会话只有事件（JSON），没有画面、声音
             if (b.isEmpty() || b[0] != '{'.code.toByte()) continue
             val e = runCatching { JSONObject(String(b, Charsets.UTF_8)) }.getOrNull() ?: continue
-            if (e.optString("type") == "closed") {
-                Native.ctlCall(h, Commands.disconnect(sid).toString())
-                return Problem.parse(e.optJSONObject("reason")) to e.optBoolean("retry", true)
-            }
+            if (e.optString("type") == "closed") return SessionFailure.closed(e)
             handleEvent(e)
         }
         return null
@@ -317,13 +260,12 @@ class TerminalSession(
             }
             "stats" -> rttMs.value = if (e.isNull("rttMs")) null else e.optDouble("rttMs").toFloat()
             "terminalAvailable" -> {
-                val list = e.optJSONArray("terminals") ?: return
-                val tokens = (0 until minOf(list.length(), MAX_TABS)).map { list.getJSONObject(it).getString("token") }
+                val h = handle
                 val connectedSid = sid
-                ui { if (sid == connectedSid) restore(tokens) }
+                ui { if (handle == h && sid == connectedSid) restore(e) }
             }
             "terminalOpened", "terminalUpdate", "terminalExited", "terminalFailed" -> {
-                val term = e.optInt("term")
+                val term = e.optInt("term").takeIf { it > 0 } ?: return
                 ui { tabs.value.firstOrNull { it.termId == term }?.event(e) }
             }
         }
@@ -332,12 +274,22 @@ class TerminalSession(
     // ───────────────────────────── 终端（主线程）─────────────────────────────
 
     /** 仅在没有本地屏幕的首次连接恢复全部标签；网络重连按每个标签自己的位置补发。 */
-    private fun restore(tokens: List<String>) {
-        if (nextTerm != 0 || sid < 0) return
+    private fun restore(event: JSONObject) {
+        if (sid < 0) return
+        val pending = tabs.value.filter { it.recovering }
+        if (pending.isNotEmpty()) {
+            val known = tabs.value.mapNotNull { it.token }.toSet()
+            val token = initialTerminals.recover(event, known, pending.size)
+            pending.forEach { it.recover(token) }
+            return
+        }
+        val tokens = initialTerminals.accept(event) ?: return
         val first = active.value
         val restored = listOf(first) + tokens.drop(1).map { Tab(++nextNumber, first.size) }
+        // 开任意一个标签之前就记下所有凭证；中途掉线也不能把剩下的标签当成新终端。
+        restored.forEachIndexed { index, tab -> tab.restoreToken(tokens[index]) }
         _tabs.value = restored
-        restored.forEachIndexed { index, tab -> tab.open(tokens.getOrNull(index)) }
+        restored.forEach { it.open() }
     }
 
     private fun initialSize(): Pair<Int, Int> {
@@ -363,7 +315,12 @@ class TerminalSession(
         val termError = MutableStateFlow<TermError?>(null)
         val scrolledBack = MutableStateFlow(false)
         val unread = MutableStateFlow(false)
-        val label = MutableStateFlow("#$number")
+        private val title = TabTitle(number)
+        val label = MutableStateFlow(title.text)
+        fun rename(name: String) {
+            title.custom = name.takeIf { it.isNotBlank() }
+            label.value = title.text
+        }
         val gestures = MutableSharedFlow<Gesture>(extraBufferCapacity = 8)
         internal val commands = TerminalCommands()
         var editing = false
@@ -374,17 +331,15 @@ class TerminalSession(
         var refresh: (() -> Unit)? = null
         var termId = 0
             private set
-        private var token: String? = null
+        internal var token: String? = null
+            private set
+        internal var recovering = false
+            private set
         private var received = 0L
         private var replay = 0L
         private var acked = 0L
         private var ackPending = false
-        private val timeout = Runnable {
-            if (sid >= 0 && termState.value == TermState.OPENING) {
-                termError.value = TermError("unavailable", "no answer (the remote Airhand may be too old for terminals)")
-                termState.value = TermState.FAILED
-            }
-        }
+        private var timeout: Runnable? = null
         private val ack = Runnable {
             ackPending = false
             if (termState.value == TermState.OPEN && received > acked) {
@@ -393,27 +348,75 @@ class TerminalSession(
             }
         }
 
-        internal fun open(savedToken: String? = null) {
+        internal fun restoreToken(savedToken: String?) {
+            token = savedToken
+        }
+
+        internal fun reconnect() {
+            if (termState.value == TermState.OPENING && token == null && (termId != 0 || recovering)) {
+                recovering = true
+                termId = 0
+                termError.value = null
+                waitForOpen()
+            } else open()
+        }
+
+        internal fun recover(savedToken: String?) {
+            recovering = false
+            cancelTimers()
+            if (savedToken != null) {
+                token = savedToken
+                open()
+            } else {
+                termError.value = TermError("openInterrupted", null)
+                termState.value = TermState.FAILED
+            }
+        }
+
+        internal fun open() {
             if (sid < 0 || screen == 0L || termState.value in listOf(TermState.EXITED, TermState.FAILED)) return
             cancelTimers()
-            if (savedToken != null) token = savedToken
             termId = ++nextTerm
+            _listReady.value = true
             termState.value = TermState.OPENING
+            termError.value = null
             command { Commands.terminalOpen(it, termId, size.first, size.second, token?.let { t -> t to received }, screen) }
-            main.postDelayed(timeout, OPEN_TIMEOUT_MS)
+            waitForOpen()
+        }
+
+        internal fun waitForOpen() {
+            timeout?.let(main::removeCallbacks)
+            val h = handle
+            val s = sid
+            val id = termId
+            val timer = Runnable {
+                if (closed || s < 0 || handle != h || sid != s || termId != id || termState.value != TermState.OPENING) return@Runnable
+                if (recovering) {
+                    recover(null)
+                } else if (id == 0) {
+                    termError.value = initialTerminals.timeout() ?: return@Runnable
+                    termState.value = TermState.FAILED
+                } else {
+                    // Keep accepting the one outstanding Opened.
+                    termError.value = TermError("openTimeout", null)
+                }
+            }
+            timeout = timer
+            main.postDelayed(timer, OPEN_TIMEOUT_MS)
         }
 
         internal fun event(e: JSONObject) {
             when (e.optString("type")) {
                 "terminalOpened" -> {
                     if (termState.value != TermState.OPENING) return
-                    main.removeCallbacks(timeout)
+                    cancelTimers()
                     val offset = e.optLong("offset")
-                    if (e.optBoolean("resumed") && offset > received) notice(R.string.terminal_gap)
-                    else if (!e.optBoolean("resumed") && token != null) notice(R.string.terminal_new_shell)
+                    if (offset > received) notice(R.string.terminal_gap)
                     token = e.optString("token")
-                    if (label.value == "#$number" && !e.isNull("number")) label.value = "#${e.getInt("number")}"
-                    replay = e.optLong("replay")
+                    title.number = e.getLong("number")
+                    label.value = title.text
+                    termError.value = null
+                    replay = e.getLong("replay")
                     received = offset
                     acked = offset
                     termState.value = TermState.OPEN
@@ -438,12 +441,14 @@ class TerminalSession(
                     }
                 }
                 "terminalExited" -> {
+                    if (termState.value != TermState.OPEN) return
                     cancelTimers()
                     token = null
                     exitCode.value = if (e.isNull("code")) null else e.optInt("code")
                     termState.value = TermState.EXITED
                 }
                 "terminalFailed" -> {
+                    if (termState.value != TermState.OPENING) return
                     cancelTimers()
                     val error = e.optString("error").ifBlank { "unavailable" }
                     if (error == "expired") token = null
@@ -456,11 +461,16 @@ class TerminalSession(
         private fun notice(res: Int) = Toast.makeText(app, "${label.value} · ${app.getString(res)}", Toast.LENGTH_LONG).show()
 
         fun restart() {
-            if (closed || screen == 0L) return
+            if (closed || sid < 0 || screen == 0L || termState.value !in listOf(TermState.EXITED, TermState.FAILED)) return
+            cancelTimers()
             Native.screenRelease(screen)
             screen = Native.screenCreate(size.first, size.second)
             token = null
+            title.number = null
+            label.value = title.text
             received = 0
+            replay = 0
+            acked = 0
             exitCode.value = null
             termError.value = null
             termState.value = TermState.OPENING
@@ -469,7 +479,8 @@ class TerminalSession(
         }
 
         private fun cancelTimers() {
-            main.removeCallbacks(timeout)
+            timeout?.let(main::removeCallbacks)
+            timeout = null
             main.removeCallbacks(ack)
             ackPending = false
         }
@@ -565,31 +576,21 @@ class TerminalSession(
     }
 
     /** 立即重试（等对方上线时用户点了"重试"） */
-    fun retryNow() = signal()
+    fun retryNow() = connection.retryNow()
 
     /** 断开这台电脑，释放本地屏幕；被控端继续运行。只有 closeTab 才结束程序。 */
     fun close() {
         if (closed) return
-        val (h, s) = handle to sid
+        connection.cancel()
         tabs.value.forEach { it.dispose() }
-        closed = true
-        signal()
-        if (h != 0L && s >= 0) {
-            thread(name = "airhand-close") {
-                Native.ctlCall(h, Commands.disconnect(s).toString())
-            }
-        }
         scope.cancel()
         _phase.value = RemoteSession.Phase.Closed
     }
 
     companion object {
         private const val TAG = "airhand"
-        private const val FIRST_SERVER_WAIT_MS = 12_000L
-        private const val RETRY_MS = 800L
-        private const val OFFLINE_RECHECK_MS = 60_000L
 
-        /** 开终端之后这么久没有回答：对方的 Airhand 多半太旧，不认识终端的消息 */
+        /** 等待首次终端列表或打开终端的答复。 */
         private const val OPEN_TIMEOUT_MS = 15_000L
 
         /** 一次最多粘贴这么多（和桌面一样） */

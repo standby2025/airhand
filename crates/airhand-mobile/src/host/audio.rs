@@ -76,7 +76,8 @@ impl AudioHub {
                 last: None,
             },
         );
-        drop(st);
+        // Publish while holding the same lock as unsubscribe: a different
+        // relay can add its first viewer as the previous one goes offline.
         if first {
             self.report_active(true);
         }
@@ -85,9 +86,7 @@ impl AudioHub {
     pub fn unsubscribe(&self, id: u64) {
         let mut st = self.st.lock().unwrap();
         let removed = st.subs.remove(&id).is_some();
-        let empty = st.subs.is_empty();
-        drop(st);
-        if removed && empty {
+        if removed && st.subs.is_empty() {
             self.report_active(false);
         }
     }

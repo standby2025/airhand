@@ -11,8 +11,15 @@ enum DebugHost {
     private static var timer: Timer?
 
     static func start() {
+        #if targetEnvironment(simulator)
+        guard runner == nil else { return }
         let r = HostRunner()
-        r.onFail = { Log.error("host self-test failed: \($0)") }
+        r.onFail = {
+            Log.error("host self-test failed: \($0)")
+            timer?.invalidate()
+            timer = nil
+            runner = nil
+        }
         r.start()
         runner = r
         var n = 0
@@ -53,6 +60,7 @@ enum DebugHost {
             }
             r.pushAudio(pcm, rate: 44100, ptsUs: Int64(now.seconds * 1_000_000))
         }
+        #endif
     }
 }
 #endif

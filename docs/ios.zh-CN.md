@@ -14,9 +14,11 @@
 
 ## 远程（控制别人）
 
-**多台服务器**：在**设置 → 服务器**配置主服务器，再点**添加服务器**，填写 `地址:端口`、可选的备注名和证书指纹。回到**远程**，在连接方式上方切换服务器。应用会记住选择；“我的设备”和证书按服务器分别保存，同一个控制码在不同服务器上是不同设备。切换不影响已打开的会话和重连，**共享本机**始终使用主服务器。
+**[局域网直连](usage.zh-CN.md#局域网直连)**：选择局域网，输入对方显示的 `IP:端口` 或扫描二维码。首次仍需输入局域网配对码。共享本机时，先在前台允许访问本地网络，再开始系统屏幕广播。无需中转，被控端仍只能被观看。
 
-在设置里点服务器可修改配置或移除额外服务器。改地址、指纹或移除前，先关闭该服务器上的会话；修改主服务器前先停止共享。移除会清除该服务器的证书记录，重新添加同一地址后，已保存的设备会再次显示。
+**多台服务器**：在**设置 → 服务器**里添加服务器，填写 `地址:端口`、可选的备注名和证书指纹。最多 16 台，彼此平级。**远程**页的选择只决定新连接使用的服务器和显示的设备列表，不影响已打开的会话和重连。同一个控制码在不同服务器上代表不同设备。
+
+改地址、指纹或移除前，先关闭该服务器上的远程会话。任何一台都能移除，包括最后一台。移除或替换地址会删除该地址的证书记录和本机共享凭证；重新添加同一地址后，已保存的远程设备会再次显示。新添加的服务器默认不共享本机。
 
 - 先选连接方式，再输入或粘贴对方的 **6 位控制码**。输满 6 位自动连接，连接中可以点**取消**。已有完整控制码时，切换方式不会自动重试，点**连接**才会重新发起。连上后才进入远程画面，失败原因显示在输入框下方。
 - **配对码**：第一次连接一台设备时要输入对方显示的 6 位配对码（弹出输入框），之后对方记住这台 iPhone / iPad。对方的身份变了（重装过，或者有人冒充）时也要重新配对
@@ -36,6 +38,7 @@
 
 - **常用**：查看连接信息和安全码，打开键盘、开关声音、旋转画面（iPhone）、切换触控板或触屏、适应屏幕（放大时）、发送文件，以及设置虚拟屏和防窥模式。**回到首页** 保留连接，点首页的会话卡片可返回。**断开** 直接结束会话，不再确认。
 - **影音**：画质预设和编码格式在「画质」；播放声音、被控端静音、音画同步和麦克风在「音频」。多屏时在「显示器」切换屏幕。
+- **传输分辨率**：在设置或会话画质菜单中选择。**自动**按显示区域的物理像素和预设上限请求画面，转屏或分屏稳定后再调整，不跟随软键盘或改变扩展屏尺寸。也可以指定短边上限，或选**原始**取消限制。原画预设使用原始，其他预设使用自动。实际画面仍受被控端和解码能力限制。
 - **操作**：「鼠标与触控」里可打开虚拟鼠标、锁定鼠标、设置本地光标；「键盘」里有快捷键或手机系统操作，还可开启**双击侧边线开关键盘**（默认关闭）。「剪贴板」可以发送或输入本机复制的文字。
 - **游戏**：控制电脑时配置游戏按键和手柄；控制手机时改为**按键**，可开关导航键。
 - **手势**：查看当前操作方式的手势说明。
@@ -68,12 +71,12 @@
 - **外接键盘**：按物理键发（游戏里按住 W 就是按住），系统拦下的组合键（⌘Tab、⌘空格、地球键）传不过去
 - **外接鼠标 / 触控板（iPad）**：移动、左右中键、侧键、滚轮直接对应远端；本机不显示系统指针，画的是对方的光标形状。对方隐藏了光标（游戏里转视角）或者打开了“锁定鼠标”时，**锁定指针**、发原始移动量；长按 Esc 放开（iPadOS 只在 App 全屏时允许锁定指针）
 - 控制手机时画面下方显示对方支持的**返回 / 主页 / 最近任务**，键盘打开时隐藏。**操作 → 键盘**里是对方手机支持的系统操作；控制电脑时快捷键按对方系统列出（Windows / macOS / Linux）
-- 控制电脑时，快捷键页可以添加自己的组合键、点铅笔修改、点“编辑”后拖动排序、删掉自己加的。列表存在这台 iPhone 或 iPad 上，按被控端的系统分开（Mac 的复制是 ⌘C，Windows 和 Linux 是 Ctrl+C），以后版本新加的内置快捷键会出现在最后
+- 控制电脑时，快捷键页可以添加自己的组合键、点铅笔修改、点“编辑”后拖动排序、删掉自己加的。列表存在这台 iPhone 或 iPad 上，按被控端的系统分开（Mac 的复制是 ⌘C，Windows 和 Linux 是 Ctrl+C）
 - 控制电脑并打开键盘时，特殊键那一排最右边的**快捷键**把系统键盘换成一格格的快捷键（同一份列表，也能添加、编辑），和系统键盘一样高；这时它变成**键盘**，点了换回来。特殊键一直在上面
 - **剪贴板**：对方复制的文字自动放进本机剪贴板；操作 → 剪贴板可以把本机复制的文字发到对方的剪贴板，或者直接打进对方的输入框（读本机剪贴板时 iOS 会问一次“允许粘贴”）
 - **文件**：对方复制的文件会提示“对方复制了 N 项”，点“保存到‘文件’”才传，存在“文件 › 我的 iPhone › Airhand”；常用 → 发送文件选好本机的文件，放进对方的剪贴板，到对方那里粘贴（复制时只发清单，粘贴时才传）
 - **声音**：对方的声音同步过来（Opus + 自适应抖动缓冲，和桌面版同一套做法）；**音画同步**看视频时打开。**麦克风**：对方能接收时（Windows、macOS 14.2+、Linux 被控端），菜单里打开就把本机的麦克风转发过去，开着系统的回声消除
-- **防窥模式**（Windows、Mac 被控端）：想每次连接都自动开启，在**被控电脑**的设置 → 本机 → 防窥模式里选择“远程桌面连接时自动开启”。手机上仍可手动开关。请等防窥页面显示已打开再操作；开启失败时还会弹出提示。详见[使用说明 → 防窥模式](usage.zh-CN.md#防窥模式)
+- **防窥模式**（Windows、Mac 被控端）：想每次连接都自动开启，在**被控电脑**的共享本机 → 防窥模式里选择“连接时自动开启”。手机上仍可手动开关。请等防窥页面显示已打开再操作；开启失败时还会弹出提示。详见[使用说明 → 防窥模式](usage.zh-CN.md#防窥模式)
 - 切到别的应用一会儿（复制个东西）再回来，会话不断；在后台久了 iOS 会挂起 App，回来时自动重连（带着重连凭证，不用再输配对码）。回到首页时画面降到每秒 5 帧，点首页顶部的卡片回到远程画面
 
 **[Windows 虚拟屏显示设置](usage.zh-CN.md#windows-虚拟屏显示设置)**：会话菜单 → 常用 → 虚拟屏显示设置。物理屏幕隔离、无屏补屏可跟随 iPhone 或 iPad 旋转、选预设或手输宽高；也可单独调 Windows 缩放。建议在开启隔离前选好尺寸。隐私屏保不切换显示器。
@@ -104,11 +107,11 @@
 
 ## 共享本机（被看）
 
-“共享本机”页点 **开始共享屏幕**，在系统弹窗里选“开始直播”。开始后：
+逐台选择要共享本机的服务器。这个选择与**远程**页无关，也不会自动开始录屏。在“共享本机”页点 **开始共享屏幕**，在系统弹窗里选“开始直播”。所有启用的服务器共用一次 ReplayKit 广播，看到的是同一个屏幕。
 
-- 大字显示本机的**控制码**（固定不变，直到点“更换控制码”）和**配对码**，可以复制、分享（分享的文字里两个码都有）
-- 有设备连上来时弹出**通知**（谁、从哪个 IP、安全码），“正在查看本机”列出它们，可以**全部断开**
-- 配对码、忘掉已配对的设备、更换控制码和电脑、Android 一样
+- 每台服务器分别显示**控制码**、**配对码**、配对记录和观看者。发邀请前先核对地址。在某台服务器上换码、忘掉配对或断开观看者，只影响这一台。
+- 广播期间再启用一台，确认后它就能立即接受连接。关闭一台只断开这台上的连接，保留控制码和配对记录。关闭最后一台会结束系统广播。
+- 有设备连上来时会收到通知。可以断开一台服务器上的观看者，也可以全部断开。
 - 对方只能**看**（iOS 不允许别的应用注入触摸），看得到画面、听得到本机正在播放的声音（不会录麦克风）；控制端会提示“对方是 iPhone / iPad，只能看不能操作”
 - 屏幕转到横屏时画面跟着转正；画面静止时不编码，停下后补几帧让文字清楚
 - 共享在系统的**屏幕广播扩展**里进行：切到别的 App 也照样共享，状态栏左上角是红色的录制标记；点“停止共享”或者点那个红色标记都能停止
@@ -125,7 +128,7 @@ iOS 不允许 App 自己安装新版本，发布的 IPA 也没有正式签名：
 
 ## 数据保存在哪里
 
-设置、保存的设备、本机的端到端加密身份、控制码、配对状态、游戏按键方案都在 App Group（`group.app.airhand.ios`）的共享目录里，只有 Airhand 自己和它的屏幕广播扩展能读，不备份，**卸载时系统一并删除**。收到的文件在 App 自己的“文稿/Airhand”里（“文件” App 能看到）。日志写到系统日志（子系统 `app.airhand`，Mac 上用“控制台” App 看）。
+Airhand（`app.airhand.ios`）和屏幕广播扩展（`app.airhand.ios.broadcast`）共用私有 App Group `group.app.airhand.ios`。设置、保存的设备、控制端身份、每台服务器的被控端身份、控制码及取回密钥、配对状态和游戏按键方案保存在这里，不备份，**卸载时系统一并删除**。收到的文件在 App 自己的“文稿/Airhand”里（“文件” App 能看到）。日志写到系统日志（子系统 `app.airhand`，Mac 上用“控制台” App 看）。
 
 ## 构建
 
@@ -138,14 +141,14 @@ iOS 不允许 App 自己安装新版本，发布的 IPA 也没有正式签名：
 ```bash
 cd ios
 # 没有正式签名的 IPA（只做了 ad-hoc 签名，带着 App Group 等权限）：build/Airhand.ipa
-AIRHAND_SERVER=relay.example.com:4433 AIRHAND_SERVER_FP=<指纹> scripts/build-ipa.sh
+AIRHAND_SERVER=relay.example.com:4433 AIRHAND_SERVER_FP="<指纹>" scripts/build-ipa.sh
 
 # 用自己的 Apple 开发者账号签名（Xcode 里登录过这个账号），生成能直接安装的 build/export/Airhand.ipa
-TEAM_ID=<团队 ID> EXPORT_METHOD=development AIRHAND_SERVER=... AIRHAND_SERVER_FP=... scripts/build-ipa.sh
+TEAM_ID="<团队 ID>" EXPORT_METHOD=development AIRHAND_SERVER=... AIRHAND_SERVER_FP=... scripts/build-ipa.sh
 # EXPORT_METHOD 还可以是 ad-hoc（登记过的设备）、app-store-connect（TestFlight / App Store）、enterprise
 ```
 
-在 Xcode 里开发：`xcodegen generate` 之后打开 `ios/Airhand.xcodeproj`。构建阶段会调用 `scripts/build-rust.sh` 按当前的 SDK 编译包含原生终端模拟器的 Rust 核心（`ios/native`，静态库在 `ios/build/rust/<平台>/`）。
+在 Xcode 里开发：在 `ios/` 里运行 `xcodegen generate`，打开 `Airhand.xcodeproj`。构建阶段调用 `scripts/build-rust.sh`，按当前的 SDK 编译 `native/` 里的 C 接口包装和共用的 `airhand-mobile`、`airhand-terminal`，静态库在 `build/rust/<平台>/`。
 
 ### 安装
 
@@ -177,46 +180,43 @@ flowchart TB
 
 - **一份网络代码**：`crates/airhand-mobile` 是 Android 和 iOS 共用的手机核心（控制端服务的包装、被控端的服务器连接和会话、在途控制和码率、剪贴板文件），Android 在 `android/native` 里包一层 JNI，iOS 在 `ios/native` 里包一层 C 接口（`ios/native/include/airhand.h`，Swift 里 `import AirhandCore`）。命令、事件和 Android 一样是 JSON；会话数据是媒体包（Rust 的内存直接交给 Swift，不再复制）；Rust 不回调 Swift，Swift 的线程阻塞地 `poll`
 - **控制端**和 Android 版是同一套逻辑（`ios/Airhand/Controller/RemoteSession.swift` 对应 `RemoteSession.kt`）：断线自动重连、对方离线时等它上线、凭证作废时的处理、后台降帧、放大时要更清楚的画面
-- **画面**：Annex-B 换成长度前缀、参数集做成格式描述（AV1 从序列头拼 av1C），`VTDecompressionSession` 实时模式同步解码，解完标记“立即显示”交给 `AVSampleBufferDisplayLayer`，不排队等时钟。送进解码器后确认（音画同步时在有界等待队列里确认）；格式、参数集变了，出错，回到前台时重建解码器，从关键帧开始。本机能硬件解码哪些格式（H.264 总是；HEVC、AV1 看芯片）就告诉对方用哪些，按 AV1 > HEVC > H.264 选
+- **画面**：默认优先 RIV，其次 AV1、HEVC、H.264。Rust 解码无损桌面，Metal 纹理只更新变化区域。视频层由 `VTDecompressionSession` 同步解码，局部视频通过 Core Image 合成，整屏视频直接交给 `AVSampleBufferDisplayLayer`。视图恢复、丢失依赖或出错时从关键帧重建。
+- **RIV 共享**：连续运动沿用 VideoToolbox 整屏编码。考虑广播扩展的内存上限，混合模式只在不超过 1,048,576 像素时尝试静止无损补清；更高分辨率保留视频路径。无共同视频格式时缩小到约百万像素后用纯无损。
 - **声音**：Opus 用系统的 AudioToolbox 解码（不额外带 libopus），抖动缓冲、变速、音画同步时钟和 Android / 网页版是同一套算法；一个 `AVAudioEngine` 同时负责播放和麦克风（同一个引擎才能做回声消除）
 - **输入**：手势（`Gestures.swift`，和 `Gestures.kt` 同一套规则）、软键盘（看不见的输入框，等输入法组完字再发）、外接键盘（HID 键码 → `KeyboardEvent.code`）、外接鼠标（`GCMouse` 的原始移动量、`UIHoverGestureRecognizer` 的位置、锁定指针）、游戏按键，最后都是协议里的输入事件，每 8 ms 合并成一批发出去
 - **被控端**在屏幕广播扩展里（App 切到后台也照样共享）：`Shared/HostRunner.swift` 把 ReplayKit 交来的画面按方向转正、缩到对方要的短边上限，用 VideoToolbox 低延迟模式（H.264 / HEVC，无 B 帧，只在需要时出关键帧）编码；声音重采样到 48 kHz、每 20 ms 一包 Opus，没有声音时不发。在途控制、码率、关键帧都由 Rust 的 `VideoHub` 决定（和 Android 被控端相同）。扩展的内存上限很小（约 50 MB），只保留编码需要的几个缓冲区
-- **App 和扩展之间**：设置、身份、控制码、配对状态放在 App Group 的共享目录里；扩展把实时状态（服务器、控制码、配对码、谁在看）写进 `host-live.json`，App 的命令（断开所有人、更换控制码、换配对码、忘掉配对、停止）写进 `host-command.json`，各自用 Darwin 通知叫对方去读
+- **App 和扩展之间**：App 负责写设置。App Group 里的 `host-profiles.json` 按地址存储共享凭证和证书记录，`host-live.json` 保存广播心跳、注册状态和命令队列。双方加锁更新，用 Darwin 通知对方读取。命令和事件除了核对地址，还要匹配本次注册。
 - 被控端在 `HostHello` 里报告平台 `ios`（协议里新增的平台）：桌面、网页和 Android 控制端据此不显示鼠标模式、提示“只能看”
 
 ## 测试
 
 ```bash
-# 仓库根目录：Rust（协议、链路库、手机核心、服务器）
-cargo test
+# 仓库根目录：Rust（协议、链路库、手机核心、终端、中转服务器）
+cargo test --locked
 
 # ios/：Swift 单元测试（模拟器）：和 Rust / TypeScript / Kotlin 共用的协议样例（媒体包、输入事件、命令）、
 # Annex-B、AV1 的 av1C、Opus 编解码、抖动缓冲、手势
-xcodegen generate
+cd ios && xcodegen generate
 xcodebuild -project Airhand.xcodeproj -scheme Airhand -sdk iphonesimulator \
   -destination 'platform=iOS Simulator,name=iPhone 17' test
 ```
 
-不用真机也能把控制端从头到尾测一遍：本机起一个服务器和一台模拟的被控端（彩色测试画面，OpenH264 编码，走和 iPhone 被控端相同的网络代码），模拟器里的 App 连上它：
+不用真机也能测试控制端：先启动[本机测试中转](development.zh-CN.md#测试)，再从**仓库根目录**运行共享示例 `crates/airhand-mobile/examples/synthetic_host.rs`。它用 OpenH264 编码彩色测试画面，走和 iPhone 被控端相同的网络代码。
 
 ```bash
-# 仓库根目录：启动一个不固定证书的服务器
-cargo build -p airhand-server
-AIRHAND_CERT=target/e2e/cert.pem AIRHAND_KEY=target/e2e/key.pem ./target/debug/airhand-server &
-# ios/native/：模拟的被控端，打印控制码、配对码，以及收到的输入事件
-cargo run --release --example fake_host
-# ios/：编译、装到模拟器上（服务器默认 127.0.0.1:4433）、直接连上那个控制码
-scripts/sim-run.sh -AirhandConnect <控制码> -AirhandPairing <配对码>
+cargo run --locked --release -p airhand-mobile --features synthetic-host --example synthetic_host -- --server 127.0.0.1:4433
+# 在另一个终端的仓库根目录运行，填入上面打印的控制码和配对码：
+ios/scripts/sim-run.sh -AirhandConnect "<控制码>" -AirhandPairing "<配对码>"
 ```
 
-调试构建还认这些启动参数：`-AirhandSelfTest 1`（连上后模拟一串手势和键盘输入，看 `fake_host` 打印的输入事件）、`-AirhandNoTips 1`、`-AirhandOpenMenu 1`、`-AirhandKeyboard 1`、`-AirhandGame 1`、`-AirhandEditGame 1`、`-AirhandTab share|settings`。
+调试构建还认这些启动参数：`-AirhandSelfTest 1`（连上后模拟一串手势和键盘输入，看 `synthetic_host` 打印的输入事件）、`-AirhandNoTips 1`、`-AirhandOpenMenu 1`、`-AirhandKeyboard 1`、`-AirhandGame 1`、`-AirhandEditGame 1`、`-AirhandTab share|settings`。
 
 模拟器里没有屏幕广播，被控端用 `-AirhandHostSelfTest 1` 测：App 用合成的画面（走动的彩条）和声音（440 Hz）跑一遍和广播扩展相同的 `HostRunner`，“共享本机”页显示控制码和配对码，再用 Android 核心里的协议级控制端连上去，统计收到的画面和声音：
 
 ```bash
-scripts/sim-run.sh -AirhandHostSelfTest 1 -AirhandTab share
-# android/native/
-cargo run --release --example probe -- <控制码> 8 --audio --pairing <配对码> --server 127.0.0.1:4433
+# 仓库根目录
+ios/scripts/sim-run.sh -AirhandHostSelfTest 1 -AirhandTab share
+cd android/native && cargo run --release --example probe -- "<控制码>" 8 --audio --pairing "<配对码>" --server 127.0.0.1:4433
 ```
 
 两台模拟器（例如 iPhone 做被控端、iPad 做控制端）也可以互相连。
@@ -231,5 +231,5 @@ cargo run --release --example probe -- <控制码> 8 --audio --pairing <配对�
 - 锁定鼠标指针只在 iPad 上、App 全屏时可以；iPhone 接鼠标也能用，但不能锁定
 - 外接键盘的 ⌘Tab、⌘空格、地球键等被系统拦下，传不过去（用菜单里的快捷键）
 - 读本机剪贴板（操作 → 剪贴板）时 iOS 会弹一次“允许粘贴”
-- 局域网直连要“本地网络”权限，第一次直连时系统会问；不允许的话画面一直走中转（或者公网 IPv6）
+- 局域网连接需要“本地网络”权限，拒绝后不会改走中转。使用控制码的会话仍可经中转或其他可用路径传输。
 - 在只有 IPv6 的网络（例如部分移动网络的 NAT64）上，服务器地址请填域名：填 IPv4 地址时系统不会合成 NAT64 地址，连不上

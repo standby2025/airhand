@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use airhand_proto::datagram;
 use airhand_proto::framing;
-use airhand_proto::handshake::{Confirm, ExtensionPosition, PublicKey, SessionMode};
+use airhand_proto::handshake::{Confirm, PublicKey, SessionMode};
 use airhand_proto::session::{
     ControllerDatagram, ControllerMsg, DirectOffer, HostDatagram, InputEvent, MAX_CLIPBOARD_TEXT,
     QualitySettings, StreamView,
@@ -30,18 +30,18 @@ use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
-use super::Incoming;
 use super::clock::InputClock;
 use super::queue::{self, Outbox};
 use super::session::{Acks, MicSink, Request};
 use super::write::{FrameStreams, Writers, write_all};
+use super::{Incoming, Origin};
 use crate::audio::Unbundler;
 use crate::direct;
 use crate::files::Files;
-use crate::lanes::{Via, first_stream, open_lane};
+use crate::lanes::{ReceivedDatagram, Via, handshake_stream, open_lane};
 use crate::merge::Merge;
 use crate::paths::{DatagramSender, Paths};
-use crate::secure::{self, Admission, Gate, Opener, ResponderParams, STEP_TIMEOUT};
+use crate::secure::{self, Admission, Gate, Opener, Scope};
 use crate::tasks::OwnedTask;
 use crate::transport::{next_msg, open_datagram};
 use airhand_proto::files::FileMsg;
@@ -89,6 +89,8 @@ pub struct ControllerReceiver {
     express: Express,
 }
 
+type CaptureClock = fn(Instant) -> u64;
+
 impl ControllerReceiver {
     pub(crate) fn new(
         control: mpsc::Receiver<Request>,
@@ -135,6 +137,11 @@ impl ControllerReceiver {
         let _ = self.express.acks.set(acks);
     }
 
+    /// 平台的采集时钟，一次设置。读任务在此之前仍能回答不带采集时间的 Pong。
+    pub(super) fn set_capture_clock(&self, clock: CaptureClock) {
+        let _ = self.express.capture_clock.set(clock);
+    }
+
     /// 仅在允许控制时转交麦克风数据报。
     pub fn set_mic(&self, mic: Option<Arc<dyn MicSink>>) {
         *self.express.mic.lock().unwrap() = mic;
@@ -157,7 +164,8 @@ impl ControllerReceiver {
 /// * 任何消息都记下收到的时刻，会话据此发现失联（[`super::PEER_TIMEOUT`]）。
 #[derive(Clone)]
 pub(crate) struct Express {
-    pong: Arc<dyn Fn(u64) + Send + Sync>,
+    pong: Arc<dyn Fn(HostDatagram) + Send + Sync>,
+    capture_clock: Arc<OnceLock<CaptureClock>>,
     acks: Arc<OnceLock<Arc<dyn Acks>>>,
     mic: Arc<Mutex<Option<Arc<dyn MicSink>>>>,
     camera: watch::Sender<Option<crate::camera::Frame>>,
@@ -169,9 +177,10 @@ pub(crate) struct Express {
 
 impl Express {
     /// `pong`：回一个 Pong（发成控制数据报）
-    pub(crate) fn new(pong: impl Fn(u64) + Send + Sync + 'static) -> Self {
+    pub(crate) fn new(pong: impl Fn(HostDatagram) + Send + Sync + 'static) -> Self {
         Self {
             pong: Arc::new(pong),
+            capture_clock: Arc::default(),
             acks: Arc::default(),
             mic: Arc::default(),
             camera: watch::Sender::new(None),
@@ -198,11 +207,22 @@ impl Express {
         *self.heard.lock().unwrap() = tokio::time::Instant::now();
     }
 
-    /// 一个控制数据报
+    #[cfg(test)]
     pub(crate) fn datagram(&self, m: ControllerDatagram) {
+        self.datagram_at(m, Instant::now());
+    }
+
+    /// 一个控制数据报
+    fn datagram_at(&self, m: ControllerDatagram, received: Instant) {
         self.heard();
         match m {
-            ControllerDatagram::Ping { t } => (self.pong)(t),
+            ControllerDatagram::Ping { t } => {
+                // 取本机收、发的中点对齐控制端的中点，避免信箱排队使时钟差偏向一边。
+                let capture_us = self.capture_clock.get().map(|clock| {
+                    clock(received + Instant::now().saturating_duration_since(received) / 2)
+                });
+                (self.pong)(HostDatagram::Pong { t, capture_us });
+            }
             // 没有这一路：不管
             ControllerDatagram::Ack { stream, .. }
             | ControllerDatagram::Lost { stream, .. }
@@ -276,7 +296,12 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::RequestKeyframe { after, stream } => {
             Request::Keyframe(Some((stream, after)))
         }
-        ControllerMsg::SelectDisplay { index } => Request::View(vec![StreamView::display(index)]),
+        ControllerMsg::ViewReady(shown) => {
+            if shown.is_empty() || shown.len() > MAX_STREAMS as usize {
+                return None;
+            }
+            Request::ViewReady(shown)
+        }
         ControllerMsg::Application { id, size: None } => Request::Application(id),
         ControllerMsg::Application {
             id,
@@ -304,7 +329,6 @@ pub(crate) fn request(m: ControllerMsg) -> Option<Request> {
         ControllerMsg::Mic { enabled } => Request::Mic(enabled),
         ControllerMsg::Camera { generation } => Request::Camera(generation),
         ControllerMsg::Privacy { on } => Request::Privacy(on),
-        ControllerMsg::Extend { on } => Request::Extend(on),
         ControllerMsg::OrientExtension { landscape } => Request::OrientExtension(landscape),
         ControllerMsg::PositionExtension(position) => Request::PositionExtension(position),
         ControllerMsg::VirtualDisplay(settings) => {
@@ -377,7 +401,6 @@ pub struct Admitted {
     /// 开始时要不要防窥模式（见 `airhand_proto::session` 的"防窥模式"）
     pub privacy: bool,
     pub mode: SessionMode,
-    pub extension_position: Option<ExtensionPosition>,
 }
 
 impl HostStreams {
@@ -392,19 +415,30 @@ impl HostStreams {
     ) -> Result<(Self, Admitted)> {
         let session_id = inc.session_id;
         let conn = &inc.conn;
-        let (mut inbox, registration) = inc.router.register(session_id);
+        let ((mut inbox, registration), scope, local) = match &inc.origin {
+            Origin::Relay { router, code } => {
+                (router.register(session_id), Scope::Relay(*code), None)
+            }
+            Origin::Lan { config, binding } => (
+                crate::lanes::Registration::lan(conn, session_id),
+                Scope::Lan(binding),
+                Some(config.as_ref()),
+            ),
+        };
         // 握手的回答写进本端的控制通道；控制端要等收到回答才开它的，用到时再等
         let mut send = open_lane(conn, session_id, SessionLane::Control).await?;
-        let (r, control_in) = secure::respond(
+        let (r, control_in) = secure::respond_for(
             &inc.init,
             &mut send,
-            first_stream(&mut inbox.control, STEP_TIMEOUT),
-            ResponderParams {
-                code: inc.code,
-                gate,
-            },
+            handshake_stream(conn, &mut inbox.control),
+            scope,
+            gate,
+            local,
         )
         .await?;
+        if local.is_some() {
+            crate::lan::admitted(conn);
+        }
         let admitted = Admitted {
             key: r.secured.peer,
             name: r.intro.name.chars().take(64).collect(),
@@ -421,7 +455,6 @@ impl HostStreams {
                 .collect(),
             privacy: r.intro.privacy,
             mode: r.intro.mode,
-            extension_position: r.intro.extension_position,
         };
         info!(
             session_id,
@@ -449,7 +482,7 @@ impl HostStreams {
             .unzip();
         let (audio_tx, audio_rx) = mpsc::channel(audio_queue);
         // 两条路：直连通了由直连任务接上，画面、声音走哪条也由它决定（没有直连时一直是中转）
-        let paths = Paths::new(conn.clone());
+        let paths = Paths::primary_path(conn.clone(), local.is_some());
         let writer = OwnedTask(tokio::spawn(write_all(Writers {
             session_id,
             paths: paths.clone(),
@@ -462,7 +495,7 @@ impl HostStreams {
         // 控制端的控制通道握手时已经等到了的（Noise_XX）先放进去，没等到的（Noise_IK）之后从信箱来
         let mut control = Merge::new(SessionLane::Control, r.opener, inbox.control);
         if let Some(s) = control_in {
-            control.add(s, Via::Relay)?;
+            control.add(s, Via::Primary)?;
         }
         let bulk = Merge::new(SessionLane::Bulk, secured.bulk.opener, inbox.bulk);
         let capacity = 4 * 1024 * 1024 / SessionLane::Control.max_frame_size();
@@ -471,8 +504,7 @@ impl HostStreams {
         let (confirm_tx, confirm_rx) = oneshot::channel();
         let datagrams = DatagramSender::new(session_id, paths.clone(), secured.datagrams.sealer);
         let pong = datagrams.clone();
-        let express =
-            Express::new(move |t| pong.send(&HostDatagram::Pong { t })).with_frames(frames);
+        let express = Express::new(move |m| pong.send(&m)).with_frames(frames);
         let incoming = ControllerReceiver::new(control_rx, bulk_rx, confirm_rx, express.clone());
         let (answers_tx, answers) = mpsc::channel(4);
         let (echoes_tx, echoes) = mpsc::channel(ECHO_QUEUE);
@@ -494,12 +526,12 @@ impl HostStreams {
         if let Some(files) = &files {
             files.set_paused(admitted.mode == SessionMode::ViewOnly);
         }
-        let policy = r.intro.route.unwrap_or_default();
+        let policy = r.intro.route;
         // 仅中转从源头跳过候选收集和交换，不只是禁止切换媒体。
         let direct = inc
             .direct
             .as_ref()
-            .filter(|_| !action_only && policy != RoutePolicy::RelayOnly)
+            .filter(|_| local.is_none() && !action_only && policy != RoutePolicy::RelayOnly)
             .map(|link| {
                 OwnedTask(tokio::spawn(direct::host::run(direct::host::Session {
                     policy,
@@ -536,6 +568,20 @@ impl HostStreams {
             echoes: echoes_tx,
         };
         let reader = OwnedTask(tokio::spawn(async move {
+            if action_only {
+                // No clipboard, camera or data messages for a one-shot
+                // action. In particular a relay can reset the unused bulk
+                // stream as soon as the controller receives the result.
+                let mut control = readers.control;
+                if confirmed(&mut control).await? {
+                    let _ = readers.confirm.send(());
+                    anyhow::ensure!(
+                        control.next().await?.is_none(),
+                        "unexpected device action command"
+                    );
+                }
+                return Ok(());
+            }
             tokio::select! {
                 r = read_all(readers) => r,
                 () = camera => Ok(()),
@@ -564,7 +610,7 @@ impl HostStreams {
         self.started.clone()
     }
 
-    /// 结束会话：等写任务把排好队的数据（例如 Bye）发完（最多 1 秒），返回会话的结果
+    /// 结束会话：等对方收到最后的回复并让写任务发完排队的数据（合计最多 1 秒），返回会话的结果
     ///（`result` 是会话自己的结果；会话正常结束时，读任务的错误也算进来：例如控制端的确认解不开）
     pub async fn close(self, session_id: u64, result: Result<()>) -> Result<()> {
         let HostStreams {
@@ -580,6 +626,7 @@ impl HostStreams {
             started: _,
             _registration,
         } = self;
+        incoming.set_mic(None);
         // 剪贴板里的文件手里也有一个 Outbox：停下给到一半的、取到一半的，放开它
         if let Some(f) = files {
             f.close();
@@ -589,11 +636,27 @@ impl HostStreams {
             d.abort();
             let _ = (&mut d.0).await;
         }
+        // 任一方向的控制流结束，中转就会拆掉整个会话。先保持两头开放，等控制端收到
+        // Bye / 设备操作结果后主动结束。否则 QUIC 还没送出排队的 Bye，取消注册就会
+        // 让控制端误以为是网络故障、反复重连。对方先断开的情况下读任务已经结束。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let read = if result.is_ok() {
+            tokio::time::timeout(Duration::from_millis(500), &mut reader.0)
+                .await
+                .ok()
+        } else {
+            None
+        };
         drop((out, video, audio, incoming));
-        reader.abort();
-        let read = (&mut reader.0).await;
+        let read = match read {
+            Some(r) => r,
+            None => {
+                reader.abort();
+                (&mut reader.0).await
+            }
+        };
         if !writer.0.is_finished() {
-            let _ = tokio::time::timeout(Duration::from_secs(1), &mut writer.0.0).await;
+            let _ = tokio::time::timeout_at(deadline, &mut writer.0.0).await;
         }
         let result = match result {
             Ok(()) => match read {
@@ -621,7 +684,7 @@ struct Readers {
     /// 剪贴板文件处理端。
     files: Option<Files>,
     /// 控制数据报（Ping、确认、回声）：从哪条路来、整个数据报，和它们的解密端
-    datagrams: (mpsc::Receiver<(Via, Bytes)>, Opener),
+    datagrams: (mpsc::Receiver<ReceivedDatagram>, Opener),
     /// 控制端麦克风的声音数据报（整个数据报，还是密文）和它们的解密端
     mic: (mpsc::Receiver<Bytes>, Opener),
     express: Express,
@@ -638,6 +701,15 @@ struct Readers {
 /// 读控制端的控制通道（第一帧是确认）、大块通道、控制数据报和声音数据报：Ping、确认、麦克风的声音就地处理
 /// （[`Express`]），直连的回答、探测的回声交给直连任务，其它的换成请求交给会话。四样各读各的：会话的主循环慢了
 /// （请求的信箱满了），Pong、确认和声音照样不等
+async fn confirmed(control: &mut Merge) -> Result<bool> {
+    let Some(first) = control.next().await? else {
+        return Ok(false);
+    };
+    let _: Confirm = framing::decode_known(&first.data)
+        .context("the controller's first frame isn't a handshake confirmation")?;
+    Ok(true)
+}
+
 async fn read_all(r: Readers) -> Result<()> {
     let Readers {
         session_id,
@@ -656,8 +728,8 @@ async fn read_all(r: Readers) -> Result<()> {
     // Ping 和输入都是"晚到了多久"的样本（见 InputClock）
     let clock = Mutex::new(InputClock::default());
     let dgrams = async {
-        while let Some((via, d)) = datagrams.recv().await {
-            let Some(m) = open_datagram::<ControllerDatagram>(&mut opener, &d) else {
+        while let Some(d) = datagrams.recv().await {
+            let Some(m) = open_datagram::<ControllerDatagram>(&mut opener, &d.data) else {
                 continue;
             };
             match m {
@@ -666,13 +738,13 @@ async fn read_all(r: Readers) -> Result<()> {
                 }
                 // 没有直连时没人收（也不会有回声），丢掉就是了
                 ControllerDatagram::Echo { t } => {
-                    let _ = echoes.try_send((via, t));
+                    let _ = echoes.try_send((d.via, t));
                 }
                 ControllerDatagram::Ack { .. }
                 | ControllerDatagram::Lost { .. }
                 | ControllerDatagram::Report { .. } => {}
             }
-            express.datagram(m);
+            express.datagram_at(m, d.received);
         }
         std::future::pending::<Result<()>>().await
     };
@@ -736,11 +808,9 @@ async fn read_all(r: Readers) -> Result<()> {
     };
     let control = async {
         // 第一帧是控制端的确认（见 airhand_proto::handshake 的"确认"）：解得开它，这个控制端才是真的在连
-        let Some(first) = control.next().await? else {
+        if !confirmed(&mut control).await? {
             return Ok(());
-        };
-        let _: Confirm = framing::decode_known(&first.data)
-            .context("the controller's first frame isn't a handshake confirmation")?;
+        }
         express.heard();
         let _ = confirm.send(());
         // 这一串过时的输入已经换成了一个"释放所有按键"
@@ -825,6 +895,7 @@ mod tests {
     /// 控制端的消息变成什么请求：不认识的输入事件去掉，空了就不交；太大的剪贴板不交；要关键帧带着序号
     #[test]
     fn controller_messages_become_requests() {
+        use airhand_proto::handshake::ExtensionPosition;
         use airhand_proto::session::{MouseButton, QualitySettings};
         let unknown = InputEvent::MouseButton {
             button: MouseButton::Unknown(9),
@@ -857,9 +928,11 @@ mod tests {
             }),
             Some(Request::Keyframe(Some((2, 7))))
         );
-        // 只看一个显示器是看哪几个显示器的简便说法；太长的不要
+        // 单屏和多屏共用 View
         assert_eq!(
-            request(ControllerMsg::SelectDisplay { index: 3 }),
+            request(ControllerMsg::View {
+                streams: vec![StreamView::display(3)]
+            }),
             Some(Request::View(vec![StreamView::display(3)]))
         );
         let size = [1200, 900];
@@ -895,10 +968,6 @@ mod tests {
         assert_eq!(
             request(ControllerMsg::HostMute { on: true }),
             Some(Request::HostMute(true))
-        );
-        assert_eq!(
-            request(ControllerMsg::Extend { on: true }),
-            Some(Request::Extend(true))
         );
         assert_eq!(
             request(ControllerMsg::OrientExtension { landscape: false }),
@@ -1023,7 +1092,13 @@ mod tests {
         assert_eq!(incoming.silent_for(), Duration::from_secs(10));
         express.datagram(ControllerDatagram::Ping { t: 5 });
         assert_eq!(incoming.silent_for(), Duration::ZERO);
-        assert_eq!(*pongs.lock().unwrap(), [5]);
+        assert_eq!(
+            *pongs.lock().unwrap(),
+            [HostDatagram::Pong {
+                t: 5,
+                capture_us: None,
+            }]
+        );
 
         tokio::time::advance(Duration::from_secs(10)).await;
         express.heard();
@@ -1220,14 +1295,16 @@ mod tests {
                 framing::frame(&[0u8; 40])
             };
             send.write_all(&first).await.unwrap();
-            let mut next = framing::encode(&ControllerMsg::SelectDisplay { index: 3 });
+            let mut next = framing::encode(&ControllerMsg::View {
+                streams: vec![StreamView::display(3)],
+            });
             sealer.seal_frame(&mut next).unwrap();
             send.write_all(&next).await.unwrap();
             // 对方写了东西，这边才接得到这条流
             frames_tx
                 .send(crate::lanes::LaneStream {
                     recv: server.accept_uni().await.unwrap(),
-                    via: Via::Relay,
+                    via: Via::Primary,
                 })
                 .ok();
 

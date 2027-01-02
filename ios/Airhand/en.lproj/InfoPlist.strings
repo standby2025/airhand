@@ -1,0 +1,3 @@
+"NSCameraUsageDescription" = "Airhand uses the camera only when you scan a LAN address to connect to a device.";
+"NSLocalNetworkUsageDescription" = "Connect directly to devices on your local network and share video and audio with authorized devices during a screen broadcast.";
+"NSMicrophoneUsageDescription" = "Airhand forwards audio to the remote computer for calls or voice input only when you enable the microphone.";

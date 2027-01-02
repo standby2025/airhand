@@ -1,4 +1,4 @@
-//! Airhand 客户端一侧的链路，桌面客户端（`client/src-tauri`）、网页控制台（`web/`）和 Android（`android/native`）共用：
+//! Airhand 客户端一侧的链路，桌面、网页控制台、Android 和 iOS 共用：
 //!
 //! * [`net`]：QUIC 连接、证书固定、版本握手、断线重连；
 //! * [`wire`]：从流里读写长度前缀帧（帧的格式和消息的编解码在 `airhand_proto::framing`，那边不碰 IO）；
@@ -8,9 +8,9 @@
 //!   [`merge`]：几条路上的帧按计数排好；[`transport`]：两端共用的通道写任务和消息读取；
 //! * [`udp`]：收发缓冲区调大了的 UDP socket（中转服务器也用）；
 //! * [`direct`]：中转之外两端之间的直连（打洞、TLS 只认对方的证书指纹、画面走哪条路）；
+//! * [`lan`]：独立的局域网监听和拨号，不需要注册、打洞或转发；
 //! * [`controller`]：控制端服务与会话。与界面无关：界面的命令是 [`controller::Command`]，
 //!   画面和事件交给 [`controller::SessionUi`]；
-//! * [`console`]（feature `console`）：控制台和控制端服务之间的 WebSocket 协议，桌面版和网页版共用；
 //! * [`host`]：被控端与服务器的连接和会话（协议层的事在这里，采集、编码、注入输入由各平台实现 [`host::Platform`]）；
 //! * [`files`]：剪贴板里的文件（复制时只发清单，粘贴时才传内容），两端共用；
 //! * [`flow`]：被控端的在途控制（按字节）和码率控制（按排队时延和带宽估计）；[`refs`]：每一帧参考哪一帧、
@@ -31,8 +31,6 @@ mod audio;
 mod camera;
 #[cfg(feature = "client")]
 mod clock;
-#[cfg(feature = "console")]
-pub mod console;
 #[cfg(feature = "client")]
 pub mod controller;
 #[cfg(feature = "client")]
@@ -43,6 +41,8 @@ pub mod files;
 pub mod flow;
 #[cfg(feature = "client")]
 pub mod host;
+#[cfg(feature = "client")]
+pub mod lan;
 #[cfg(feature = "client")]
 pub mod lanes;
 #[cfg(feature = "client")]

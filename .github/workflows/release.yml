@@ -8,7 +8,7 @@
 #
 # 自动更新：发布的客户端都编译进 AIRHAND_UPDATE_REPO = 这个仓库，从它的 Releases 检查更新：正式版通道只看标成 Latest 的，
 # 预发布版通道也看 Pre-release。桌面和 Android 配置了更新公钥后只按签名清单校验；没配置时仅直连，用 GitHub 的摘要或 SHA256SUMS.txt。
-# 所以改文件名时要一起改客户端（client/src-tauri/src/update/、android/.../core/Update.kt、ios/Airhand/Core/Updater.swift）。
+# 所以改文件名时要一起改客户端（desktop/updater/src/runtime.rs、android/.../core/Update.kt、ios/Airhand/Core/Updater.swift）。
 # Android 的自动更新要求每次用同一个密钥签名（配置下面的 ANDROID_KEYSTORE_*），否则系统装不上。
 #
 # 需要在仓库 Settings → Secrets and variables → Actions 里配置：
@@ -17,7 +17,7 @@
 #   更新加速（两项一起配置，见 docs/building.zh-CN.md；不配置只支持直连）：
 #   Variable: AIRHAND_UPDATE_PUBLIC_KEY    P-256 公钥（SPKI，Base64）
 #   Secret:   AIRHAND_UPDATE_PRIVATE_KEY   对应的私钥（PEM，只给 Publish 的签名步骤）
-#   Secrets（可选，Android 发布签名；不配置时用一次性的调试密钥签名，装不上覆盖旧版本）：
+#   Secrets（可选，Android 发布签名；一次性的调试密钥不支持覆盖安装）：
 #                      ANDROID_KEYSTORE_BASE64    keystore 文件的 base64（base64 -w0 release.jks）
 #                      ANDROID_KEYSTORE_PASSWORD  keystore 密码
 #                      ANDROID_KEY_ALIAS          密钥别名
@@ -77,19 +77,46 @@ defaults:
 jobs:
   prepare:
     name: Prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       registry: ${{ steps.meta.outputs.registry }}
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
 
-      - name: Check update public key
+      - name: Check signing configuration
+        env:
+          HAS_UPDATE_PRIVATE_KEY: ${{ secrets.AIRHAND_UPDATE_PRIVATE_KEY != '' }}
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          HAS_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+        run: |
+          if [[ ( -n "$AIRHAND_UPDATE_PUBLIC_KEY" && "$HAS_UPDATE_PRIVATE_KEY" != true ) ||
+                ( -z "$AIRHAND_UPDATE_PUBLIC_KEY" && "$HAS_UPDATE_PRIVATE_KEY" == true ) ]]; then
+            echo "::error::Set both AIRHAND_UPDATE_PUBLIC_KEY and AIRHAND_UPDATE_PRIVATE_KEY, or neither"
+            exit 1
+          fi
+          if [[ "$HAS_KEYSTORE" != "$HAS_ALIAS" || "$HAS_KEYSTORE" != "$HAS_PASSWORD" ||
+                ( "$HAS_KEY_PASSWORD" == true && "$HAS_KEYSTORE" != true ) ]]; then
+            echo "::error::Set ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS and ANDROID_KEYSTORE_PASSWORD together"
+            exit 1
+          fi
+
+      - name: Check signing and versioning
         run: |
           node .github/scripts/sign-update.mjs check
-          node --test .github/scripts/sign-update.test.mjs
+          node --test .github/scripts/*.test.mjs
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Validate shipped relay defaults using the client parsers
+        run: cargo run --locked -p airhand-link --example check_release_relay
 
       - name: Parse tag, check variables
         id: meta
@@ -104,21 +131,11 @@ jobs:
           base="${BASH_REMATCH[1]}"
           if [ -n "${BASH_REMATCH[2]}" ]; then prerelease=true; else prerelease=false; fi
 
-          if [ -z "$AIRHAND_SERVER" ]; then
-            echo "::error::Repository variable AIRHAND_SERVER is not set (Settings → Secrets and variables → Actions → Variables)"
-            exit 1
-          fi
-          # 与客户端编译时的检查相同：64 位十六进制，允许 ':' 和空白
-          fp_digits="$(printf '%s' "$AIRHAND_SERVER_FP" | tr -d ' :\t\r\n')"
-          if [[ ! "$fp_digits" =~ ^[0-9A-Fa-f]{64}$ ]]; then
-            echo "::error::Repository variable AIRHAND_SERVER_FP must be the server certificate's SHA-256 fingerprint (64 hex digits)"
-            exit 1
-          fi
-
-          src="$(node -p 'require("./client/src-tauri/tauri.conf.json").version')"
+          src="$(node .github/scripts/set-version.mjs --print)"
           if [ "$src" != "$version" ] && [ "$src" != "$base" ]; then
             echo "::warning::The source still says version $src; this release is built as $version (taken from the tag)"
           fi
+          node .github/scripts/set-version.mjs "$version"
 
           # 镜像名只能是小写
           registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
@@ -139,8 +156,8 @@ jobs:
   windows:
     name: Windows x64
     needs: prepare
-    runs-on: windows-latest
-    timeout-minutes: 90
+    runs-on: windows-2025
+    timeout-minutes: 120
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -149,41 +166,29 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: client/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
 
-      # OpenH264 的 x86 汇编优化（软件编码回退时用）；装不上只是少了汇编，不影响构建
-      - name: Install NASM
+      - name: Install NASM and stock NSIS
         run: |
-          if choco install nasm -y --no-progress; then
-            echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
-          else
-            echo "::warning::NASM is unavailable: OpenH264 and libaom are built without assembly"
-          fi
+          choco install nasm nsis -y --no-progress
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
 
       - name: Set version
         run: node .github/scripts/set-version.mjs "$VERSION"
 
-      # 打包之前 tauri build 会下载手柄驱动 usbip-win2 的安装程序、核对 SHA-256，打进安装包（tauri.windows.conf.json 的
-      # beforeBundleCommand，见 client/src-tauri/windows/usbip/README.md）；CI 里下载不了就失败
-      - name: Build
-        working-directory: client
+      - name: Build and package
         run: |
-          npm ci --no-audit --no-fund
-          npx tauri build
-
-      - name: Collect
-        run: |
-          mkdir -p dist
-          cp client/src-tauri/target/release/bundle/nsis/*-setup.exe "dist/Airhand_${VERSION}_windows-x64-setup.exe"
-          ls -l dist
+          node packaging/windows/test.mjs
+          cargo build --locked --release --manifest-path desktop/Cargo.toml
+          node packaging/windows/build.mjs
+          mv "dist/Airhand_${VERSION}_x64-setup.exe" "dist/Airhand_${VERSION}_windows-x64-setup.exe"
 
       - uses: actions/upload-artifact@v7
         with:
           name: windows-x64
-          path: dist/*
+          path: dist/Airhand_${{ env.VERSION }}_windows-x64-setup.exe
           if-no-files-found: error
 
   linux:
@@ -201,49 +206,44 @@ jobs:
     # 在 Debian 12 里编译（glibc 2.36、PipeWire 0.3.65）：装得上 Debian 12+、Ubuntu 24.04+。
     # Ubuntu 22.04 的 PipeWire 是 0.3.48，低于要求的 0.3.49，本来就不支持
     container: debian:bookworm
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       DEBIAN_FRONTEND: noninteractive
     steps:
-      - name: Install build dependencies
+      - name: Install checkout and packaging tools
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates curl git file build-essential cmake pkg-config nasm \
-            libssl-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            libxdo-dev libxkbcommon-dev libpulse-dev libpipewire-0.3-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+            ca-certificates curl git file dpkg-dev desktop-file-utils python3-yaml
 
       - uses: actions/checkout@v6
+
+      - name: Install Linux build dependencies
+        run: xargs apt-get install -y --no-install-recommends < packaging/linux/build-deps.txt
 
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: client/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Set version
         run: node .github/scripts/set-version.mjs "$VERSION"
 
-      - name: Build
-        working-directory: client
-        run: |
-          npm ci --no-audit --no-fund
-          npx tauri build
+      - name: Check release scripts and package metadata
+        run: python3 .github/scripts/check-packaging.py
 
-      - name: Collect
+      - name: Build and package
         run: |
-          mkdir -p dist
-          cp client/src-tauri/target/release/bundle/deb/*.deb "dist/Airhand_${VERSION}_linux-${{ matrix.arch }}.deb"
-          ls -l dist
+          desktop-file-validate packaging/linux/airhand.desktop
+          cargo build --locked --release --manifest-path desktop/Cargo.toml
+          bash packaging/linux/build.sh
 
       - uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.arch }}
-          path: dist/*
+          path: dist/Airhand_${{ env.VERSION }}_linux-${{ matrix.arch }}.deb
           if-no-files-found: error
 
   macos:
@@ -260,9 +260,10 @@ jobs:
     # Xcode 27 只有 Apple 芯片的机器：Intel 版在上面交叉编译。Xcode 27 的 SDK 仍然能编 x86_64（部署目标低于
     # macOS 27 即可，这里是 13）；C 依赖由 cc / cmake 按 --target 编（cmake-rs 会设 CMAKE_OSX_ARCHITECTURES）
     runs-on: xcode-27
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - uses: actions/checkout@v6
 
@@ -270,37 +271,32 @@ jobs:
         run: |
           sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
           xcodebuild -version
+          xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Install NASM for Intel codecs
+        if: matrix.arch == 'x64'
+        run: brew install nasm
 
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: client/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
 
       - name: Set version
         run: node .github/scripts/set-version.mjs "$VERSION"
 
-      # CI=true 时 Tauri 打 dmg 跳过 Finder 排版（CI 里没有图形会话）
-      - name: Build
-        working-directory: client
+      - name: Build and package
         run: |
-          npm ci --no-audit --no-fund
-          npx tauri build --target ${{ matrix.target }}
-
-      - name: Collect
-        run: |
-          mkdir -p dist
-          cp client/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg "dist/Airhand_${VERSION}_macos-${{ matrix.arch }}.dmg"
-          ls -l dist
+          cargo build --locked --release --manifest-path desktop/Cargo.toml --target "${{ matrix.target }}"
+          bash packaging/macos/build.sh "${{ matrix.target }}"
 
       - uses: actions/upload-artifact@v7
         with:
           name: macos-${{ matrix.arch }}
-          path: dist/*
+          path: dist/Airhand_${{ env.VERSION }}_macos-${{ matrix.arch }}.dmg
           if-no-files-found: error
 
   # ───────────── 手机 ─────────────
@@ -310,6 +306,8 @@ jobs:
     needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      signing: ${{ steps.signing.outputs.mode }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -320,59 +318,35 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-
-      - name: Install Android SDK packages
-        run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            "platforms;android-36.1" "build-tools;36.0.0" "ndk;27.2.12479018" > /dev/null
 
       - uses: gradle/actions/setup-gradle@v6
 
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: client/package-lock.json
 
       - name: Set version
         run: node .github/scripts/set-version.mjs "$VERSION"
 
-      # help 只解析构建插件，不重复编译 Rust 或打包 APK。
-      - name: Resolve Gradle plugins
-        working-directory: android
-        timeout-minutes: 10
-        run: |
-          set -o pipefail
-          log="$RUNNER_TEMP/gradle-plugins.log"
-          retry_args=()
-          for delay in 0 10 30; do
-            if (( delay > 0 )); then
-              echo "::notice::Retrying Gradle plugin resolution in ${delay}s"
-              sleep "$delay"
-            fi
-            if ./gradlew help --console=plain "${retry_args[@]}" 2>&1 | tee "$log"; then
-              exit 0
-            fi
-            grep -Eiq "could not resolve plugin artifact|could not (GET|HEAD) '?https?://|(connect|read) timed out" "$log" || exit 1
-            retry_args=(--refresh-dependencies --info)
-          done
-          exit 1
+      - name: Prepare cargo-ndk, Android SDK and Gradle plugins
+        timeout-minutes: 20
+        run: bash .github/scripts/setup-android.sh
 
       - name: Signing key
+        id: signing
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
             printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
             echo "AIRHAND_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "mode=keystore" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::Secret ANDROID_KEYSTORE_BASE64 is not set: the APK is signed with a throwaway debug key and can't be installed over earlier releases"
+            echo "::warning::Secret ANDROID_KEYSTORE_BASE64 is not set: the APK uses a throwaway debug key and does not support in-place upgrades"
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build
@@ -414,18 +388,16 @@ jobs:
           sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
           xcodebuild -version
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-apple-ios
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: bash .github/scripts/setup-xcodegen.sh
 
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: client/package-lock.json
 
       - name: Set version
         run: node .github/scripts/set-version.mjs "$VERSION"
@@ -474,10 +446,17 @@ jobs:
 
       - uses: actions/checkout@v6
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Set version
+        run: node .github/scripts/set-version.mjs "$VERSION"
+
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Build
-        run: cargo build --release -p airhand-server
+        run: cargo build --locked --release -p airhand-server
 
       - name: Package
         run: |
@@ -496,7 +475,7 @@ jobs:
   server-windows:
     name: Server windows-x64
     needs: prepare
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 45
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -505,10 +484,17 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Set version
+        run: node .github/scripts/set-version.mjs "$VERSION"
+
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Build
-        run: cargo build --release -p airhand-server
+        run: cargo build --locked --release -p airhand-server
 
       - name: Package
         run: |
@@ -558,7 +544,7 @@ jobs:
         with:
           node-version: 24
 
-      # 网页控制台菜单里显示的版本号（web/Cargo.toml），和其它各端一样以 tag 为准
+      # 中转服务器和网页控制台菜单里显示的版本号和其它各端一样以 tag 为准
       - name: Set version
         run: node .github/scripts/set-version.mjs "$VERSION"
 
@@ -607,7 +593,7 @@ jobs:
   release:
     name: Publish
     needs: [prepare, windows, linux, macos, android, ios, server-linux, server-windows, docker]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
@@ -623,6 +609,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
 
       # 要发布的文件。不放进 Release 的：Docker 镜像的摘要（docker-digest-*）和 Docker 的构建记录（*.dockerbuild，
       # 上面已经关掉了上传，这里再兜一层）。开头的 ! 是取反：不匹配花括号里任何一个的才下载
@@ -650,12 +639,32 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Release notes
+        env:
+          APK_SIGNING: ${{ needs.android.outputs.signing }}
         run: |
           v="$VERSION"
           url="https://github.com/$GH_REPO/releases/download/$TAG"
           link() { echo "[$1]($url/$1)"; }
+          if [[ "$v" == 0.6.0-rc.* ]]; then
+            install_zh="**全新安装测试**：请在独立环境中使用同版本客户端和服务端。不支持旧客户端互通或旧配置迁移。"
+            install_en="**Fresh installs only**: test matching clients and servers in a separate environment. Older clients and configuration migration are not supported."
+          else
+            install_zh="**桌面版**：请直接安装新版，不用先卸载。"
+            install_en="**Desktop**: install over the existing app."
+          fi
+          if [[ "$APK_SIGNING" == keystore ]]; then
+            android_zh="只有新旧 APK 的签名密钥相同才能覆盖升级。"
+            android_en="In-place upgrades require the same signing key as the installed APK."
+          else
+            android_zh="此 APK 使用一次性调试密钥签名，不支持覆盖升级。"
+            android_en="This APK uses a throwaway debug key and does not support in-place upgrades."
+          fi
           cat > notes.md <<EOF
           ## Downloads
+
+          ${install_zh}**Android**：${android_zh}卸载会删除应用数据。
+
+          $install_en **Android**: $android_en Uninstalling deletes app data.
 
           | Platform | File |
           |---|---|
@@ -670,11 +679,11 @@ jobs:
           | Relay server, Linux arm64 | $(link "airhand-server_${v}_linux-arm64.tar.gz") |
           | Relay server, Windows x64 | $(link "airhand-server_${v}_windows-x64.zip") |
 
-          - **macOS**: ad-hoc signed, not notarized, so macOS refuses to open it ("damaged" / "can't be verified"). After dragging Airhand into Applications, run this once in Terminal: \`xattr -dr com.apple.quarantine /Applications/Airhand.app\`
+          - **macOS**: quit Airhand and drag Airhand.app into Applications, replacing the app if prompted. The app is ad-hoc signed, not notarized. If macOS refuses to open it ("damaged" / "can't be verified"), run this once in Terminal: \`xattr -dr com.apple.quarantine /Applications/Airhand.app\`
           - **Android TV / Google TV**: the same APK; sideload it (e.g. \`adb install\`) and it shows up in the TV's launcher. View only, operated entirely with the remote
-          - **Linux**: \`sudo apt install ./Airhand_${v}_linux-x64.deb\` (pulls in the tray, audio and GStreamer dependencies)
+          - **Linux**: \`sudo apt install ./Airhand_${v}_linux-x64.deb\` (pulls in graphics, audio and GStreamer dependencies)
           - **iOS**: the IPA has no real signature; re-sign it (Sideloadly, AltStore or your own certificate) before installing
-          - **Relay server**: keeps its certificate and database in \`data/\` next to the program; see [Deployment](https://github.com/$GH_REPO/blob/$TAG/docs/deploy.md#relay-server). The Linux builds need glibc 2.31+
+          - **Relay server**: data defaults to the adjacent \`data/\` directory. Linux builds need glibc 2.31+.
           - Checksums: $(link SHA256SUMS.txt)
 
           ## Docker images
@@ -686,7 +695,7 @@ jobs:
           | Relay server | \`$REGISTRY/airhand-server:$v\` |
           | Web console | \`$REGISTRY/airhand-web:$v\` |
 
-          The repository's \`docker-compose.yml\` and \`web/docker-compose.yml\` use these images: upgrade with \`docker compose pull && docker compose up -d\` (back up the relay's \`data/\` first). See [Deployment → Images and upgrades](https://github.com/$GH_REPO/blob/$TAG/docs/deploy.md#images-and-upgrades).
+          Compose uses \`./data:/data\` beside each service's Compose file. If you used a custom directory in \`.env\`, put that path on the left of the mount before running \`docker compose pull && docker compose up -d\` for each service.
 
           EOF
           cat notes.md

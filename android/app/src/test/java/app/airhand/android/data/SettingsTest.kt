@@ -11,6 +11,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SettingsTest {
+    @Test fun autoResolutionIsLocalAndDistinctFromExplicitNative() {
+        assertTrue(Settings.parse(JSONObject()).autoResolution)
+        for (cap in listOf(0, 938)) {
+            val fixed = Settings.parse(JSONObject().put("maxShort", cap))
+            assertFalse(fixed.autoResolution)
+            val auto = fixed.copy(autoResolution = true)
+            assertEquals(auto, Settings.parse(auto.toJson()))
+            assertFalse(auto.quality().toJson().has("autoResolution"))
+        }
+        assertTrue(Preset.HD.quality(Codec.RIV).autoResolution)
+        assertFalse(Preset.NATIVE.quality(Codec.RIV).autoResolution)
+    }
+
     @Test fun routePreferenceDefaultsAndRoundTrips() {
         assertEquals(RoutePolicy.AUTO, Settings.parse(JSONObject()).route)
         assertEquals(RoutePolicy.AUTO, Settings.parse(JSONObject().put("route", "unknown")).route)
@@ -32,19 +45,22 @@ class SettingsTest {
         }
     }
 
-    @Test fun customQualityPreservesPreferencesAndMigratesOldPresets() {
-        val old = Settings.parse(JSONObject().put("preset", "native").put("codec", "AV1"))
-        assertEquals(Preset.NATIVE.quality(Codec.AV1), old.quality())
-        val custom = old.withQuality(Quality(47, 10751, 938, false, Codec.H264))
-        assertEquals(old.codec, custom.codec)
+    @Test fun qualityUsesExplicitValuesAndPreservesCodecPreference() {
+        val native = Settings(codec = Codec.AV1.wire).withQuality(Preset.NATIVE.quality(Codec.AV1))
+        assertEquals(Preset.NATIVE.quality(Codec.AV1), Settings.parse(native.toJson()).quality())
+        assertFalse(native.toJson().has("preset"))
+        assertEquals(Settings(relays = emptyList()), Settings.parse(JSONObject().put("preset", "native").put("codec", "AV1")))
+        val custom = native.withQuality(Quality(47, 10751, 938, false, Codec.H264))
+        assertEquals(native.codec, custom.codec)
         assertEquals(custom, Settings.parse(custom.toJson()))
-        assertEquals(null, Preset.match(old.quality().copy(adaptive = false)))
+        assertEquals(null, Preset.match(native.quality().copy(adaptive = false)))
         val bad = JSONObject().put("fps", 121).put("maxShort", -10).put("bitrateKbps", 100001)
         assertEquals(Settings().quality(), Settings.parse(bad).quality())
     }
 
     @Test fun unsupportedCodecPreferenceFallsBackToAuto() {
-        for (codec in listOf("av1High", "riv")) {
+        assertEquals("riv", Settings.parse(JSONObject().put("codec", "riv")).codec)
+        for (codec in listOf("av1High", "unsupported")) {
             val settings = Settings.parse(JSONObject().put("codec", codec))
             assertEquals("", settings.codec)
             assertEquals(Settings().quality(), settings.quality())
@@ -63,13 +79,13 @@ class SettingsTest {
 
     @Test
     fun viewOnlyIsOptInAndRemembered() {
-        assertFalse(Settings.parse(JSONObject()).preferViewOnly)
-        val viewer = Settings(preferViewOnly = true)
+        assertEquals(CodeMode.CONTROL, Settings.parse(JSONObject()).codeMode)
+        val viewer = Settings(codeMode = CodeMode.VIEW_ONLY)
         assertEquals(viewer, Settings.parse(viewer.toJson()))
         assertFalse(viewer.hostViewOnly)
         val host = Settings(hostViewOnly = true)
         assertEquals(host, Settings.parse(host.toJson()))
-        assertFalse(host.preferViewOnly)
+        assertEquals(CodeMode.CONTROL, host.codeMode)
     }
 
     @Test

@@ -49,7 +49,7 @@ pub(crate) struct Unbundler {
 
 impl Unbundler {
     /// 解密后的数据报明文里没收过的声音包，按采集先后放进 `out`（每个多留了加密开销的容量：
-    /// 和原地解密的画面包一样，交给界面时可以在原缓冲里加东西，见 `console::ConsoleUi`）。
+    /// 和原地解密的画面包一样，交给界面时可以在原缓冲里加东西，如网页控制台的通道号）。
     /// 返回其中有几包是补回来的（之前的数据报丢了、或者还没到）。格式不对的整个丢掉
     pub fn unbundle(&mut self, plain: &[u8], out: &mut VecDeque<Vec<u8>>) -> usize {
         let Some(packets) = media::audio_packets(plain) else {
@@ -235,6 +235,7 @@ mod tests {
         let mut out = VecDeque::new();
         assert_eq!(rx.unbundle(&[1, 2, 3], &mut out), 0);
         let video = airhand_proto::media::VideoHeader {
+            generation: 0,
             seq: 1,
             stream: 0,
             key: true,

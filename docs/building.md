@@ -10,32 +10,36 @@ The clients have the **relay server's address and certificate fingerprint** comp
 
 | System | Needs |
 |---|---|
-| All | A recent stable Rust (edition 2024), Node.js 22.18+, CMake (to build libopus and, on Windows and Linux, libaom) |
-| Windows | Windows 10/11. Building libaom requires Perl (included with Git for Windows). NASM is recommended for faster software encoding. WebView2 usually ships with the OS; if it's missing the installer downloads and installs it |
-| macOS | macOS 13 or later and the Xcode Command Line Tools with a macOS 14.2+ SDK for microphone forwarding (`xcode-select --install`); CMake can come from `brew install cmake` |
-| Linux | Tauri's dependencies, the PulseAudio, PipeWire, and GStreamer development files, and the GStreamer plugins used for hardware encoding and console decoding (see below) |
+| All | Recent stable Rust (edition 2024), C/C++ toolchain, CMake and Perl for native codecs. Install NASM on x86-64 for assembly optimizations. Building the GPUI executable does not require Node.js or a web frontend build |
+| Windows | Windows 10/11, x64 MSVC toolchain and Windows SDK. Perl from Git for Windows works. Packaging also needs Node.js (CI uses 24), stock NSIS 3 and the Visual C++ x64 redistributable DLLs from Visual Studio |
+| macOS | macOS 13+, Xcode with a macOS 14.2+ SDK for microphone forwarding, and the Metal toolchain (`xcrun -sdk macosx metal --version`). Use `MACOSX_DEPLOYMENT_TARGET=13.0` for the release target |
+| Linux | Debian 12+ / Ubuntu 24.04+, graphics and audio development libraries, GStreamer 1.22+ and PipeWire 0.3.49+. Packaging needs `dpkg-dev` |
 
 Debian / Ubuntu:
 
 ```bash
-sudo apt install build-essential cmake perl nasm pkg-config libssl-dev libwebkit2gtk-4.1-dev \
-  libayatana-appindicator3-dev librsvg2-dev libxdo-dev libxkbcommon-dev libpulse-dev libpipewire-0.3-dev \
+sudo apt install build-essential cmake perl nasm pkg-config dpkg-dev desktop-file-utils \
+  libssl-dev libgtk-3-dev libglib2.0-dev libdbus-1-dev libfontconfig-dev libfreetype-dev libvulkan-dev \
+  libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
+  libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev \
+  libasound2-dev libpulse-dev libpipewire-0.3-dev libsdl2-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-gl gstreamer1.0-libav
 ```
 
 Wayland hosts using the desktop portal also need `sudo apt install pipewire gstreamer1.0-pipewire xdg-desktop-portal` at runtime, plus the portal backend for your desktop (e.g. `xdg-desktop-portal-gnome` or `xdg-desktop-portal-kde`). Check `gst-inspect-1.0 pipewiresrc` with `gstreamer1.0-tools` installed. X11 and native wlr capture do not need this plugin. Native keyboard input uses `libxkbcommon0` and `xkb-data`.
 
 ### Server address and certificate fingerprint
 
-Set them at build time with the `AIRHAND_SERVER` and `AIRHAND_SERVER_FP` environment variables, or change the defaults in `client/src-tauri/src/config.rs`:
+Set `AIRHAND_SERVER` and `AIRHAND_SERVER_FP` before compiling. The host and controller use these defaults independently:
 
 - Without `AIRHAND_SERVER` the client connects to `127.0.0.1:4433`
 - A malformed fingerprint (it must be 64 hex digits; `:` and spaces are allowed) fails the build
-- These are only defaults: once installed, `server` and `server_fp` in `config.toml` override them (also editable in the console by clicking the server status, see [Configuration file](usage.md#configuration-file)). An invalid `server_fp` there refuses every connection rather than turning verification off
+- Host: a fresh `config.toml` enables the build-time relay. After that, the host registers only `[[relays]]` entries with `enabled = true`, checking each `fingerprint` independently. An empty list means no registration
+- Controller: new profiles use the build defaults. `profile.dat` stores the relay list, Quick connect selection and trust history per user. Setting the environment variables **at launch** overrides controller settings for that run only, never host registration. See [configuration](usage.md#configuration-file)
 
 > [!NOTE]
-> When `AIRHAND_SERVER_FP` is empty the client remembers the server's certificate on its first connection (`[server_trust]` in `config.toml`) and refuses a different one later (trust on first use; the console's server panel shows "Trust on first use"). Only that first connection is unprotected against a man in the middle, so pin the fingerprint for releases. If the server's certificate changes on purpose, enter the new fingerprint in the console's server panel, or delete `[server_trust]` from `config.toml`.
+> Without a pin, each side remembers the first certificate it sees and refuses a different one later. That first connection is vulnerable to interception. Pin the verified fingerprint for releases. After an intentional certificate change, verify and update the pin separately for the host and controller.
 
 ### Updates
 
@@ -58,74 +62,75 @@ In the GitHub repository under **Settings → Secrets and variables → Actions*
 
 Before uploading, the workflow generates `Airhand-update.json` and signs the UTF-8 bytes of `payload` (repository, version, pre-release flag, installer names, sizes and SHA-256 hashes) using ECDSA P-256 / SHA-256. Clients use the API for discovery only and verify the manifest before offering an update. Even a direct connection never falls back to GitHub digests if the manifest is missing or invalid.
 
-Leaving both unset keeps direct-only updates with no proxy setting. A missing half or mismatched keys block publication. Bootstrap by installing a build with the public key directly or through a trusted channel. Keep the same pair for every release: replacing or losing the private key prevents installed clients from verifying future updates. Older builds still work directly; iOS is unchanged.
+Leaving both unset keeps direct-only updates with no proxy setting. A missing half or mismatched keys block publication. Bootstrap by installing a build with the public key directly or through a trusted channel. Keep the same pair for every release: replacing or losing the private key prevents installed clients from verifying future updates.
 
 ### Build
+
+Run from the **repository root**. The app and its private crates share one Cargo workspace and `desktop/Cargo.lock`. They inherit the desktop release version from `[workspace.package].version` in `desktop/Cargo.toml`; the release workflow applies the tag there using `.github/scripts/set-version.mjs` before building.
 
 Windows (PowerShell):
 
 ```powershell
-cd client
-npm install
 $env:AIRHAND_SERVER    = "relay.example.com:4433"
 $env:AIRHAND_SERVER_FP = "<server certificate fingerprint>"
-npm run tauri build
+cargo build --locked --release --manifest-path desktop/Cargo.toml
 ```
 
 macOS / Linux:
 
 ```bash
-cd client
-npm install
 export AIRHAND_SERVER=relay.example.com:4433
-export AIRHAND_SERVER_FP=<server certificate fingerprint>
-npm run tauri build
+export AIRHAND_SERVER_FP="<server certificate fingerprint>"
+# macOS only: export MACOSX_DEPLOYMENT_TARGET=13.0
+cargo build --locked --release --manifest-path desktop/Cargo.toml
 ```
 
-The output is under `client/src-tauri/target/release/`:
+Cargo produces `desktop/target/release/airhand.exe` (Windows) or `desktop/target/release/airhand` (macOS / Linux). An uninstalled build defaults to `--controller`, with no host. For in-process sharing as the signed-in user, explicitly use `--host`. Neither mode installs a service. For development, `cargo run --locked --manifest-path desktop/Cargo.toml -- --controller` builds and starts the standalone controller.
 
-| System | Files |
-|---|---|
-| Windows | `bundle/nsis/Airhand_<version>_x64-setup.exe`: the installer |
-| macOS | `bundle/macos/Airhand.app` (~8 MB), `bundle/dmg/Airhand_<version>_<arch>.dmg` |
-| Linux | `airhand` (single file, ~10 MB), `bundle/deb/Airhand_<version>_amd64.deb` (pulls in the tray, audio and GStreamer dependencies) |
+**Packaging is a separate step.** Run the command for your OS after the release build, using Cargo's default target directory. The scripts use the icons in `assets/icons/` and put packages in `dist/` at the repository root. See [Development → Tests](development.md#tests) for verification commands.
+
+| System | Package command | Output in `dist/` |
+|---|---|---|
+| Windows x64 | `node packaging/windows/build.mjs` | `Airhand_<version>_x64-setup.exe` (published as `Airhand_<version>_windows-x64-setup.exe`) |
+| macOS arm64 / x64 | `bash packaging/macos/build.sh` | `Airhand.app` and `Airhand_<version>_macos-<arch>.dmg` |
+| Linux x64 / arm64 | `bash packaging/linux/build.sh` | `Airhand_<version>_linux-<arch>.deb` |
+
+Use the installer on Windows, copy `Airhand.app` to Applications on macOS, or install the local Debian package with `sudo apt install "./dist/<filename>.deb"` (replace the filename). The installed app normally runs the tray and host, using the service for all-users Windows installations. `--background` is for autostart without opening the main window. See [launch modes](usage.md#host-default).
 
 ### RIV
 
-Standard desktop builds include [RIV](https://github.com/sqlpxc/riv). Desktop controllers decode the lossless layer in native Rust. Windows and Linux hosts can encode RIV; Windows x64 also includes `riv-gpu` for NVIDIA D3D11/NVENC acceleration. No extra build flags or Wasm target are needed. Select **Quality & bandwidth → Codec → RIV** during a session. Automatic selection favors AV1, HEVC and H.264, then tries RIV if both endpoints support it. An empty RIV video capability set selects a lossless desktop.
+Windows, macOS, Linux, Android and iOS include and prefer [RIV](https://github.com/sqlpxc/riv) by default. Native Rust handles the lossless layer and session protocol. No extra build flags or Wasm target are needed. Windows x64 includes `riv-gpu` for NVIDIA D3D11/NVENC acceleration. Mobile builds share the sender and receiver in `airhand-mobile` and use JNI or the C ABI to integrate platform codecs.
 
-For the web console, `npm run dev`, `npm run build`, `npm test` and the Docker build automatically prepare `riv_web.wasm`. The build checks the RIV revision in `src-tauri/Cargo.lock` and verifies the SHA-256 of both the GitHub release archive and the decoder. The browser loads it from the web console, not GitHub. Run `npm run riv:web` in `client/` to populate the local cache before working offline.
+For the separate web console, `npm run dev`, `npm run build`, `npm test` and the Docker build prepare `target/airhand-cache/web/riv_web.wasm` at the repository root. The build checks the RIV revision in `desktop/Cargo.lock` and verifies the SHA-256 of both the GitHub release archive and the decoder. The browser loads it from the web console, not GitHub. With Node.js 22.18+ and dependencies installed (`npm ci`), run `npm run riv:web` in `web/ui/` to populate the local cache before working offline.
 
-When upgrading RIV, update both Git tags in `client/src-tauri/Cargo.toml`, the Cargo lockfile and the release pins in `client/scripts/build-riv-web.mjs` together.
+When upgrading RIV, update the Git tags in `desktop/Cargo.toml` and `crates/airhand-mobile/Cargo.toml`, refresh `Cargo.lock` at the root and in `desktop/`, `android/native/` and `ios/native/`, and update the release pins in `web/ui/scripts/build-riv-web.mjs` together.
 
-For local development, put both repositories side by side and override the Git dependencies in `client/.cargo/config.toml` (not committed). Run Cargo from `client/` or a subdirectory so it reads the override:
+For local development, put both repositories side by side and add a temporary override to the repository root `.cargo/config.toml` (do not commit the override):
 
 ```toml
 [patch."https://github.com/sqlpxc/riv"]
-riv-hybrid = { path = "../../riv/hybrid" }
-riv-gpu = { path = "../../riv/gpu" }
+riv-hybrid = { path = "../riv/hybrid" }
+riv-gpu = { path = "../riv/gpu" }
 ```
 
-Run `cargo check --manifest-path src-tauri/Cargo.toml` to update the lockfile. With a local override, web builds and tests compile `riv-web` from that checkout instead of downloading it, so first run `rustup target add wasm32-unknown-unknown`. Remove the override and run the same Cargo command again to restore the Git revision before committing or building a Docker image.
+Run `cargo check --manifest-path desktop/Cargo.toml --workspace` from the root to refresh `desktop/Cargo.lock`. With a local override, web builds and tests compile `riv-web` from that checkout instead of downloading it, so first run `rustup target add wasm32-unknown-unknown`. Remove the override and repeat the Cargo check to restore the Git revisions before committing or building a Docker image.
 
-Test native support with `cargo test --manifest-path src-tauri/Cargo.toml --lib ::riv` and browser decoding with `npm test`. On Windows x64 with AV1, HEVC and H.264 NVENC, run `cargo test --manifest-path src-tauri/Cargo.toml --lib host::encoder::riv::gpu::tests -- --ignored --test-threads=1`. The quality panel shows `D3D11 + NVENC` followed by the negotiated video codec for the accelerated path or `OpenH264` for software. On multi-GPU systems this depends on the adapter capturing the display.
+From the root, run `cargo test --locked --manifest-path desktop/Cargo.toml -p airhand-player --lib riv` for native playback and `cargo test --locked --manifest-path desktop/Cargo.toml -p airhand-host --lib riv` for encoding. Test browser decoding with `npm test` in `web/ui/`. On Windows x64 with AV1, HEVC and H.264 NVENC, the optional GPU tests are `cargo test --locked --manifest-path desktop/Cargo.toml -p airhand-host --lib runtime::encoder::riv::gpu::tests -- --ignored --test-threads=1`. Acceleration depends on the adapter capturing the display.
 
 ### Windows notes
 
-- The installer installs for all users and registers the system service, or installs just for the current user (see [Windows installation](usage.md#windows-installation)); its extra steps are in `client/src-tauri/windows/hooks.nsh`
-- Remote terminals use Microsoft's redistributable [ConPTY](https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY/) (MIT). Before compilation, `tauri dev` and `tauri build` run `client/scripts/fetch-conpty.mjs`, which uses Windows' `tar.exe` to extract files into `client/src-tauri/windows/conpty/`. `windows/conpty.json` pins the version and SHA-256 of the package and each file. Bundling rechecks the files and fails if verification fails. Cached binaries work offline and aren't committed. For direct Cargo builds run `node scripts/fetch-conpty.mjs` in `client/` first; without those files the app falls back to the system ConPTY
-- The virtual display driver (MttVDD, see [Virtual display](usage.md#virtual-display)) is in `client/src-tauri/windows/vdd/` and is packaged into `vdd\` in the install directory (`resources` in `tauri.windows.conf.json`). The files are taken unchanged from its release and carry its signature, so don't edit them; the `README.md` there explains how to update them
-- The gamepad driver usbip-win2 (see [Gamepads](usage.md#gamepads)) goes into the installer as its own installer (about 25 MB), which isn't in the repository: before bundling, `tauri build` runs `client/scripts/fetch-usbip-win2.mjs` (`beforeBundleCommand` in `tauri.windows.conf.json`), which downloads the pinned release into `client/src-tauri/windows/usbip/` and checks its SHA-256 (only once; later builds reuse it). If the download fails, CI fails, while a local build only warns and produces an installer without usbip-win2 (which then doesn't offer it). The `README.md` there explains how to update it
-- `npm run tauri build -- --no-bundle` only builds `airhand.exe`, but a release build refuses to run until installed
-- The C runtime is statically linked, so the VC++ redistributable isn't needed
-- Media Foundation is delay-loaded, so Windows N editions (without the Media Feature Pack) still run and use software encoding
+- The [Windows installer](usage.md#windows-installation) in `packaging/windows/` supports all users (system service) or just the current user (in-process host). Building the installer does not install it
+- `build.mjs` stages the files in `payload.txt`, including the Visual C++ runtime DLLs beside `airhand.exe`. Set `AIRHAND_CRT_DIR` to the x64 `Microsoft.VC*.CRT` directory or `MAKENSIS` to `makensis.exe` if discovery fails. A bare Cargo build needs a compatible runtime on the machine
+- Packaging no longer fetches or bundles VDD, usbip-win2 or ConPTY. [Settings → Components](usage.md#local-components) fetches them on demand from GitHub, independently of `AIRHAND_UPDATE_REPO`. See `desktop/updater/src/runtime/components.rs` for release selection and verification.
 
 ### macOS notes
 
-- For just the .app use `npm run tauri build -- --bundles app`; it is built for the machine's own architecture (arm64 on Apple silicon)
-- The app is only ad-hoc signed, not notarized: a copy downloaded or AirDropped to another Mac won't open ("damaged" / "can't be verified"; right-click → Open doesn't help either), so run `xattr -dr com.apple.quarantine /Applications/Airhand.app` once first
-- macOS remembers granted permissions by code signature, and an ad-hoc signature changes with every build: after rebuilding, remove Airhand in System Settings → Privacy & Security and grant the permissions again. For long-term use, put your own Developer ID in `signingIdentity` in `client/src-tauri/tauri.macos.conf.json`
-- Bundles are signed with the Hardened Runtime, using the entitlements in `client/src-tauri/Entitlements.plist`. Without `com.apple.security.device.audio-input`, macOS denies the microphone silently, without asking
+- Without an argument the script packages the local build. If you used Cargo's `--target`, pass the same triple, e.g. `bash packaging/macos/build.sh x86_64-apple-darwin`. Move any previous `dist/Airhand.app` aside before packaging again
+- `packaging/macos/Info.plist` and `packaging/macos/Entitlements.plist` supply bundle metadata and Hardened Runtime permissions, including microphone access. The script signs ad hoc and verifies the app and disk image. This is **not** Developer ID signing or notarization. macOS may block downloaded builds or require permissions again after an upgrade
+
+### Linux notes
+
+Build and package on the target architecture (`amd64` or `arm64`). `packaging/linux/build.sh` checks the ELF architecture, resolves linked library dependencies with `dpkg-shlibdeps`, and adds runtime plugins and helpers from `packaging/linux/control`. The package installs `/usr/bin/airhand`, the application launcher and icons. Use a graphical login session with a Vulkan driver. The tray uses StatusNotifierItem over D-Bus. File clipboard transfers require FUSE 3.
 
 ## Android (APK)
 
@@ -138,7 +143,7 @@ rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-and
 cargo install cargo-ndk
 ```
 
-Build in `android/`. Gradle uses cargo-ndk to build the Rust core in `android/native`, including the native terminal emulator. No desktop client dependencies are needed. As on the desktop, the server address and fingerprint are compiled-in defaults that can be changed later in the app's Settings.
+Build in `android/`. Gradle uses cargo-ndk to build the JNI wrapper in `android/native` with the shared `airhand-mobile` and `airhand-terminal` crates. No desktop client dependencies are needed. As on the desktop, the server address and fingerprint are compiled-in defaults that can be changed later in the app's Settings.
 
 Windows (PowerShell):
 
@@ -157,7 +162,7 @@ macOS / Linux:
 cd android
 export ANDROID_HOME=~/Library/Android/sdk   # usually ~/Android/Sdk on Linux
 export AIRHAND_SERVER=relay.example.com:4433
-export AIRHAND_SERVER_FP=<server certificate fingerprint>
+export AIRHAND_SERVER_FP="<server certificate fingerprint>"
 ./gradlew assembleRelease
 ```
 

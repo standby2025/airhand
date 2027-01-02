@@ -32,7 +32,6 @@ import androidx.compose.material.icons.outlined.Mouse
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Navigation
 import androidx.compose.material.icons.outlined.NewReleases
-import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Smartphone
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Remove
@@ -43,7 +42,6 @@ import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.TouchApp
 import androidx.compose.material.icons.outlined.Update
-import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
@@ -90,7 +88,6 @@ import app.airhand.android.AirhandApp
 import app.airhand.android.BuildConfig
 import app.airhand.android.R
 import app.airhand.android.controller.VideoDecoder
-import app.airhand.android.core.Code
 import app.airhand.android.core.Codec
 import app.airhand.android.core.CrashLog
 import app.airhand.android.core.Native
@@ -98,17 +95,15 @@ import app.airhand.android.core.UpdateChannel
 import app.airhand.android.core.UpdateProblem
 import app.airhand.android.core.UpdateState
 import app.airhand.android.data.AppLanguage
+import app.airhand.android.data.Lan
 import app.airhand.android.core.RoutePolicy
 import app.airhand.android.data.Relay
 import app.airhand.android.data.Settings
 import app.airhand.android.data.TouchMode
 import app.airhand.android.data.WheelMode
 import app.airhand.android.data.relay
-import app.airhand.android.data.selectedRelay
-import app.airhand.android.data.servers
 import app.airhand.android.data.withRelay
 import app.airhand.android.data.withoutRelay
-import app.airhand.android.host.HostService
 import app.airhand.android.host.HostState
 import app.airhand.android.ui.ChoiceDialog
 import app.airhand.android.ui.ConfirmDialog
@@ -118,6 +113,7 @@ import app.airhand.android.ui.PROJECT_URL
 import app.airhand.android.ui.QualityControls
 import app.airhand.android.ui.SectionTitle
 import app.airhand.android.ui.UpdateProxyDialog
+import app.airhand.android.ui.displayName
 import app.airhand.android.ui.languageName
 import app.airhand.android.ui.openProjectPage
 import app.airhand.android.ui.rememberAppLanguage
@@ -125,6 +121,7 @@ import app.airhand.android.ui.session.Gestures
 import app.airhand.android.ui.snapPercent
 import app.airhand.android.ui.theme.Brand
 import app.airhand.android.ui.theme.Mono
+import app.airhand.android.ui.tv.TvTextSetting
 import app.airhand.android.ui.updateProxyName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -138,6 +135,10 @@ internal enum class SettingsCategory(val label: Int) {
     ABOUT(R.string.settings_about),
 }
 
+/** 改本机名会重建所有连接，不是改某台服务器的备注。 */
+internal fun AirhandApp.canRenameDevice() = !HostState.value.running && !serverInUse(Lan.SERVER) &&
+    settings.value.relays.none { serverInUse(it.server) }
+
 /** 分类始终可见，不用退回目录再切换。连接错误和崩溃提示直接定位到相关页。 */
 @Composable
 internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, category: SettingsCategory, onCategory: (SettingsCategory) -> Unit) {
@@ -148,7 +149,6 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
     val server by key(app.controller) { app.controller.server.collectAsState() }
     val devices by app.devices.flow.collectAsState()
     val host by HostState.flow.collectAsState()
-    val paired = app.pairing.flow.collectAsState().value?.paired?.size ?: 0
     val crashes by CrashLog.summary.collectAsState()
     val update by app.updater.state.collectAsState()
     var language by rememberAppLanguage()
@@ -249,49 +249,48 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
                 }
                 SettingsCategory.NETWORK_DEVICE -> {
                     SectionTitle(stringResource(R.string.settings_server))
-                    for (relay in s.servers) {
-                        val selected = relay == s.selectedRelay
-                        val label = if (relay.server == s.server) stringResource(R.string.server_primary) else relay.label
+                    Text(
+                        stringResource(if (s.relays.isEmpty()) R.string.server_empty else R.string.server_multi_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                    )
+                    for (relay in s.relays) key(relay.server) {
                         val detail = listOfNotNull(
-                            relay.server.takeUnless { it == label },
-                            if (selected) Messages.server(ctx, server) else null,
+                            if (relay.server == s.controllerServer) "${stringResource(R.string.tab_connect)} · ${Messages.server(ctx, server)}" else null,
                             when {
                                 relay.fingerprint.isNotBlank() -> "${stringResource(R.string.server_fingerprint)} · ${relay.fingerprint.take(16)}…"
                                 relay.remembered != null -> stringResource(R.string.fingerprint_learned, "${relay.remembered.take(16)}…")
                                 else -> stringResource(R.string.fingerprint_none)
                             },
                         ).joinToString("\n")
-                        Item(Icons.Outlined.Dns, label, detail) { editingServer = relay.server }
+                        Surface(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                        ) {
+                            Column {
+                                Item(Icons.Outlined.Dns, relay.displayName, detail) { editingServer = relay.server }
+                                RelaySharing(relay, host, snackbar, app.savedSharing(relay.server), inSettings = true)
+                            }
+                        }
                     }
-                    if (s.relays.size < Relay.MAX_EXTRA) {
+                    if (s.relays.size < Relay.MAX_RELAYS) {
                         TextButton(onClick = { editingServer = "" }, modifier = Modifier.padding(horizontal = 16.dp)) {
                             Icon(Icons.Outlined.Add, null)
                             Text(stringResource(R.string.server_add))
                         }
+                    } else {
+                        Text(stringResource(R.string.server_limit, Relay.MAX_RELAYS), Modifier.padding(horizontal = 20.dp))
                     }
-                    Text(
-                        stringResource(R.string.server_multi_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                    )
-
                     Item(Icons.Outlined.Speed, stringResource(R.string.route_preference), stringResource(Messages.routeName(s.route))) { dialog = "route" }
                     SectionTitle(stringResource(R.string.settings_this_device))
-                    Item(Icons.Outlined.Smartphone, stringResource(R.string.device_name), app.settings.deviceName()) { dialog = "name" }
-                    val saved = host.code ?: app.hostCodes.load()?.code?.toString()
+                    val canRename = app.canRenameDevice()
                     Item(
-                        Icons.Outlined.Refresh,
-                        stringResource(R.string.share_new_code),
-                        if (saved != null) stringResource(R.string.settings_current_code, Code.format(saved)) else stringResource(R.string.settings_no_code),
-                        enabled = saved != null,
-                    ) { dialog = "newCode" }
-                    Item(
-                        Icons.Outlined.VerifiedUser,
-                        stringResource(R.string.settings_paired),
-                        if (paired > 0) pluralStringResource(R.plurals.settings_paired_count, paired, paired) else stringResource(R.string.settings_paired_none),
-                        enabled = paired > 0,
-                    ) { dialog = "forgetPaired" }
+                        Icons.Outlined.Smartphone, stringResource(R.string.device_name),
+                        app.settings.deviceName() + if (canRename) "" else "\n${stringResource(R.string.device_name_in_use)}",
+                        enabled = canRename,
+                    ) { dialog = "name" }
                 }
                 SettingsCategory.ABOUT -> {
                     SectionTitle(stringResource(R.string.settings_general))
@@ -334,7 +333,7 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
     }
 
     editingServer?.let { address ->
-        ServerDialog(s, address.takeIf { it.isNotEmpty() }, onDismiss = { editingServer = null })
+        key(address) { ServerDialog(s, address.takeIf { it.isNotEmpty() }) { editingServer = null } }
     }
     when (dialog) {
         "route" -> ChoiceDialog(
@@ -375,37 +374,7 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
             onDismiss = { dialog = null },
             onSave = { v ->
                 dialog = null
-                app.updateSettings { it.copy(deviceName = v.trim()) }
-            },
-        )
-        "newCode" -> ConfirmDialog(
-            title = stringResource(R.string.share_new_code_title),
-            text = stringResource(R.string.share_new_code_text),
-            confirm = stringResource(R.string.share_new_code),
-            onDismiss = { dialog = null },
-            onConfirm = {
-                dialog = null
-                if (host.running) {
-                    HostService.newCode()
-                } else {
-                    // 没在共享：忘掉保存的控制码，下次共享时服务器分配新的（旧的绑定 180 天不用会被清理）；
-                    // 配对也全部重来（和共享时更换控制码一样）：新的配对码，配对过的都忘掉
-                    app.hostCodes.save(null)
-                    app.pairing.save(null)
-                    HostState.update { it.copy(code = null) }
-                    scope.launch { snackbar.showSnackbar(ctx.getString(R.string.settings_code_reset)) }
-                }
-            },
-        )
-        "forgetPaired" -> ConfirmDialog(
-            title = stringResource(R.string.share_forget_paired_title),
-            text = stringResource(R.string.share_forget_paired_text),
-            confirm = stringResource(R.string.forget),
-            destructive = true,
-            onDismiss = { dialog = null },
-            onConfirm = {
-                dialog = null
-                app.forgetPaired()
+                app.updateSettings { if (app.canRenameDevice()) it.copy(deviceName = v.trim()) else it }
             },
         )
         "mode" -> ChoiceDialog(
@@ -516,7 +485,7 @@ internal fun SettingsTab(modifier: Modifier, snackbar: SnackbarHostState, catego
             onDismiss = { dialog = null },
             onConfirm = {
                 dialog = null
-                app.devices.clear()
+                app.clearDevices()
             },
         )
     }
@@ -654,86 +623,120 @@ fun updateChannelName(c: UpdateChannel): String = stringResource(
 /** 预览只显示开头这么多（长文本放进 Text 里会卡），复制、分享的是全部 */
 private const val CRASH_PREVIEW_CHARS = 8_000
 
-fun validServer(v: String) = Relay.validAddress(v)
+fun validServer(v: String) = Relay.canonicalAddress(v) != null
 
+internal fun Settings.serverAddressError(original: String?, address: String): Int? {
+    val canonical = Relay.canonicalAddress(address) ?: return R.string.server_address_invalid
+    if (relays.any { it.server != original && it.server == canonical }) return R.string.server_duplicate
+    return null
+}
+
+/** 手机和电视共用地址、证书校验和使用中保护。电视仅在遥控器按确认后创建输入框。 */
 @Composable
-private fun ServerDialog(settings: Settings, original: String?, onDismiss: () -> Unit) {
+internal fun ServerDialog(settings: Settings, original: String?, tv: Boolean = false, onDismiss: () -> Unit) {
     val app = AirhandApp.instance
+    val host by HostState.flow.collectAsState()
     val old = original?.let { settings.relay(it) }
-    val primary = original == settings.server
     var address by rememberSaveable { mutableStateOf(original.orEmpty()) }
     var name by rememberSaveable { mutableStateOf(old?.name.orEmpty()) }
     var fp by rememberSaveable { mutableStateOf(old?.fingerprint.orEmpty()) }
     var forget by rememberSaveable { mutableStateOf(false) }
     var removing by rememberSaveable { mutableStateOf(false) }
-    val addressError = when {
-        !validServer(address) -> R.string.server_address_invalid
-        settings.servers.any { it.server != original && it.server.equals(address.trim(), true) } -> R.string.server_duplicate
-        else -> null
+    val addressError = settings.serverAddressError(original, address)
+    val sameAddress = old != null && Relay.canonicalAddress(address) == original
+    val pin = Relay.normalizeFp(fp)
+    val remembered = old?.remembered ?: old?.fingerprint?.takeIf { it.isNotEmpty() }
+    val canForget = sameAddress && pin == "" && remembered != null
+    val inUse = old != null && (app.serverInUse(old.server) || host.hosting(old))
+    val onlyRename = old != null && name.trim() != old.name && sameAddress && pin == old.fingerprint && !(canForget && forget)
+    fun update(edit: (Settings) -> Settings) {
+        app.updateSettings { latest ->
+            // 确认时再检查，不能把已经开始共享或被会话使用的地址改掉。
+            val next = edit(latest)
+            when {
+                original == null -> next
+                old == null || latest.relay(original) != old -> latest
+                old.needsRestart(next.relay(original)) && (app.serverInUse(original) || HostState.value.hosting(old)) -> latest
+                else -> next
+            }
+        }
+        onDismiss()
     }
-    val badFp = Relay.normalizeFp(fp) == null
-    val inUse = original != null && (app.serverInUse(original) || primary && HostState.value.running)
-    val onlyRename = old != null && name.trim() != old.name && address == original && fp == old.fingerprint && !forget
-    if (removing && original != null && !primary) {
+    if (removing && old != null && !inUse) {
         ConfirmDialog(
             title = stringResource(R.string.server_remove),
-            text = stringResource(R.string.server_remove_text, original),
+            text = stringResource(R.string.server_remove_text, old.displayName),
             confirm = stringResource(R.string.server_remove),
             destructive = true,
             onDismiss = { removing = false },
-            onConfirm = {
-                if (!app.serverInUse(original)) app.updateSettings { it.withoutRelay(original) }
-                onDismiss()
-            },
+            onConfirm = { update { it.withoutRelay(old.server) } },
         )
         return
     }
+    fun setName(value: String) { name = value.filterNot(Char::isISOControl).take(Relay.MAX_NAME) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(when {
-            primary -> R.string.server_primary
-            old == null -> R.string.server_add
-            else -> R.string.server_edit
-        })) },
+        title = { Text(stringResource(if (original == null) R.string.server_add else R.string.server_edit)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (inUse) Text(stringResource(R.string.server_in_use), color = MaterialTheme.colorScheme.primary)
-                if (!primary) OutlinedTextField(
-                    name, { name = it.filterNot(Char::isISOControl).take(Relay.MAX_NAME) },
-                    label = { Text(stringResource(R.string.server_name)) }, singleLine = true,
-                )
-                OutlinedTextField(
-                    address, { address = it }, label = { Text(stringResource(R.string.server_address)) },
-                    placeholder = { Text("relay.example.com:4433") }, singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                    readOnly = inUse, isError = addressError != null && address.isNotEmpty(),
-                    supportingText = { Text(stringResource(addressError?.takeIf { address.isNotEmpty() } ?: R.string.server_address_hint)) },
-                )
-                OutlinedTextField(
-                    fp, { fp = it }, label = { Text(stringResource(R.string.server_fingerprint)) },
-                    readOnly = inUse, isError = badFp, maxLines = 4,
-                    supportingText = { Text(stringResource(if (badFp) R.string.fingerprint_invalid else R.string.fingerprint_hint)) },
-                )
-                if (old?.remembered != null && address.trim().equals(original, true) && fp.isBlank()) {
-                    Text(stringResource(R.string.fingerprint_learned, old.remembered), style = MaterialTheme.typography.bodySmall)
+                if (tv) {
+                    val ctx = LocalContext.current
+                    TvTextSetting(
+                        title = stringResource(R.string.server_name), value = name,
+                        supporting = stringResource(R.string.server_name), onChange = ::setName,
+                    )
+                    TvTextSetting(
+                        title = stringResource(R.string.server_address), value = address, enabled = !inUse,
+                        supporting = stringResource(R.string.server_address_hint), keyboardType = KeyboardType.Uri,
+                        validate = { v -> settings.serverAddressError(original, v)?.let { ctx.getString(it) } },
+                    ) { address = it }
+                    TvTextSetting(
+                        title = stringResource(R.string.server_fingerprint), value = fp, enabled = !inUse,
+                        emptyText = stringResource(R.string.fingerprint_none), supporting = stringResource(R.string.fingerprint_hint),
+                        validate = { if (Relay.normalizeFp(it) == null) ctx.getString(R.string.fingerprint_invalid) else null },
+                    ) { fp = it }
+                } else {
+                    OutlinedTextField(
+                        name, ::setName, label = { Text(stringResource(R.string.server_name)) }, singleLine = true,
+                    )
+                    OutlinedTextField(
+                        address, { address = it }, label = { Text(stringResource(R.string.server_address)) },
+                        placeholder = { Text("relay.example.com:4433") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        readOnly = inUse, isError = addressError != null && address.isNotEmpty(),
+                        supportingText = { Text(stringResource(addressError?.takeIf { address.isNotEmpty() } ?: R.string.server_address_hint)) },
+                    )
+                    OutlinedTextField(
+                        fp, { fp = it }, label = { Text(stringResource(R.string.server_fingerprint)) },
+                        readOnly = inUse, isError = pin == null, maxLines = 4,
+                        supportingText = { Text(stringResource(if (pin == null) R.string.fingerprint_invalid else R.string.fingerprint_hint)) },
+                    )
+                }
+                if (canForget) {
+                    Text(stringResource(R.string.fingerprint_learned, remembered.orEmpty()), style = MaterialTheme.typography.bodySmall)
                     Row(Modifier.toggleable(forget, enabled = !inUse, role = Role.Checkbox) { forget = it },
                         verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(forget, onCheckedChange = null, enabled = !inUse)
                         Text(stringResource(R.string.server_forget), Modifier.padding(10.dp))
                     }
                 }
-                if (old != null && !primary) TextButton(onClick = { removing = true }, enabled = !inUse) {
+                val warning = when {
+                    old != null && !sameAddress && addressError == null -> R.string.server_replace_warning
+                    canForget && forget -> R.string.server_forget_warning
+                    else -> null
+                }
+                if (warning != null) Text(stringResource(warning), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                if (old != null) TextButton(onClick = { removing = true }, enabled = !inUse) {
                     Text(stringResource(R.string.server_remove), color = if (inUse) Color.Unspecified else MaterialTheme.colorScheme.error)
                 }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = addressError == null && !badFp && (!inUse || onlyRename),
-                onClick = {
-                    app.updateSettings { it.withRelay(original, address, fp, name, forget) }
-                    onDismiss()
-                },
+                enabled = addressError == null && pin != null && (!inUse || onlyRename) &&
+                    (if (original == null) settings.relays.size < Relay.MAX_RELAYS else old != null),
+                onClick = { update { it.withRelay(original, address, fp, name, canForget && forget) } },
             ) { Text(stringResource(R.string.save)) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },

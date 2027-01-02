@@ -64,10 +64,9 @@ import kotlin.math.sign
 class RemoteView(context: Context, private val host: Host) : FrameLayout(context), SurfaceHolder.Callback {
 
     interface Host {
-        fun onSurface(surface: Surface?)
+        fun onSurface(surface: Surface?, width: Int, height: Int)
 
-        /** 画面放大了 / 缩回去了：整个画面现在显示多大（本机像素），用来向对方要更清楚的画面 */
-        fun onZoom(zoomed: Boolean, shownW: Float, shownH: Float)
+        fun onViewport(width: Int, height: Int, zoom: Float, fit: Boolean)
         fun onInput(events: List<Any>, now: Boolean)
         fun onToggleKeyboard()
         fun onMouseMoved(mouse: VirtualMouse)
@@ -227,15 +226,23 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
     internal val videoSurface = _videoSurface.asStateFlow()
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        host.onSurface(holder.surface)
         _videoSurface.value = holder.surface
     }
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        // 创建后也会调用一次。这里报告的是缓冲区尺寸，不是缩放后的视图尺寸。
+        host.onSurface(holder.surface, width, height)
+    }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         _videoSurface.value = null
-        host.onSurface(null)
+        host.onSurface(null, 0, 0)
+    }
+
+    /** RIV 在原始画布上合成，再由 SurfaceView 一次缩放到 content。直出视频由 MediaCodec 管理缓冲区。 */
+    internal fun setRivBufferSize(size: Pair<Int, Int>?) {
+        if (size == null) surfaceView.holder.setSizeFromLayout()
+        else surfaceView.holder.setFixedSize(size.first, size.second)
     }
 
     fun setVideoSize(w: Int, h: Int) {
@@ -263,7 +270,11 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
 
     /** 画面恢复为没有放大时的样子（按 [scaleMode]） */
     fun fit() {
-        if (videoW == 0 || videoH == 0 || width == 0 || height == 0) return
+        if (width == 0 || height == 0) return
+        if (videoW == 0 || videoH == 0) {
+            host.onViewport(width, height, 1f, scaleMode == ScaleMode.FIT)
+            return
+        }
         if (scaleMode == ScaleMode.AUTO) {
             val frame = tvCrop.frame(videoW, videoH, width, height)
             content.set(frame.left, frame.top, frame.left + frame.width, frame.top + frame.height)
@@ -422,7 +433,8 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
         surfaceView.translationX = content.left
         surfaceView.translationY = content.top
         overlay.invalidate()
-        host.onZoom(zoomed, content.width(), content.height())
+        // 键盘只平移画面；传完整视图尺寸，避免每次输入都重建编码器。
+        host.onViewport(width, height, if (zoomed) rel else 1f, scaleMode == ScaleMode.FIT)
     }
 
     // ───────────────────────────── 指针 ─────────────────────────────
@@ -473,7 +485,7 @@ class RemoteView(context: Context, private val host: Host) : FrameLayout(context
      * 按着键（外接鼠标的键、触摸拖动）期间被控端隐藏过光标：松开之前一直当作隐藏。这是防御性的：万一转视角时
      * 光标隐藏 / 出现来回跳（被控端的检测抖动、个别游戏自己在闪），跟着它改回发位置，视角会乱跳，外接鼠标也来回
      * 抓住、放开。实际游戏里还没见过这样跳（以前魔兽世界里的反复锁定是控制台把按着的键当成了松开，见
-     * client/src/lib/input.ts 的 buttonsAfter）。代价：游戏在按着键时真的把光标显示出来，要等松开才改回发位置
+     * web/ui/src/lib/input.ts 的 buttonsAfter）。代价：游戏在按着键时真的把光标显示出来，要等松开才改回发位置
      */
     private var hiddenWhilePressed = false
 

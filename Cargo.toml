@@ -1,12 +1,17 @@
-# 服务端工作区：协议库、客户端链路库、中转服务器。
-# 桌面客户端（client/src-tauri）和网页控制台（web/）各自是独立的 Cargo 工作区，通过路径依赖使用 crates/ 里的库，
-# 这样 Docker 构建中转服务器时既不需要 GUI 依赖，也不需要网页控制台的代码。
+# 跨端 Rust 库和中转服务。桌面、网页、Android 和 iOS 单独解析平台依赖。
 [workspace]
 resolver = "3"
-members = ["crates/airhand-proto", "crates/airhand-link", "crates/airhand-mobile", "server"]
+members = [
+    "crates/airhand-paths",
+    "crates/airhand-proto",
+    "crates/airhand-link",
+    "crates/airhand-terminal",
+    "crates/airhand-mobile",
+    "server",
+]
 
 [workspace.package]
-version = "0.5.8"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 

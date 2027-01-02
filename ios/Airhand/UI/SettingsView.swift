@@ -1,5 +1,21 @@
 import SwiftUI
 
+struct StreamResolutionPicker: View {
+    @Binding var selection: StreamResolution
+
+    var body: some View {
+        Picker(L.t("stream_resolution"), selection: $selection) {
+            ForEach(StreamResolution.allCases, id: \.self) { option in
+                switch option {
+                case .auto: Text(L.t("stream_auto")).tag(option)
+                case .native: Text(L.t("stream_native")).tag(option)
+                default: Text(verbatim: "\(option.cap(0))p").tag(option)
+                }
+            }
+        }
+    }
+}
+
 /// 设置：服务器、本机、远程控制的默认值、数据、关于
 struct SettingsView: View {
     @Bindable var app: AppModel
@@ -9,12 +25,8 @@ struct SettingsView: View {
     }
     @State private var editingServer: ServerTarget?
     @State private var name = ""
-    @State private var confirmNewCode = false
-    @State private var confirmForget = false
     @State private var confirmClear = false
     @State private var showTips = false
-    @State private var hostCode = SavedHostCode.load()
-    @State private var paired = PairingFile.pairedCount
 
     var body: some View {
         NavigationStack {
@@ -29,31 +41,24 @@ struct SettingsView: View {
                     }
                 } footer: {
                     Text(L.t("route_\(app.settings.route.rawValue)_hint"))
+                    Text(L.t("lan_route_hint"))
                 }
 
                 Section(L.t("settings_this_device")) {
+                    if app.devices.unsaved {
+                        Text(L.t("devices_unsaved")).foregroundStyle(.red)
+                    }
                     VStack(alignment: .leading, spacing: 4) {
                         TextField(L.t("device_name"), text: $name, prompt: Text(AppModel.deviceName(AppSettings())))
-                        Text(L.t("device_name_hint")).font(.caption).foregroundStyle(Theme.sub)
-                    }
-                    Button { confirmNewCode = true } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L.t("share_new_code")).foregroundStyle(Theme.text)
-                            Text(currentCode).font(.caption).foregroundStyle(Theme.sub)
-                        }
-                    }
-                    Button { if paired > 0 { confirmForget = true } } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L.t("settings_paired")).foregroundStyle(Theme.text)
-                            Text(paired > 0 ? L.t("settings_paired_count", paired) : L.t("settings_paired_none"))
-                                .font(.caption).foregroundStyle(Theme.sub)
-                        }
+                            .disabled(!app.canRenameDevice)
+                        Text(L.t(app.canRenameDevice ? "device_name_hint" : "device_name_in_use")).font(.caption).foregroundStyle(Theme.sub)
                     }
                 }
 
                 if name.trimmingCharacters(in: .whitespaces) != app.settings.deviceName {
                     Section {
                         Button(L.t("save")) { save() }
+                            .disabled(!app.canRenameDevice)
                             .frame(maxWidth: .infinity)
                             .font(.headline)
                     } footer: {
@@ -67,6 +72,7 @@ struct SettingsView: View {
                             Text(L.t("preset_\(p.rawValue)")).tag(p.rawValue)
                         }
                     }
+                    StreamResolutionPicker(selection: $app.settings.resolution)
                     Picker(L.t("codec"), selection: $app.settings.codec) {
                         Text(L.t("codec_auto")).tag("")
                         ForEach(VideoDecoder.decodable) { c in Text(c.label).tag(c.wire) }
@@ -142,24 +148,10 @@ struct SettingsView: View {
             .background(Theme.bg.ignoresSafeArea())
             .navigationTitle(L.t("tab_settings"))
         }
-        .onAppear(perform: load)
-        .onChange(of: app.settings.server) { hostCode = SavedHostCode.load() }
+        .onAppear { name = app.settings.deviceName }
         .sheet(item: $editingServer) { target in ServerEditor(app: app, original: target.original) }
         .onChange(of: app.settings.updateChannel) { _, _ in app.updater.channelChanged() }
         .onChange(of: app.settings.checkUpdates) { _, on in if on { app.updater.autoCheck() } }
-        .confirmationDialog(L.t("share_new_code_title"), isPresented: $confirmNewCode, titleVisibility: .visible) {
-            Button(L.t("share_new_code"), role: .destructive) {
-                app.newHostCode()
-                hostCode = SavedHostCode.load()
-                paired = PairingFile.pairedCount
-            }
-        } message: { Text(L.t("share_new_code_text")) }
-        .confirmationDialog(L.t("share_forget_paired_title"), isPresented: $confirmForget, titleVisibility: .visible) {
-            Button(L.t("forget"), role: .destructive) {
-                app.forgetPaired()
-                paired = 0
-            }
-        } message: { Text(L.t("share_forget_paired_text")) }
         .confirmationDialog(L.t("clear_devices"), isPresented: $confirmClear, titleVisibility: .visible) {
             Button(L.t("delete"), role: .destructive) {
                 app.closeSession()
@@ -172,36 +164,36 @@ struct SettingsView: View {
 
     private var servers: some View {
         Section {
-            ForEach(app.settings.servers) { relay in
-                Button { editingServer = ServerTarget(original: relay.server) } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            let primary = relay.server == app.settings.server
-                            Text(primary ? L.t("server_primary") : relay.label).foregroundStyle(Theme.text)
-                            if primary || !relay.name.isEmpty {
-                                Text(relay.server.isEmpty ? L.t("server_not_set") : relay.server).font(.caption).foregroundStyle(Theme.sub)
+            if app.settings.relays.isEmpty {
+                Text(L.t("server_not_set")).foregroundStyle(Theme.sub)
+            }
+            ForEach(app.settings.relays) { relay in
+                VStack(alignment: .leading, spacing: 6) {
+                    Button { editingServer = ServerTarget(original: relay.server) } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(relay.label).foregroundStyle(Theme.text)
+                                if !relay.name.isEmpty {
+                                    Text(relay.server).font(.caption).foregroundStyle(Theme.sub)
+                                }
                             }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.sub)
                         }
-                        Spacer()
-                        if relay.server == app.controller.address && !relay.server.isEmpty { Image(systemName: "checkmark") }
-                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.sub)
+                        .frame(minHeight: 44).contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    RelaySharingControl(app: app, relay: relay)
                 }
             }
-            if !app.settings.server.isEmpty && app.settings.relays.count < Relay.maxExtra {
+            if app.settings.relays.count < Relay.maxRelays {
                 Button { editingServer = ServerTarget(original: nil) } label: { Label(L.t("server_add"), systemImage: "plus") }
             }
         } header: {
             Text(L.t("settings_server"))
         } footer: {
-            Text(L.t("server_multi_hint"))
+            Text(L.t("server_multi_hint", Relay.maxRelays))
         }
-    }
-
-    private var currentCode: String {
-        if let c = app.hostLive?.code, app.sharing { return L.t("settings_current_code", Code.format(String(c))) }
-        if let c = hostCode { return L.t("settings_current_code", Code.format(String(c.code))) }
-        return L.t("settings_no_code")
     }
 
     private var updateTitle: String {
@@ -231,15 +223,76 @@ struct SettingsView: View {
         }
     }
 
-    private func load() {
-        name = app.settings.deviceName
-        hostCode = SavedHostCode.load()
-        paired = PairingFile.pairedCount
-    }
-
     private func save() {
+        guard app.canRenameDevice else { return }
         app.settings.deviceName = name.trimmingCharacters(in: .whitespaces)
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}
+
+/// 设置页的开关和共享页的“停止此服务器”都只改这一项。确认期间广播状态可能已经改变。
+struct RelaySharingControl: View {
+    let app: AppModel
+    let relay: Relay
+    var stopOnly = false
+    @State private var pending: Change?
+
+    private struct Change: Equatable {
+        let enabled: Bool
+        let broadcast: String?
+        let last: Bool
+        let token: String?
+
+        var message: String {
+            if enabled { return L.t(broadcast != nil ? "share_enable_live" : "share_enable_next") }
+            if broadcast == nil { return L.t("share_disable_next") }
+            return L.t(last ? "share_disable_last" : "share_disable_live")
+        }
+    }
+
+    private func change(_ enabled: Bool, host: HostLive?) -> Change {
+        let live = host?.isLive == true
+        return Change(enabled: enabled, broadcast: live ? host?.broadcast : nil,
+                      last: live && !enabled && app.settings.sharedServers == [relay.server],
+                      token: live ? host?.relays[relay.server]?.token : nil)
+    }
+
+    var body: some View {
+        Group {
+            if stopOnly {
+                Button(role: .destructive) { pending = change(false, host: app.hostLive) } label: {
+                    Label(L.t("share_disable"), systemImage: "stop.circle").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(SecondaryButtonStyle(tint: Theme.bad))
+            } else {
+                Toggle(L.t("server_share"), isOn: Binding(get: { relay.share }, set: { enabled in
+                    if enabled != relay.share { pending = change(enabled, host: app.hostLive) }
+                }))
+                .font(.subheadline)
+            }
+        }
+        .accessibilityHint(relay.server)
+        .alert(L.t(pending?.enabled == true ? "share_enable" : "share_disable"),
+               isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending) { request in
+            Button(L.t(request.enabled ? "share_enable" : "share_disable"), role: request.enabled ? nil : .destructive) {
+                guard let current = app.settings.relay(relay.server), current.share != request.enabled,
+                      request == change(request.enabled, host: HostLive.load()) else {
+                    app.show(L.t("share_changed"))
+                    return
+                }
+                app.setSharing(relay.server, enabled: request.enabled, broadcast: request.broadcast, token: request.token)
+            }
+            Button(L.t("cancel"), role: .cancel) {}
+        } message: { request in
+            Text(relay.server + "\n\n" + request.message)
+        }
+    }
+}
+
+private extension Relay {
+    func hosting(in host: HostLive?) -> Bool {
+        guard let host, host.isLive else { return false }
+        return share || host.relays[server] != nil
     }
 }
 
@@ -263,71 +316,127 @@ private struct ServerEditor: View {
     }
 
     private var old: Relay? { original.flatMap { app.settings.relay($0) } }
-    private var primary: Bool { original == app.settings.server }
     private var inUse: Bool { original.map { app.serverInUse($0) } ?? false }
-    private var trimmed: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canonical: String? { Relay.canonicalAddress(address) }
     private var addressError: String? {
-        guard Relay.validAddress(trimmed) else { return L.t("server_address_invalid") }
-        if app.settings.servers.contains(where: { $0.server != original && $0.server.lowercased() == trimmed.lowercased() }) {
-            return L.t("server_duplicate")
-        }
+        guard let canonical else { return L.t("server_address_invalid") }
+        if canonical != original, app.settings.relay(canonical) != nil { return L.t("server_duplicate") }
         return nil
     }
     private var badFp: Bool { Relay.normalizeFp(fingerprint) == nil }
+    private var changesConnection: Bool { address != original || fingerprint != old?.fingerprint || forget }
     private var canSave: Bool {
-        addressError == nil && !badFp && (!inUse || (address == original && fingerprint == old?.fingerprint && !forget && name != old?.name))
+        guard addressError == nil, !badFp else { return false }
+        if original == nil { return app.settings.relays.count < Relay.maxRelays }
+        guard let old else { return false }
+        return !inUse || (!changesConnection && name != old.name)
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 if inUse { Text(L.t("server_in_use")).font(.callout) }
-                if !primary {
-                    TextField(L.t("server_name"), text: $name)
-                        .onChange(of: name) { name = String(name.prefix(Relay.maxName)) }
-                }
+                TextField(L.t("server_name"), text: $name)
+                    .onChange(of: name) { name = String(name.prefix(Relay.maxName)) }
                 Section(L.t("server_address")) {
                     TextField(L.t("server_address"), text: $address, prompt: Text("relay.example.com:4433"))
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).disabled(inUse)
                     if let addressError, !address.isEmpty { Text(addressError).font(.caption).foregroundStyle(Theme.bad) }
+                    if let original, let canonical, canonical != original, addressError == nil {
+                        Text(L.t("server_replace_warning")).font(.footnote).foregroundStyle(Theme.warn)
+                    }
                 }
                 Section {
                     TextField(L.t("server_fingerprint"), text: $fingerprint, axis: .vertical)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().font(.callout.monospaced()).disabled(inUse)
                     if badFp {
                         Text(L.t("fingerprint_invalid")).font(.caption).foregroundStyle(Theme.bad)
-                    } else if let learned = old?.remembered, trimmed.lowercased() == original?.lowercased(), fingerprint.isEmpty {
+                    } else if let learned = old?.verified, canonical == original, Relay.normalizeFp(fingerprint) == "" {
                         Text(L.t("fingerprint_learned", learned)).font(.caption).textSelection(.enabled)
                         Toggle(L.t("server_forget"), isOn: $forget).disabled(inUse)
+                        if forget { Text(L.t("server_forget_warning")).font(.footnote).foregroundStyle(Theme.warn) }
                     }
                 } header: {
                     Text(L.t("server_fingerprint"))
                 } footer: {
                     Text(L.t("fingerprint_hint"))
                 }
-                if let original, !primary {
+                if let original, let old {
+                    if canonical == original, !old.hosting(in: app.hostLive) {
+                        OfflineRelayAccess(app: app, server: original)
+                    }
                     Button(L.t("server_remove"), role: .destructive) { removing = true }
                         .disabled(inUse)
                         .confirmationDialog(L.t("server_remove"), isPresented: $removing, titleVisibility: .visible) {
                             Button(L.t("server_remove"), role: .destructive) {
-                                guard !inUse else { return }
+                                guard !inUse, !old.hosting(in: HostLive.load()) else { return }
                                 app.settings.removeRelay(original)
                                 dismiss()
                             }
                         } message: { Text(L.t("server_remove_text", original)) }
                 }
             }
-            .navigationTitle(L.t(primary ? "server_primary" : original == nil ? "server_add" : "server_edit"))
+            .navigationTitle(L.t(original == nil ? "server_add" : "server_edit"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button(L.t("cancel")) { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(L.t("save")) {
+                        guard canSave, !changesConnection || old?.hosting(in: HostLive.load()) != true else { return }
                         app.settings.setRelay(original: original, address: address, fingerprint: fingerprint, name: name, forget: forget)
                         dismiss()
                     }.disabled(!canSave)
                 }
             }
         }
+    }
+}
+
+/// 离线时只提供重置和撤销授权，不能把文件里记住的控制码当成在线凭据。
+private struct OfflineRelayAccess: View {
+    let app: AppModel
+    let server: String
+    @State private var hasCode = false
+    @State private var paired = 0
+    @State private var confirmNewCode = false
+    @State private var confirmForget = false
+
+    private func refresh() {
+        hasCode = SavedHostCode.load(server) != nil
+        paired = PairingFile.pairedCount(server)
+    }
+
+    private var offline: Bool {
+        app.settings.relay(server)?.hosting(in: HostLive.load()) == false
+    }
+
+    var body: some View {
+        Section(L.t("tab_share")) {
+            if hasCode {
+                Button(L.t("share_new_code")) { confirmNewCode = true }
+                    .confirmationDialog(L.t("share_new_code_title"), isPresented: $confirmNewCode, titleVisibility: .visible) {
+                        Button(L.t("share_new_code"), role: .destructive) {
+                            guard offline else { return }
+                            app.newHostCode(server)
+                            refresh()
+                        }
+                    } message: { Text(server + "\n\n" + L.t("share_new_code_text")) }
+            } else {
+                Text(L.t("settings_no_code")).foregroundStyle(Theme.sub)
+            }
+            if paired > 0 {
+                Button(L.t("share_forget_paired", paired)) { confirmForget = true }
+                    .confirmationDialog(L.t("share_forget_paired_title"), isPresented: $confirmForget, titleVisibility: .visible) {
+                        Button(L.t("forget"), role: .destructive) {
+                            guard offline else { return }
+                            app.forgetPaired(server)
+                            refresh()
+                        }
+                    } message: { Text(server + "\n\n" + L.t("share_forget_paired_text")) }
+            } else {
+                Text(L.t("settings_paired_none")).foregroundStyle(Theme.sub)
+            }
+        }
+        .onAppear(perform: refresh)
     }
 }

@@ -31,7 +31,7 @@ class CodeTest {
 
     @Test
     fun presets() {
-        assertEquals(Preset.BALANCED, Preset.of("nope"))
+        assertEquals(Preset.BALANCED, Preset.DEFAULT)
         assertEquals(Preset.HD, Preset.match(Preset.HD.quality(Codec.AV1)))
         assertEquals(1080, Preset.SMOOTH.maxShort)
     }

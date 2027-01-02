@@ -7,6 +7,7 @@ import app.airhand.android.core.OsKind
 import app.airhand.android.core.Problem
 import app.airhand.android.core.Quality
 import app.airhand.android.core.RoutePolicy
+import app.airhand.android.data.Lan
 import app.airhand.android.data.SavedDevice
 import org.json.JSONArray
 import org.json.JSONObject
@@ -114,7 +115,7 @@ enum class DeviceAction(val wire: String) {
             OsKind.IOS, OsKind.UNKNOWN -> emptyList()
         }
 
-        /** 只有收到明确回执才算提交。断线、旧版被控端不认识请求等情况不能当作成功。 */
+        /** 只有收到明确回执才算提交，断线或不认识的答复不能当作成功。 */
         fun problem(reply: JSONObject?): Problem? {
             if (reply?.has("err") == true) {
                 val error = Problem.parse(reply.optJSONObject("err"))
@@ -133,18 +134,52 @@ enum class DeviceAction(val wire: String) {
     }
 }
 
+/** 握手只能选一种模式。扩展屏的位置和尺寸属于该模式，follow 只在本机使用。 */
+sealed interface SessionMode {
+    /** 手机 / 电视的远程画面。电视按普通桌面接入以保留手柄，本机不提供其它操作。 */
+    sealed interface Screen : SessionMode
+    data object Desktop : Screen
+    data object Tv : Screen
+    data object ViewOnly : Screen
+    data class Extension(val size: ExtensionResolution) : Screen {
+        init { require(size.valid) }
+    }
+    data object Terminal : SessionMode
+    data object Application : SessionMode
+
+    fun toJson(): JSONObject = when (this) {
+        Desktop, Tv -> JSONObject().put("kind", "desktop")
+        ViewOnly -> JSONObject().put("kind", "viewOnly")
+        Terminal -> JSONObject().put("kind", "terminal")
+        Application -> JSONObject().put("kind", "application")
+        is Extension -> JSONObject().put("kind", "extension")
+            .put("size", JSONObject().put("width", size.width).put("height", size.height))
+            .put("position", size.position.wire)
+    }
+}
+
 /**
  * 发给 Rust 核心的命令（`Native.ctlCall`）：`connect`、`deviceAction` 加上和桌面版、网页版一样的会话命令
  * （Rust 的 `airhand_link::controller::Command`，JSON 以 `cmd` 区分）。画面的确认走 `Native.ctlAck`，不经过 JSON。
  */
 object Commands {
+    data class DisplayStream(val display: Int, val generation: Long)
+
+    /** 手机只订阅第 0 路；空映射表示还没有可用画面。 */
+    fun shown(event: JSONObject): DisplayStream? {
+        val first = event.optJSONArray("shown")?.optJSONObject(0) ?: return null
+        return DisplayStream(first.getInt("display"), first.getLong("generation"))
+    }
+
+    private fun streams(index: Int) = JSONArray().put(JSONObject().put("display", index).put("maxShort", 0))
+
     private fun cmd(name: String, sid: Int): JSONObject = JSONObject().put("cmd", name).put("sid", sid)
 
     fun deviceAction(device: SavedDevice, action: DeviceAction): JSONObject = JSONObject()
         .put("cmd", "deviceAction")
         .put("code", device.code)
         .put("hostKey", requireNotNull(device.hostKey))
-        .put("resume", Resume.toJson(device.resume))
+        .put("resume", Resume.toJson(device.resume.takeUnless { device.server == Lan.SERVER }))
         .put("action", action.wire)
 
     /**
@@ -152,46 +187,69 @@ object Commands {
      * `resume`：之前连上时得到的重连凭证（十六进制，见 [Resume]）；`hostKey`：之前记下的对方公钥（只认它）；
      * `pairing`：配对码（对方要求配对时用户输入的）；`settings` / `audio`：开始时的画质和要不要声音（在端到端握手里
      * 交给对方，它一开始就按这个建编码器）；`privacy`：要不要防窥模式（重连时带上现在的开关，对方一开始就保持着，
-     * 它的屏幕不会在重连的间隙露出来）；`terminal`：终端会话（不要画面和声音，只开终端，见 [TerminalSession]）
+     * 它的屏幕不会在重连的间隙露出来）；`mode`：本次连接的会话类型。
      */
     fun connect(
         code: String,
         resume: String?,
         settings: Quality,
+        mode: SessionMode,
         hostKey: String? = null,
         pairing: String? = null,
         audio: Boolean = false,
         privacy: Boolean = false,
-        terminal: Boolean = false,
-        viewOnly: Boolean = false,
-        extension: ExtensionResolution? = null,
         route: RoutePolicy = RoutePolicy.AUTO,
-    ): JSONObject = options(resume, settings, hostKey, pairing, audio, privacy).put("cmd", "connect").put("code", code)
+        automatic: Boolean = false,
+        failures: Long = 0,
+        display: Int? = null,
+    ): JSONObject = JSONObject()
+        .put("cmd", "connect")
+        .put("code", code)
+        .put("mode", mode.toJson())
+        .put("resume", Resume.toJson(resume))
+        .put("hostKey", hostKey ?: JSONObject.NULL)
+        .put("pairing", pairing ?: JSONObject.NULL)
+        .put("settings", settings.toJson())
+        .put("audio", audio)
+        .put("privacy", privacy)
         .apply {
+            if (automatic) put("automatic", true)
+            if (failures > 0) put("failures", failures)
+            if (display != null) put("view", streams(display))
             if (route != RoutePolicy.AUTO) put("route", route.wire)
-            if (terminal) put("terminal", true)
-            if (viewOnly) put("viewOnly", true)
-            if (extension != null) {
-                put("extension", JSONObject().put("width", extension.width).put("height", extension.height))
-                put("extensionPosition", extension.position.wire)
-            }
         }
 
-    /** 连接选项（`ConnectOptions`） */
-    fun options(resume: String?, settings: Quality, hostKey: String?, pairing: String?, audio: Boolean, privacy: Boolean): JSONObject =
-        JSONObject()
-            .put("resume", Resume.toJson(resume))
-            .put("hostKey", hostKey ?: JSONObject.NULL)
-            .put("pairing", pairing ?: JSONObject.NULL)
-            .put("settings", settings.toJson())
-            .put("audio", audio)
-            .put("privacy", privacy)
+    /** connect 失败和 closed 事件共用 Rust 的决定。缺失或不认识的决定不重试。 */
+    sealed interface Recovery {
+        data object Stop : Recovery
+        data object WhenOnline : Recovery
+        data class After(val delayMs: Long, val failures: Long) : Recovery
+    }
+
+    private fun JSONObject.integer(key: String): Long? {
+        val value = opt(key) as? Number ?: return null
+        return if (value is Int || value is Long) value.toLong() else null
+    }
+
+    fun recovery(message: JSONObject?): Recovery {
+        val plan = message?.optJSONObject("recovery") ?: return Recovery.Stop
+        return when (plan.optString("action")) {
+            "whenOnline" -> Recovery.WhenOnline
+            "after" -> {
+                val delay = plan.integer("delayMs")?.takeIf { it > 0 } ?: return Recovery.Stop
+                val failures = plan.integer("failures")?.takeIf { it in 0L..0xffff_ffffL } ?: return Recovery.Stop
+                Recovery.After(delay, failures)
+            }
+            else -> Recovery.Stop
+        }
+    }
 
     fun input(sid: Int, events: JSONArray): JSONObject = cmd("input", sid).put("events", events)
     fun settings(sid: Int, q: Quality): JSONObject = cmd("settings", sid).put("settings", q.toJson())
     fun keyframe(sid: Int): JSONObject = cmd("keyframe", sid)
-    fun display(sid: Int, index: Int): JSONObject = cmd("display", sid).put("index", index)
-    fun extend(sid: Int, on: Boolean): JSONObject = cmd("extend", sid).put("on", on)
+    fun view(sid: Int, index: Int): JSONObject = cmd("view", sid).put("streams", streams(index))
+    fun viewReady(sid: Int, stream: DisplayStream): JSONObject = cmd("viewReady", sid).put("shown",
+        JSONArray().put(JSONObject().put("display", stream.display).put("generation", stream.generation)))
     fun orientExtension(sid: Int, landscape: Boolean): JSONObject = cmd("orientExtension", sid).put("landscape", landscape)
     fun positionExtension(sid: Int, position: ExtensionPosition): JSONObject =
         cmd("positionExtension", sid).put("position", position.wire)

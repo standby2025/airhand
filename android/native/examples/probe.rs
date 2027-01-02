@@ -4,6 +4,7 @@
 //! ```text
 //! cargo run --example probe -- <控制码> [秒数] [--tap x,y] [--touch] [--pinch] [--action back]
 //!                                [--text 文字] [--audio] [--server host:port] [--pairing 配对码]
+//! cargo run --example probe -- 192.168.1.2:4434 [秒数] --server lan --pairing 配对码
 //! ```
 //!
 //! 每次运行是一个新的控制端身份（端到端加密），被控端没见过它：要用 `--pairing` 带上手机"共享本机"页里的配对码。
@@ -18,10 +19,10 @@ use std::time::Duration;
 
 use airhand_android::rt::rt;
 use airhand_link::controller::{
-    Command, ConnectOptions, ControllerService, Frontend, SessionEvent, SessionUi, UiClosed,
+    ClipboardMode, Command, ConnectOptions, ControllerService, SessionEvent, SessionUi, UiClosed,
 };
 use airhand_link::secure::Identity;
-use airhand_link::{LinkConfig, ServerState};
+use airhand_link::{LinkConfig, ServerState, lan};
 use airhand_proto::media::{Kind, VideoHeader};
 use airhand_proto::session::{
     Codec, InputEvent, MouseButton, QualitySettings, SystemAction, TouchPhase,
@@ -113,7 +114,12 @@ fn main() {
             .unwrap_or_else(|_| panic!("unknown action {a}"))
     });
 
-    let cfg = Arc::new(LinkConfig::new(server, "", "probe", "probe").unwrap());
+    let cfg = Arc::new(if server == lan::NAMESPACE {
+        lan::parse_address(&code).expect("expected IP:port or [IPv6]:port");
+        LinkConfig::lan(lan::DEFAULT_PORT, "probe", "probe")
+    } else {
+        LinkConfig::new(server, "", "probe", "probe").unwrap()
+    });
     let (tx, rx) = std::sync::mpsc::channel();
     let report = Arc::new(move |s: ServerState| {
         let _ = tx.send(s);
@@ -155,7 +161,7 @@ fn main() {
                 ..Default::default()
             },
             Arc::new(Ui(counters.clone(), slot.clone())),
-            Frontend::Browser,
+            ClipboardMode::Events,
         ))
         .unwrap_or_else(|p| panic!("connect failed: {p}"));
     println!("connected: {} ({})", info.host_name, info.host_os);

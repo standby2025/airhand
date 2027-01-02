@@ -31,7 +31,6 @@ import kotlin.system.exitProcess
  * * Java / Kotlin 的未捕获异常：[install] 设的处理器当场写下调用栈，再交给系统原来的处理器（照常退出）；
  * * 原生崩溃（.so 里的 SIGSEGV 等）、无响应（ANR）、在前台时被系统杀掉：进程已经没了，下次启动时从系统记的
  *   退出原因里取（[ApplicationExitInfo]，Android 11+；原生崩溃的调用栈要 Android 12+，见 [Tombstone]）。
- *   装新版覆盖安装之后，旧版本时的崩溃也取得到（只是没有 Java 的调用栈）；
  * * 只放在应用自己的数据目录里（`files/crashes/`，最多 [MAX_RECORDS] 条），不上传到任何地方，卸载时和别的数据一起删掉。
  *   内容是应用版本、机型、系统版本和出错的位置，没有画面和输入的内容。
  *
@@ -171,7 +170,7 @@ object CrashLog {
 
     /**
      * 处理到哪里了。`exitSeen`：看过的系统退出记录里最新的时间；`notified`：提示过用户的最新一条记录的时间；
-     * `version`：上次运行的版本（系统记的退出发生在之前的运行里，用它标版本；没有的话是加上崩溃日志之前的版本）
+     * `version`：上次运行的版本，用它标注系统记下的退出记录
      */
     private data class State(val exitSeen: Long = 0, val notified: Long = 0, val version: String? = null) {
         fun save(d: File) {
@@ -226,7 +225,7 @@ object CrashLog {
     private fun recordExits(context: Context, d: File, state: State): Long {
         val am = context.getSystemService(ActivityManager::class.java) ?: return state.exitSeen
         val infos = am.getHistoricalProcessExitReasons(context.packageName, 0, 16)
-        val version = state.version ?: "(a version before ${BuildConfig.VERSION_NAME})"
+        val version = state.version ?: "(unknown version)"
         var seen = state.exitSeen
         for (info in infos.sortedBy { it.timestamp }) {
             if (info.timestamp <= state.exitSeen) continue
@@ -259,7 +258,7 @@ object CrashLog {
         appendLine()
         info.description?.takeIf { it.isNotBlank() }?.let { appendLine("Description: $it") }
         when (info.reason) {
-            ApplicationExitInfo.REASON_CRASH -> appendLine("(the stack trace wasn't recorded: this version didn't keep crash logs yet)")
+            ApplicationExitInfo.REASON_CRASH -> appendLine("(the stack trace wasn't recorded)")
             ApplicationExitInfo.REASON_CRASH_NATIVE -> {
                 // Android 12 起是 tombstone（protobuf）；Android 11 没有
                 val bytes = runCatching { info.traceInputStream?.use { it.readAtMost(MAX_TOMBSTONE) } }.getOrNull()

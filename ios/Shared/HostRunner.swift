@@ -1,3 +1,4 @@
+import AirhandCore
 import AudioToolbox
 import CoreMedia
 import ReplayKit
@@ -16,86 +17,90 @@ final class HostRunner {
     private var host: Int64 = 0
     private var video: ScreenEncoder?
     private var audio: AppAudioEncoder?
-    private var live = HostLive()
+    private var broadcast = ""
     private let stateQueue = DispatchQueue(label: "airhand.broadcast.state")
     private var heartbeat: DispatchSourceTimer?
-    private var lastCommand: String?
-    private var announced: Set<String> = []
-    private var stopping = false
+    private var tokens: [String: String] = [:]
+    private var name = ""
+    private var announced: [String: Set<String>] = [:]
 
     func start() {
         Native.initialize()
-        let s = AppSettings.load()
-        guard !s.server.trimmingCharacters(in: .whitespaces).isEmpty else {
-            fail(L.t("share_ext_no_server"))
-            return
-        }
         let screen = ScreenEncoder.screenPixels()
         var cfg: JSON = [
-            "server": s.server, "fingerprint": s.fingerprint, "trust": s.primaryRelay.trustJson,
-            "name": deviceName(s), "os": osName, "identity": IdentityStore.load() ?? NSNull(),
+            "os": osName,
             "version": (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0",
             "displays": [DisplayInfo(index: 0, name: UIDevice.current.model, width: screen.width, height: screen.height, primary: true).json],
-            "codecs": ScreenEncoder.codecs.map(\.wire), "input": false, "touch": false, "actions": [String](), "platform": "ios",
-            "pairing": PairingFile.load() ?? NSNull(),
+            "codecs": ScreenEncoder.codecs.map(\.wire), "input": false, "viewOnly": true,
+            "touch": false, "actions": [String](), "platform": "ios",
         ]
-        if let c = SavedHostCode.load() { cfg["reclaim"] = ["code": c.code, "secret": c.secret] } else { cfg["reclaim"] = NSNull() }
-        do {
-            host = try Native.hostStart(Json.string(cfg))
-        } catch {
-            fail(L.t("share_ext_failed", "\(error)"))
-            return
+        stateQueue.sync {
+            guard host == 0 else { return }
+            broadcast = UUID().uuidString
+            announced.removeAll()
+            do {
+                try HostStore.shared.transaction { state in
+                    guard !state.app.sharedServers.isEmpty else { return }
+                    state.live = HostLive(running: true, updated: Date().timeIntervalSince1970, broadcast: broadcast)
+                    state.reconcile()
+                    tokens = state.live.tokens
+                    name = deviceName(state.app)
+                    cfg["name"] = name
+                    cfg["relays"] = try state.registrations()
+                    host = try Native.hostStart(Json.string(cfg))
+                }
+            } catch {
+                finish(L.t("share_ext_failed", "\(error)"))
+                return
+            }
+            guard host != 0 else { finish(L.t("share_ext_no_server")); return }
+            video = ScreenEncoder(host: host)
+            audio = AppAudioEncoder(host: host)
+            let h = host
+            let t = Thread { [weak self] in self?.pump(h) }
+            t.name = "airhand-host-events"
+            t.start()
+            IPC.observe(IPC.hostCommand) { [weak self] in
+                self?.stateQueue.async { [weak self] in self?.reconcile() }
+            }
+            // 通知可以合并、丢失，或在安装观察者之前到达。心跳总是重读期望状态和队列。
+            let timer = DispatchSource.makeTimerSource(queue: stateQueue)
+            timer.schedule(deadline: .now(), repeating: 2)
+            timer.setEventHandler { [weak self] in self?.reconcile() }
+            timer.resume()
+            heartbeat = timer
         }
-        live = HostLive(running: true, updated: Date().timeIntervalSince1970)
-        live.code = SavedHostCode.load()?.code
-        video = ScreenEncoder(host: host)
-        audio = AppAudioEncoder(host: host)
-        let h = host
-        let t = Thread { [weak self] in self?.pump(h) }
-        t.name = "airhand-host-events"
-        t.start()
-        lastCommand = (SharedStore.read(SharedStore.hostCommandFile, as: HostCommand.self))?.id
-        IPC.observe(IPC.hostCommand) { [weak self] in self?.command() }
-        let timer = DispatchSource.makeTimerSource(queue: stateQueue)
-        timer.schedule(deadline: .now() + 2, repeating: 2)
-        timer.setEventHandler { [weak self] in self?.publish() }
-        timer.resume()
-        heartbeat = timer
-        publish()
     }
 
     var paused: Bool {
-        get { video?.paused ?? false }
-        set { video?.paused = newValue }
+        get { stateQueue.sync { video?.paused ?? false } }
+        set { stateQueue.sync { video?.paused = newValue } }
     }
 
-    func pushVideo(_ sb: CMSampleBuffer) { video?.push(sb) }
-    func pushAudio(_ sb: CMSampleBuffer) { audio?.push(sb) }
+    func pushVideo(_ sb: CMSampleBuffer) { stateQueue.sync { video?.push(sb) } }
+    func pushAudio(_ sb: CMSampleBuffer) { stateQueue.sync { audio?.push(sb) } }
     /// 开发用：直接交画面 / 声音（模拟器里没有屏幕广播）
-    func pushVideo(_ image: CVPixelBuffer, pts: CMTime) { video?.push(image, pts: pts, orientation: .up) }
-    func pushAudio(_ pcm: [Int16], rate: Double, ptsUs: Int64) { audio?.push(pcm, rate: rate, ptsUs: ptsUs) }
+    func pushVideo(_ image: CVPixelBuffer, pts: CMTime) { stateQueue.sync { video?.push(image, pts: pts, orientation: .up) } }
+    func pushAudio(_ pcm: [Int16], rate: Double, ptsUs: Int64) { stateQueue.sync { audio?.push(pcm, rate: rate, ptsUs: ptsUs) } }
 
-    func stop() {
-        guard !stopping else { return }
-        stopping = true
+    func stop() { stateQueue.sync { if host != 0 { finish(nil) } } }
+
+    private func finish(_ message: String?) {
         heartbeat?.cancel()
+        heartbeat = nil
+        video?.active = false
         video?.stop()
+        video = nil
         audio?.active = false
+        audio = nil
         let h = host
         host = 0
         if h != 0 { Native.hostStop(h) }
-        stateQueue.sync {
-            live.running = false
-            live.viewers = []
-            live.updated = Date().timeIntervalSince1970
-            live.save()
+        try? HostStore.shared.transaction { state in
+            if state.live.broadcast == broadcast { state.live = HostLive() }
         }
         IPC.post(IPC.hostLive)
-    }
-
-    private func fail(_ message: String) {
-        stop()
-        onFail(message)
+        if let message { DispatchQueue.main.async { self.onFail(message) } }
     }
 
     private var osName: String {
@@ -110,107 +115,85 @@ final class HostRunner {
 
     // ── 状态 ──
 
-    private func publish() {
-        stateQueue.async {
-            guard self.live.running else { return }
-            self.live.updated = Date().timeIntervalSince1970
-            self.live.save()
+    /// 只更新这个句柄里的注册；编码器、未变的 token 及其会话都不重启。
+    private func reconcile() {
+        guard host != 0 else { return }
+        do {
+            let keepRunning = try HostStore.shared.transaction { state -> Bool in
+                guard state.live.running, state.live.broadcast == broadcast else { return false }
+                let commands = state.takeCommands()
+                guard !commands.contains(where: { $0.op == "stop" }) else { return false }
+                state.reconcile()
+                let next = state.live.tokens
+                guard !next.isEmpty else { return false }
+                let nextName = deviceName(state.app)
+                if next != tokens || nextName != name {
+                    let update: JSON = ["op": "setRelays", "relays": try state.registrations(), "name": nextName]
+                    if let error = Native.hostCall(host, Json.string(update)) {
+                        // 不能在用户已撤销共享的服务器上继续运行旧配置。
+                        throw Native.StartError(description: error)
+                    }
+                    tokens = next
+                    name = nextName
+                    announced = announced.filter { next.values.contains($0.key) }
+                }
+                for command in commands where command.valid(for: state.live) {
+                    if let error = Native.hostCall(host, Json.encode(command)) {
+                        throw Native.StartError(description: error)
+                    } else if command.op == "newCode", let token = command.token {
+                        announced[token] = nil
+                    }
+                }
+                state.live.updated = Date().timeIntervalSince1970
+                return true
+            }
+            guard keepRunning else { finish(L.t("share_stopped_by_user")); return }
             IPC.post(IPC.hostLive)
-        }
-    }
-
-    private func update(_ f: @escaping (inout HostLive) -> Void) {
-        stateQueue.async {
-            f(&self.live)
-            self.live.updated = Date().timeIntervalSince1970
-            self.live.save()
-            IPC.post(IPC.hostLive)
+        } catch {
+            finish(L.t("share_ext_failed", "\(error)"))
         }
     }
 
     private func pump(_ h: Int64) {
-        while host == h {
+        while stateQueue.sync(execute: { host == h }) {
             guard let text = Native.hostPollEvent(h, 500), let e = Json.parse(text) else { continue }
-            switch e.str("type") {
-            case "server":
-                let st = ServerState.parse(e.obj("state"))
-                update {
-                    switch st {
-                    case .connected: $0.server = "connected"; $0.serverProblem = nil
-                    case .connecting: $0.server = "connecting"
-                    case .disconnected(let p): $0.server = "disconnected"; $0.serverProblem = Messages.problem(p)
-                    }
-                }
-            case "registered":
-                if let code = e.int("code"), let secret = e.str("secret") {
-                    SavedHostCode(code: code, secret: secret).save()
-                    update { $0.code = code }
-                }
-            case "pairing":
-                if let st = e.obj("state") {
-                    PairingFile.save(st)
-                    update {
-                        $0.pairingCode = st.str("code")
-                        $0.pairingLocked = st.bool("locked")
-                        $0.pairedCount = st.arr("paired")?.count ?? 0
-                    }
-                }
+            stateQueue.sync { if host == h { receive(e) } }
+        }
+    }
+
+    private func receive(_ event: JSON) {
+        do {
+            let live = try HostStore.shared.transaction { state -> HostLive? in
+                guard state.receive(event, broadcast: broadcast) else { return nil }
+                state.live.updated = Date().timeIntervalSince1970
+                return state.live
+            }
+            guard let live else { return }
+            if live.tokens != tokens { reconcile() }
+            switch event.str("type") {
+            case "video": video?.active = live.watching
+            case "audio": audio?.active = live.audioActive
             case "controllers":
-                let list = (e.arr("list") ?? []).compactMap { $0 as? JSON }.map {
-                    HostLive.Viewer(id: $0.str("id") ?? "", key: $0.str("key") ?? "", name: $0.str("name") ?? "", ip: $0.str("ip") ?? "",
-                                    safety: $0.str("safety") ?? "", justPaired: $0.bool("justPaired"))
-                }
-                for v in list where !announced.contains(v.key) {
-                    announced.insert(v.key)
-                    notify(v)
-                }
-                update { $0.viewers = list }
-            case "video":
-                let on = e.bool("active")
-                video?.active = on
-                update { $0.watching = on }
-            case "audio":
-                let on = e.bool("active")
-                audio?.active = on
-                update { $0.audioActive = on }
-            case "clipboard":
-                if let text = e.str("text"), !text.isEmpty { DispatchQueue.main.async { UIPasteboard.general.string = text } }
-            case "clipboardFiles":
-                if let key = (e["key"] as? NSNumber)?.int64Value { Native.filesReady(key) }
-            case "identity":
-                if let k = e.str("key") { IdentityStore.save(k) }
-            case "serverTrust":
-                if let server = e.str("server"), let fp = e.str("fp") {
-                    SharedStore.writeRaw(SharedStore.hostTrustFile, ["server": server, "fp": fp])
-                    IPC.post(IPC.hostLive)
+                guard let server = event.str("server"), let row = live.relays[server] else { return }
+                for viewer in row.viewers where announced[row.token, default: []].insert(viewer.key).inserted {
+                    notify(viewer, token: row.token)
                 }
             default: break
             }
+            IPC.post(IPC.hostLive)
+        } catch {
+            finish(L.t("share_ext_failed", "\(error)"))
         }
     }
 
     /// 有设备连上来：通知（同一台设备断线重连不再响）
-    private func notify(_ v: HostLive.Viewer) {
+    private func notify(_ v: HostLive.Viewer, token: String) {
         let c = UNMutableNotificationContent()
         let name = v.name.isEmpty ? L.t("unknown_device") : v.name
         c.title = v.justPaired ? L.t("share_ext_paired_title", name) : L.t("share_ext_title", name)
         c.body = L.t("share_ext_text", v.ip, v.safety)
         c.sound = .default
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "viewer-\(v.key)", content: c, trigger: nil))
-    }
-
-    /// App 发来的命令
-    private func command() {
-        guard let c = SharedStore.read(SharedStore.hostCommandFile, as: HostCommand.self), c.id != lastCommand, host != 0 else { return }
-        lastCommand = c.id
-        switch c.op {
-        case "stop":
-            fail(L.t("share_stopped_by_user"))
-        case "kickAll", "newCode", "newPairingCode", "forgetPaired":
-            if c.op == "newCode" { announced.removeAll() }
-            if let err = Native.hostCall(host, Json.string(["op": c.op])) { Log.warn("host \(c.op): \(err)") }
-        default: break
-        }
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "viewer-\(token)-\(v.key)", content: c, trigger: nil))
     }
 }
 
@@ -229,6 +212,13 @@ final class ScreenEncoder {
     private var rotatedSize: (Int, Int) = (0, 0)
     private var encodeSize: (w: Int, h: Int) = (0, 0)
     private var codec: Codec = .h264
+    private var riv = false
+    private var exact = false
+    private var coreAnnounced = false
+    private var forceVideo = false
+    // ReplayKit extensions have a small memory budget. Don't allocate a
+    // second native-sized RGB predictor alongside the VT pools at 4K.
+    private static let corePixels = 1_048_576
     private var fps = 30
     private var maxShort = 1080
     private var kbps = 4000
@@ -246,7 +236,7 @@ final class ScreenEncoder {
     var paused = false
 
     static let codecs: [Codec] = {
-        var c: [Codec] = [.h264]
+        var c: [Codec] = [.riv, .h264]
         if VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) { c.append(.h265) }
         return c
     }()
@@ -290,11 +280,14 @@ final class ScreenEncoder {
 
     private func applyTick() {
         guard let t = Native.hostTick(host), let j = Json.parse(t) else { return }
-        let nc = Codec.fromWire(j.str("codec")) ?? .h264
+        let requested = Codec.fromWire(j.str("codec")) ?? .h264
+        let hybrid = requested == .riv
+        let nc = hybrid ? (Codec.fromWire(j.str("rivVideo")) ?? .riv) : requested
         let nf = max(1, j.int("fps") ?? 30)
         let nm = j.int("maxShort") ?? 1080
         let nk = max(200, j.int("kbps") ?? 4000)
-        if nc != codec || nf != fps || nm != maxShort {
+        if nc != codec || hybrid != riv || nf != fps || nm != maxShort {
+            riv = hybrid
             codec = Self.codecs.contains(nc) ? nc : .h264
             fps = nf
             maxShort = nm
@@ -314,6 +307,9 @@ final class ScreenEncoder {
         Log.debug("encoder invalidated")
         if let s = session { VTCompressionSessionInvalidate(s) }
         session = nil
+        exact = false
+        coreAnnounced = false
+        forceVideo = false
         forceKey = true
     }
 
@@ -324,19 +320,26 @@ final class ScreenEncoder {
         if now - lastFrameAt < 1 / Double(fps) - 0.004 { return }
         guard Native.hostWaitWindow(host, 0) else { return }
         guard let prepared = prepare(image, orientation) else { return }
+        let sparse = now - lastFrameAt > 0.06
         lastFrameAt = now
+        lastPts = pts.isNumeric ? pts : CMClockGetTime(CMClockGetHostTimeClock())
         last = prepared
         refinements = 0
-        encode(prepared, pts: pts)
+        encode(prepared, pts: lastPts, trial: sparse && exact)
     }
 
     /// 画面停下来 200 ms 后把最后一帧再编几次：编码器只补残差，几帧之内文字就清楚了
     private func refineStill() {
-        guard active, !paused, let last, refinements < 6, CACurrentMediaTime() - lastFrameAt > 0.2 else { return }
+        let elapsed = CACurrentMediaTime() - lastFrameAt
+        guard active, !paused, let last, elapsed > 0.2 else { return }
         applyTick()
+        guard forceKey || (refinements < (riv ? 1 : 6) && !exact) else { return }
         guard Native.hostWaitWindow(host, 0) else { return }
         refinements += 1
-        encode(last, pts: CMClockGetTime(CMClockGetHostTimeClock()))
+        // Stay on the ReplayKit timeline even when it has a different epoch
+        // from the host clock. Late video callbacks predate this refinement.
+        let pts = CMTimeAdd(lastPts, CMTime(seconds: elapsed, preferredTimescale: 1_000_000))
+        encode(last, pts: pts, trial: riv && !forceKey)
     }
 
     /// 转正（横屏时）、缩到短边上限
@@ -376,7 +379,13 @@ final class ScreenEncoder {
             invalidate()
         }
         let short = min(w, h)
-        let scale = maxShort > 0 && maxShort < short ? Double(maxShort) / Double(short) : 1
+        var scale = maxShort > 0 && maxShort < short ? Double(maxShort) / Double(short) : 1
+        if riv {
+            scale = min(scale, 4096 / Double(w), 2304 / Double(h))
+            if codec == .riv {
+                scale = min(scale, sqrt(Double(Self.corePixels) / Double(w * h)))
+            }
+        }
         let tw = max(16, Int((Double(w) * scale / 2).rounded()) * 2), th = max(16, Int((Double(h) * scale / 2).rounded()) * 2)
         if (tw, th) != (encodeSize.w, encodeSize.h) {
             encodeSize = (tw, th)
@@ -426,7 +435,7 @@ final class ScreenEncoder {
         // H.264 用低延迟码率控制（硬件编码器才有）；没有的话用普通的
         var (made, st) = create(codec, lowLatency: codec == .h264)
         if made == nil, codec == .h264 { (made, st) = create(.h264, lowLatency: false) }
-        if made == nil, codec != .h264 {
+        if made == nil, codec != .h264, !riv {
             Log.warn("can't create the \(codec.label) encoder (\(st)), falling back to H.264")
             codec = .h264
             (made, st) = create(.h264, lowLatency: true)
@@ -434,6 +443,7 @@ final class ScreenEncoder {
         }
         guard let s = made else {
             Log.warn("can't create the \(codec.label) encoder: \(st)")
+            if riv { codec = .riv }
             lastCreateFailure = CACurrentMediaTime()
             return nil
         }
@@ -450,7 +460,8 @@ final class ScreenEncoder {
         setBitrate(s)
         VTCompressionSessionPrepareToEncodeFrames(s)
         Native.hostCall(host, Json.string(["op": "encoder", "info": [
-            "codec": codec.wire, "name": "VideoToolbox", "hardware": true, "width": w, "height": h,
+            "codec": riv ? Codec.riv.wire : codec.wire,
+            "name": riv ? "RIV / VideoToolbox \(codec.short)" : "VideoToolbox", "hardware": true, "width": w, "height": h,
         ]]))
         return s
     }
@@ -462,13 +473,41 @@ final class ScreenEncoder {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
     }
 
-    private func encode(_ buf: CVPixelBuffer, pts: CMTime) {
-        if session == nil { session = makeSession() }
+    private func core(_ buf: CVPixelBuffer, _ pts: CMTime) -> Bool {
+        let (w, h) = encodeSize
+        guard CVPixelBufferGetWidth(buf) == w, CVPixelBufferGetHeight(buf) == h,
+              CVPixelBufferGetPixelFormatType(buf) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+              CVPixelBufferLockBaseAddress(buf, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
+        if codec == .riv && !coreAnnounced {
+            Native.hostCall(host, Json.string(["op": "encoder", "info": [
+                "codec": "riv", "name": "RIV / Lossless", "hardware": false, "width": w, "height": h,
+            ]]))
+            coreAnnounced = true
+        }
+        return ah_host_riv_screen(host,
+            CVPixelBufferGetBaseAddressOfPlane(buf, 0)?.assumingMemoryBound(to: UInt8.self), Int32(CVPixelBufferGetBytesPerRowOfPlane(buf, 0)),
+            CVPixelBufferGetBaseAddressOfPlane(buf, 1)?.assumingMemoryBound(to: UInt8.self), Int32(CVPixelBufferGetBytesPerRowOfPlane(buf, 1)),
+            Int32(w), Int32(h), Int64(pts.seconds * 1_000_000), forceKey, codec == .riv)
+    }
+
+    private func encode(_ buf: CVPixelBuffer, pts: CMTime, trial: Bool) {
+        if session == nil && codec != .riv { session = makeSession() }
+        if riv && (codec == .riv || (trial && encodeSize.w * encodeSize.h <= Self.corePixels)) {
+            if core(buf, pts) {
+                exact = true
+                forceKey = false
+                forceVideo = true
+                return
+            }
+        }
+        exact = false
         guard let s = session else { return }
         var props: [CFString: Any] = [:]
-        if forceKey {
+        if forceKey || forceVideo {
             props[kVTEncodeFrameOptionKey_ForceKeyFrame] = true
             forceKey = false
+            forceVideo = false
         }
         let codec = self.codec
         let host = self.host

@@ -147,8 +147,9 @@ pub enum Request {
     /// （直连断了，断在上面的帧接收端等不到了），每一路都要编
     Keyframe(Option<(u8, u32)>),
     /// 看哪几个显示器：第 `i` 项是第 `i` 路画面（见 `airhand_proto::session` 的"多屏"）。显示器的序号、有几项都没检查过
-    /// （[`resolve_view`]）。只看一个显示器（`ControllerMsg::SelectDisplay`）也是它
+    /// （[`resolve_view`]）。
     View(Vec<StreamView>),
+    ViewReady(Vec<airhand_proto::session::DisplayStream>),
     /// 应用会话：选择窗口，或返回窗口列表。
     Application(Option<u32>),
     /// 只允许应用会话调整已选窗口的可见尺寸。
@@ -181,8 +182,6 @@ pub enum Request {
     },
     /// 打开 / 关闭防窥模式（见 `airhand_proto::session` 的"防窥模式"）。不支持的平台什么也不做
     Privacy(bool),
-    /// 打开 / 关闭本会话的无线扩展屏
-    Extend(bool),
     /// 切换独立扩展屏方向（true 横屏，false 竖屏）
     OrientExtension(bool),
     PositionExtension(airhand_proto::handshake::ExtensionPosition),
@@ -197,7 +196,11 @@ impl Request {
     fn allowed_for_viewer(&self) -> bool {
         matches!(
             self,
-            Self::Settings(_) | Self::Keyframe(_) | Self::View(_) | Self::Audio(_)
+            Self::Settings(_)
+                | Self::Keyframe(_)
+                | Self::View(_)
+                | Self::ViewReady(_)
+                | Self::Audio(_)
         )
     }
 }
@@ -261,6 +264,12 @@ pub trait Platform: Send {
     /// 画面确认交给谁。会话一开始取一次；确认在读任务里就交给它，不经过 [`Platform::request`]
     fn acks(&self) -> Arc<dyn Acks>;
 
+    /// 把本机的单调时刻换成视频 `capture_us` 的时钟，供读任务在回 Pong 时取样。
+    /// 只有确实共用采集时钟的平台才提供；默认不向控制端估算采集时间。
+    fn capture_clock(&self) -> Option<fn(std::time::Instant) -> u64> {
+        None
+    }
+
     /// 控制端麦克风的声音交给谁。允许控制时，和画面确认一样在读任务里就交给它。
     /// 默认没有（收到的丢掉）：这个平台不接麦克风
     fn mic(&self) -> Option<Arc<dyn MicSink>> {
@@ -295,6 +304,11 @@ pub trait Platform: Send {
         None
     }
 
+    /// 终端所属的中转。多个中转共用一个 [`TermHost`] 时必须提供各自的本机标识。
+    fn terminal_relay(&self) -> &str {
+        ""
+    }
+
     /// 会话正常结束：停掉还拿着发送端的东西（编码线程、声音订阅），写任务才能把排着的（例如 Bye）发完
     fn stop(self) -> impl Future<Output = ()> + Send
     where
@@ -322,6 +336,13 @@ impl<A: Platform, B: Platform> Platform for Either<A, B> {
         match self {
             Either::Left(a) => a.acks(),
             Either::Right(b) => b.acks(),
+        }
+    }
+
+    fn capture_clock(&self) -> Option<fn(std::time::Instant) -> u64> {
+        match self {
+            Either::Left(a) => a.capture_clock(),
+            Either::Right(b) => b.capture_clock(),
         }
     }
 
@@ -372,6 +393,13 @@ impl<A: Platform, B: Platform> Platform for Either<A, B> {
         match self {
             Either::Left(a) => a.terminals(),
             Either::Right(b) => b.terminals(),
+        }
+    }
+
+    fn terminal_relay(&self) -> &str {
+        match self {
+            Either::Left(a) => a.terminal_relay(),
+            Either::Right(b) => b.terminal_relay(),
         }
     }
 
@@ -461,7 +489,14 @@ where
     let mut terms = (admitted.mode == SessionMode::Terminal)
         .then(|| platform.terminals())
         .flatten()
-        .map(|host| host.session(admitted.key, session_id, out.clone()));
+        .map(|host| {
+            host.session_on(
+                platform.terminal_relay(),
+                admitted.key,
+                session_id,
+                out.clone(),
+            )
+        });
     let result = drive(
         session_id,
         &admitted,
@@ -507,6 +542,9 @@ async fn drive<P: Platform>(
     let desktop = matches!(admitted.mode, SessionMode::Desktop | SessionMode::ViewOnly);
     let mut view_only = admitted.mode == SessionMode::ViewOnly;
     incoming.set_acks(platform.acks());
+    if let Some(clock) = platform.capture_clock() {
+        incoming.set_capture_clock(clock);
+    }
     if !view_only {
         incoming.set_mic(platform.mic());
     }
@@ -629,7 +667,7 @@ mod tests {
     use crate::tasks::OwnedTask;
     use airhand_proto::framing;
     use airhand_proto::session::{
-        Codec, ControllerDatagram, ControllerMsg, MAX_CLIPBOARD_TEXT, MouseButton,
+        Codec, ControllerDatagram, ControllerMsg, HostDatagram, MAX_CLIPBOARD_TEXT, MouseButton,
     };
     use std::sync::{Arc, Mutex};
     use tokio::sync::oneshot;
@@ -673,6 +711,9 @@ mod tests {
         fn acks(&self) -> Arc<dyn Acks> {
             Arc::new(self.log.clone())
         }
+        fn capture_clock(&self) -> Option<fn(std::time::Instant) -> u64> {
+            Some(|_| 60_123_456)
+        }
         fn confirmed(&mut self) {
             self.log.push(Call::Confirmed);
         }
@@ -704,7 +745,7 @@ mod tests {
         /// 读任务自己处理的事（Ping、确认）在这里处理，和真的读任务一样
         express: Express,
         /// 回了哪些 Pong
-        pongs: Arc<Mutex<Vec<u64>>>,
+        pongs: Arc<Mutex<Vec<HostDatagram>>>,
         /// 控制端的确认（`None`：已经确认了）
         confirm: Option<oneshot::Sender<()>>,
         events: mpsc::Sender<u32>,
@@ -726,7 +767,6 @@ mod tests {
             view: Vec::new(),
             privacy: false,
             mode: Default::default(),
-            extension_position: None,
         }
     }
 
@@ -887,10 +927,12 @@ mod tests {
         let (kick, _) = watch::channel(ByeReason::Kicked);
         let incoming = |session_id| Incoming {
             conn: host.clone(),
-            router: router.clone(),
+            origin: crate::host::Origin::Relay {
+                router: router.clone(),
+                code: 123456,
+            },
             session_id,
             init: init.clone(),
-            code: 123456,
             peer: airhand_proto::signal::Peer {
                 name: "phone".into(),
                 ip: "127.0.0.1".parse().unwrap(),
@@ -963,7 +1005,6 @@ mod tests {
             ControllerMsg::Clipboard { text: "hi".into() },
             ControllerMsg::Privacy { on: true },
             ControllerMsg::HostMute { on: true },
-            ControllerMsg::Extend { on: true },
             ControllerMsg::OrientExtension { landscape: false },
             ControllerMsg::PositionExtension(airhand_proto::handshake::ExtensionPosition::Left),
             ControllerMsg::VirtualDisplay(Default::default()),
@@ -982,7 +1023,10 @@ mod tests {
                 id: Some(7),
                 size: Some([800, 600]),
             },
-            ControllerMsg::SelectDisplay { index: 1 },
+            ControllerMsg::View {
+                streams: vec![StreamView::display(1)],
+            },
+            ControllerMsg::ViewReady(vec![airhand_proto::session::DisplayStream::initial(1)]),
             ControllerMsg::Settings(fast()),
             ControllerMsg::Audio { enabled: false },
             ControllerMsg::RequestKeyframe {
@@ -1004,6 +1048,9 @@ mod tests {
                 }),
                 Call::Confirmed,
                 Call::Request(Request::View(vec![StreamView::display(1)])),
+                Call::Request(Request::ViewReady(vec![
+                    airhand_proto::session::DisplayStream::initial(1)
+                ])),
                 Call::Request(Request::Settings(fast().sanitized())),
                 Call::Request(Request::Audio(false)),
                 Call::Request(Request::Keyframe(Some((0, 3)))),
@@ -1137,7 +1184,13 @@ mod tests {
                 locked: false
             }]
         ));
-        assert_eq!(*h.pongs.lock().unwrap(), [5]);
+        assert_eq!(
+            *h.pongs.lock().unwrap(),
+            [HostDatagram::Pong {
+                t: 5,
+                capture_us: Some(60_123_456),
+            }]
+        );
         let mut log = h.log.take();
         // 确认、平台自己的事、读任务直接交给平台的画面确认，和控制端的其它消息谁先谁后不一定
         for c in [Call::Confirmed, Call::Event(9), Call::Ack(3, 9)] {

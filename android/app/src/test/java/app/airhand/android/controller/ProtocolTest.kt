@@ -122,14 +122,34 @@ class ProtocolTest {
     }
 
     @Test
+    fun displayOwnershipAndConfirmedExtensionFollowRustEvents() {
+        val events = fixture.getJSONArray("displayEvents")
+        assertEquals(Commands.DisplayStream(1, 0), Commands.shown(events.getJSONObject(0)))
+        assertEquals(Commands.DisplayStream(1, 0xffff_ffffL), Commands.shown(events.getJSONObject(1)))
+        assertNull(Commands.shown(events.getJSONObject(2)))
+        var size = ExtensionResolution(1920, 1080, follow = true)
+        val states = fixture.getJSONArray("extensionEvents")
+        for (i in 0 until states.length()) {
+            val e = states.getJSONObject(i)
+            size = size.confirmed(ExtensionState.fromWire(e.getString("state")), e.getBoolean("landscape"),
+                ExtensionPosition.fromWire(e.getString("position")))
+            val expected = if (i == 0) ExtensionResolution(1920, 1080, true)
+                else ExtensionResolution(1080, 1920, true, ExtensionPosition.ABOVE)
+            assertEquals(expected, size)
+        }
+    }
+
+    @Test
     fun commandsMatchRust() {
-        val want = (0 until fixture.getJSONArray("commands").length()).map { fixture.getJSONArray("commands").getJSONObject(it) }
-            .associateBy { it.getString("cmd") }
+        val commands = (0 until fixture.getJSONArray("commands").length()).map { fixture.getJSONArray("commands").getJSONObject(it) }
+        val want = commands.associateBy { it.getString("cmd") }
         val events = JSONArray().put(Input.delta(1, 2)).put(Input.releaseAll())
         assertSame(want["input"], Commands.input(3, events))
         assertSame(want["settings"], Commands.settings(3, Quality(60, 8000, 1080, true, Codec.H265)))
         assertSame(want["keyframe"], Commands.keyframe(3))
-        assertSame(want["display"], Commands.display(3, 1))
+        assertSame(commands.single { it.optJSONArray("streams")?.length() == 1 }, Commands.view(3, 1))
+        val shown = Commands.shown(fixture.getJSONArray("displayEvents").getJSONObject(1))!!
+        assertSame(want["viewReady"], Commands.viewReady(3, shown))
         assertSame(want["audio"], Commands.audio(3, true))
         assertSame(want["mic"], Commands.mic(3, true))
         assertFalse(Commands.mic(3, false).getBoolean("enabled"))
@@ -137,7 +157,6 @@ class ProtocolTest {
         assertSame(want["viewOnly"], Commands.viewOnly(3, true))
         assertSame(want["clipboard"], Commands.clipboard(3, "hi"))
         assertSame(want["privacy"], Commands.privacy(3, true))
-        assertSame(want["extend"], Commands.extend(3, true))
         assertSame(want["orientExtension"], Commands.orientExtension(3, false))
         assertSame(want["positionExtension"], Commands.positionExtension(3, ExtensionPosition.ABOVE))
         assertSame(want["virtualDisplay"], Commands.virtualDisplay(3, ExtensionResolution(1600, 2560, true), 150))
@@ -156,11 +175,11 @@ class ProtocolTest {
         assertEquals(1L shl 42, local.getLong("screen"))
         assertEquals(1L shl 39, local.getJSONObject("resume").getLong("offset"))
         // Android 不用的：画面确认走 Native.ctlAck，剪贴板由自己同步，
-        // 只看对方的一个显示器（同时看几个是 view），手机的剪贴板换成文字时不用撤回分享的文件（分享不是复制）
+        // 手机的剪贴板换成文字时不用撤回分享的文件（分享不是复制）
         assertEquals(
-            setOf("ack", "annotate", "application", "camera", "clipboardSync", "clipboardCleared", "view"),
+            setOf("ack", "annotate", "application", "camera", "clipboardSync", "clipboardCleared"),
             want.keys - setOf(
-                "input", "settings", "keyframe", "display", "audio", "mic", "hostMute", "viewOnly", "clipboard", "privacy", "extend", "orientExtension", "positionExtension", "virtualDisplay", "disconnect",
+                "input", "settings", "keyframe", "view", "viewReady", "audio", "mic", "hostMute", "viewOnly", "clipboard", "privacy", "orientExtension", "positionExtension", "virtualDisplay", "disconnect",
                 "terminalOpen", "terminalInput", "terminalResize", "terminalAck", "terminalClose",
             ),
         )
@@ -175,7 +194,7 @@ class ProtocolTest {
         assertTrue(DeviceAction.forHost(OsKind.IOS).isEmpty())
         assertTrue(DeviceAction.forHost(OsKind.UNKNOWN).isEmpty())
 
-        val device = SavedDevice("123456", hostKey = "ab".repeat(32), resume = "01".repeat(16))
+        val device = SavedDevice("123456", "relay:4433", hostKey = "ab".repeat(32), resume = "01".repeat(16))
         val cmd = Commands.deviceAction(device, DeviceAction.RESTART)
         assertEquals("deviceAction", cmd.getString("cmd"))
         assertEquals("restart", cmd.getString("action"))
@@ -199,21 +218,79 @@ class ProtocolTest {
         }
     }
 
-    /** 终端会话：连接选项里带着 terminal（ConnectOptions::terminal），不带时是普通的远程画面 */
     @Test
-    fun terminalConnectOption() {
+    fun connectUsesExplicitRecoveryPlans() {
         val q = Quality(30, 4000, 1080, true, Codec.H264)
-        assertTrue(Commands.connect("123456", null, q, terminal = true).getBoolean("terminal"))
-        assertEquals("relayOnly", Commands.connect("123456", null, q, terminal = true, route = RoutePolicy.RELAY_ONLY).getString("route"))
-        assertEquals("preferDirect", Commands.connect("123456", null, q, route = RoutePolicy.PREFER_DIRECT).getString("route"))
+        val cmd = Commands.connect("123456", null, q, SessionMode.Desktop, automatic = true, failures = 2)
+        assertTrue(cmd.getBoolean("automatic"))
+        assertEquals(2, cmd.getInt("failures"))
+        val error = JSONObject("""{"kind":"hostUnresponsive","recovery":{"action":"after","delayMs":4000,"failures":4294967295}}""")
+        assertEquals(Commands.Recovery.After(4000, 0xffff_ffffL), Commands.recovery(error))
+        val plan = error.getJSONObject("recovery")
+        for (bad in listOf(-1, 0x1_0000_0000L, "1", 1.5, true, JSONObject.NULL)) {
+            plan.put("failures", bad)
+            assertEquals(Commands.Recovery.Stop, Commands.recovery(error))
+        }
+        plan.remove("failures")
+        assertEquals(Commands.Recovery.Stop, Commands.recovery(error))
+        plan.put("delayMs", 0).put("failures", 1)
+        assertEquals(Commands.Recovery.Stop, Commands.recovery(error))
+        assertEquals(Commands.Recovery.Stop, Commands.recovery(null))
+        val event = JSONObject("""{"type":"closed","reason":{"kind":"hostEnded"},"recovery":{"action":"after","delayMs":1000,"failures":0}}""")
+        val end = SessionFailure.closed(event)
+        assertEquals("hostEnded", end.reason.kind)
+        assertEquals(Commands.Recovery.After(1000, 0), end.recovery)
+        event.put("retry", true).put("recovery", JSONObject().put("action", "stop"))
+        assertEquals(Commands.Recovery.Stop, SessionFailure.closed(event).recovery)
+        event.remove("recovery")
+        assertEquals(Commands.Recovery.Stop, SessionFailure.closed(event).recovery)
+    }
+
+    @Test
+    fun connectHasOneExplicitMode() {
+        val q = Quality(30, 4000, 1080, true, Codec.H264)
+        for ((mode, kind) in listOf(
+            SessionMode.Desktop to "desktop", SessionMode.Tv to "desktop", SessionMode.ViewOnly to "viewOnly",
+            SessionMode.Terminal to "terminal", SessionMode.Application to "application",
+        )) {
+            val cmd = Commands.connect("123456", null, q, mode)
+            assertSame(JSONObject().put("kind", kind), cmd.getJSONObject("mode"))
+            for (key in listOf("viewOnly", "terminal", "extension", "extensionPosition", "route")) assertFalse(cmd.has(key))
+        }
+        assertEquals("relayOnly", Commands.connect("123456", null, q, SessionMode.Terminal, route = RoutePolicy.RELAY_ONLY).getString("route"))
+        assertEquals("preferDirect", Commands.connect("123456", null, q, SessionMode.Desktop, route = RoutePolicy.PREFER_DIRECT).getString("route"))
         val diagnostic = RouteStats.parse(JSONObject("""{"state":"relayFaster","directMs":14.5,"relayMs":6,"family":6}"""))
         assertEquals(RouteStats("relayFaster", 14.5, 6.0, 6), diagnostic)
         assertNull(RouteStats.parse(JSONObject()).directMs)
-        assertFalse(Commands.connect("123456", null, q).has("terminal"))
-        val viewer = Commands.connect("123456", null, q, viewOnly = true)
-        assertTrue(viewer.getBoolean("viewOnly"))
-        assertFalse(viewer.has("terminal"))
-        assertFalse(Commands.connect("123456", null, q).has("viewOnly"))
+    }
+
+    @Test
+    fun missingTerminalListTimesOutAndLateListsCannotOpenShells() {
+        val initial = TerminalSession.InitialTerminals()
+        assertNull(initial.accept(JSONObject()))
+        assertNull(initial.accept(JSONObject("""{"terminals":null}""")))
+        assertNull(initial.accept(JSONObject("""{"terminals":[{}]}""")))
+        assertNull(initial.accept(JSONObject("""{"terminals":[{"token":""}]}""")))
+        assertTrue(initial.waiting)
+        assertEquals(TerminalSession.TermError("listTimeout", null), initial.timeout())
+        assertFalse(initial.waiting)
+        assertNull(initial.accept(JSONObject("""{"terminals":[]}""")))
+        assertNull(initial.accept(JSONObject("""{"terminals":[{"token":"a"},{"token":"b"}]}""")))
+    }
+
+    @Test
+    fun onlyAnExplicitEmptyListOpensOneNewShell() {
+        val empty = TerminalSession.InitialTerminals()
+        val event = JSONObject("""{"terminals":[], "extra":true}""")
+        assertEquals(listOf<String?>(null), empty.accept(event))
+        assertNull(empty.accept(event))
+        assertNull(empty.timeout())
+        val saved = TerminalSession.InitialTerminals()
+        val list = JSONArray()
+        repeat(TerminalSession.MAX_TABS + 1) { list.put(JSONObject().put("token", "t$it").put("extra", it)) }
+        assertEquals(List(TerminalSession.MAX_TABS) { "t$it" }, saved.accept(JSONObject().put("terminals", list)))
+        assertNull(saved.timeout())
+        assertNull(saved.accept(event))
     }
 
     /** 终端的输入切成几条发时不拆开代理对（和桌面的 term-text.ts 一样） */
@@ -244,15 +321,14 @@ class ProtocolTest {
         assertTrue(size.valid)
         assertFalse(ExtensionResolution(0, 1080).valid)
         assertFalse(ExtensionResolution(8000, 8000).valid)
-        assertFalse(Commands.connect("123456", null, q).has("extension"))
-        assertFalse(Commands.connect("123456", null, q).has("extensionPosition"))
-        assertEquals("right", Commands.connect("123456", null, q, extension = size).getString("extensionPosition"))
-        val rotated = size.copy(position = ExtensionPosition.LEFT).oriented(true)
-        assertEquals("left", Commands.connect("123456", null, q, extension = rotated).getString("extensionPosition"))
+        assertTrue(runCatching { SessionMode.Extension(ExtensionResolution(0, 1080)) }.isFailure)
+        val cmd = Commands.connect("123456", null, q, SessionMode.Extension(size))
+        assertFalse(cmd.has("extension") || cmd.has("extensionPosition"))
+        assertSame(JSONObject("""{"kind":"extension","size":{"width":1080,"height":2400},"position":"right"}"""), cmd.getJSONObject("mode"))
+        val rotated = size.copy(position = ExtensionPosition.LEFT, follow = true).oriented(true)
+        val ext = Commands.connect("123456", null, q, SessionMode.Extension(rotated)).getJSONObject("mode")
+        assertSame(JSONObject("""{"kind":"extension","size":{"width":2400,"height":1080},"position":"left"}"""), ext)
         assertNull(ExtensionPosition.fromWire("diagonal"))
-        val ext = Commands.connect("123456", null, q, extension = size).getJSONObject("extension")
-        assertEquals(1080, ext.getInt("width"))
-        assertEquals(2400, ext.getInt("height"))
     }
 
     @Test
@@ -352,9 +428,8 @@ class ProtocolTest {
     fun connectOptionsMatchRust() {
         val want = fixture.getJSONObject("connectOptions")
         val resume = Resume.fromJson(want.getJSONArray("resume"))
-        val have = Commands.options(resume, Quality(60, 8000, 1080, true, Codec.H265), "ab".repeat(32), "482913", audio = true, privacy = true)
-        assertSame(want, have)
-        val cmd = Commands.connect("123 456", resume, Quality(60, 8000, 1080, true, Codec.H265), "ab".repeat(32), "482913", audio = true, privacy = true)
+        val cmd = Commands.connect("123 456", resume, Quality(60, 8000, 1080, true, Codec.H265), SessionMode.Desktop,
+            "ab".repeat(32), "482913", audio = true, privacy = true)
         assertEquals("connect", cmd.getString("cmd"))
         assertEquals("123 456", cmd.getString("code"))
         assertSame(want, JSONObject(cmd.toString()).apply { remove("cmd"); remove("code") })

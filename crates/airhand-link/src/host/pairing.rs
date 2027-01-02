@@ -51,7 +51,7 @@ pub struct PairingState {
 /// 配对状态保存在哪里、显示在哪里（各平台实现）
 pub trait PairingStore: Send + Sync + 'static {
     /// 配对状态变了：保存下来，刷新界面。在配对状态的锁里调用，保存的顺序和变化的顺序一致；
-    /// 不要在这里回头调用 [`Pairing`]。保存不了只能记日志：这次运行里照样有效
+    /// 不要在这里回头调用 [`Pairing`]。保存失败也不能撤销本次运行里的授权变更。
     fn changed(&self, state: &PairingState);
 }
 
@@ -138,6 +138,13 @@ impl Pairing {
     /// 现在的配对状态
     pub fn state(&self) -> PairingState {
         self.lock().saved.clone()
+    }
+
+    /// Serialize a retry with live edits. Never write a queued copy of an
+    /// earlier list after an intervening revocation.
+    pub fn persist(&self) {
+        let state = self.lock();
+        self.store.changed(&state.saved);
     }
 
     /// 本机用户换一个配对码：暂停的配对也随之恢复，之前开始的配对作废。配对过的控制端不受影响

@@ -1,0 +1,6 @@
+build-essential cmake pkg-config nasm perl
+libssl-dev libgtk-3-dev libglib2.0-dev libdbus-1-dev libfontconfig-dev libfreetype-dev libvulkan-dev
+libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev
+libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
+libasound2-dev libpulse-dev libpipewire-0.3-dev libsdl2-dev
+libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev

@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Devices
@@ -15,6 +16,7 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -35,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import app.airhand.android.AirhandApp
 import app.airhand.android.R
 import app.airhand.android.controller.RemoteSession
@@ -96,6 +99,17 @@ class MainActivity : AirhandActivity() {
         const val TAB_CONNECT = 0
         const val TAB_SHARE = 1
         const val TAB_SETTINGS = 2
+    }
+}
+
+@Composable
+internal fun StorageWarning() {
+    val app = AirhandApp.instance
+    val settings by app.settings.unsaved.collectAsState()
+    val devices by app.devices.unsaved.collectAsState()
+    if (settings || devices) {
+        Text(stringResource(R.string.storage_unsaved), modifier = Modifier.padding(12.dp),
+            color = MaterialTheme.colorScheme.error)
     }
 }
 
@@ -165,7 +179,12 @@ private fun PhoneHome(tab: Int, onTab: (Int) -> Unit) {
     }
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbar) },
+        snackbarHost = {
+            Column {
+                StorageWarning()
+                SnackbarHost(snackbar)
+            }
+        },
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(
@@ -195,13 +214,14 @@ private fun PhoneHome(tab: Int, onTab: (Int) -> Unit) {
         },
     ) { padding ->
         val m = Modifier.padding(padding)
+        val openServers = {
+            category = SettingsCategory.NETWORK_DEVICE
+            onTab(MainActivity.TAB_SETTINGS)
+        }
         when (tab) {
-            MainActivity.TAB_SHARE -> ShareTab(m, snackbar)
+            MainActivity.TAB_SHARE -> ShareTab(m, snackbar, openServers)
             MainActivity.TAB_SETTINGS -> SettingsTab(m, snackbar, category) { category = it }
-            else -> ConnectTab(m, snackbar, onOpenSettings = {
-                category = SettingsCategory.NETWORK_DEVICE
-                onTab(MainActivity.TAB_SETTINGS)
-            })
+            else -> ConnectTab(m, snackbar, openServers)
         }
     }
 }

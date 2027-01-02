@@ -137,6 +137,9 @@ class SessionActivity : AirhandActivity(), RemoteView.Host {
         view = RemoteView(this, this).apply {
             interactive = !tv && !s.viewOnly
         }
+        lifecycleScope.launch {
+            s.rivBufferSize.collect(view::setRivBufferSize)
+        }
         // 横竖屏：默认跟随手机重力感应自动旋转，也可在设置里关闭改为跟随对方画面方向，或菜单里手动切换；电视保持横屏
         if (AirhandApp.isTv(this)) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -189,7 +192,7 @@ class SessionActivity : AirhandActivity(), RemoteView.Host {
     /**
      * 手柄：会话连着、对方说了它能不能接、开关打开、界面在前台时拦下手柄的输入：对方能接就发给它，
      * 接不了就在按下按钮时说一声为什么（每次对方的说法变了只说一次）。游戏让它震动时这里跟着震。
-     * 游戏按键里画面上的手柄也交给它（[onScreenPad]）：开关关着、对方没说它能不能接（旧版本）时按下也说一声
+     * 游戏按键里画面上的手柄也交给它（[onScreenPad]）：开关关着、对方还没报告状态时按下也说一声
      */
     private fun startGamepads(s: RemoteSession): Gamepads {
         val pads = Gamepads(this) { events, now -> s.gamepad(events, now) }
@@ -210,7 +213,7 @@ class SessionActivity : AirhandActivity(), RemoteView.Host {
             val text = when {
                 s.phase.value != RemoteSession.Phase.Live -> null
                 !s.gamepadEnabled.value -> R.string.gamepad_screen_off
-                s.gamepadState.value == null -> R.string.gamepad_screen_unknown
+                s.gamepadState.value == null -> R.string.gamepad_unsupported
                 else -> null
             }
             if (!screenTold && text != null) {
@@ -350,12 +353,12 @@ class SessionActivity : AirhandActivity(), RemoteView.Host {
         return super.dispatchGenericMotionEvent(ev)
     }
 
-    override fun onSurface(surface: Surface?) {
-        session?.setSurface(surface)
+    override fun onSurface(surface: Surface?, width: Int, height: Int) {
+        session?.setSurface(surface, width, height)
     }
 
-    override fun onZoom(zoomed: Boolean, shownW: Float, shownH: Float) {
-        session?.setZoom(zoomed, shownW, shownH)
+    override fun onViewport(width: Int, height: Int, zoom: Float, fit: Boolean) {
+        session?.setViewport(width, height, zoom, fit)
     }
 
     override fun onInput(events: List<Any>, now: Boolean) {

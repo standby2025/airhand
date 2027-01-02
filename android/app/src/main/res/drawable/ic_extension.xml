@@ -1,4 +1,4 @@
-<!-- Matches IconExtension in client/src/components/Icons.tsx. -->
+<!-- Matches IconExtension in web/ui/src/components/Icons.tsx. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp" android:height="24dp"
     android:viewportWidth="24" android:viewportHeight="24">

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Airhand
+Comment=Remote desktop host and controller
+Comment[zh_CN]=远程桌面被控端和控制端
+Exec=/usr/bin/airhand
+Icon=airhand
+StartupWMClass=app.airhand.desktop
+Terminal=false
+Categories=Network;RemoteAccess;

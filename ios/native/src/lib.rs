@@ -22,7 +22,66 @@ use airhand_mobile::host::{Host, HostConfig};
 use airhand_mobile::{files, terminal};
 use airhand_proto::session::Codec;
 
+use airhand_mobile::riv::Decoder as AhRiv;
 pub use airhand_mobile::{hex, unhex};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ah_riv_new() -> *mut AhRiv {
+    Box::into_raw(Box::default())
+}
+
+/// # Safety
+/// `decoder` is null or the unique live result of ah_riv_new, used on its serial queue.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ah_riv_free(decoder: *mut AhRiv) {
+    if !decoder.is_null() {
+        drop(unsafe { Box::from_raw(decoder) });
+    }
+}
+
+/// # Safety
+/// `decoder` is exclusive. `packet` is readable for `len` bytes; `update`
+/// holds 12 i32s and `pixels` receives a borrow until the next decode/free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ah_riv_decode(
+    decoder: *mut AhRiv,
+    packet: *const u8,
+    len: usize,
+    key: bool,
+    w: i32,
+    h: i32,
+    mask: u8,
+    update: *mut i32,
+    pixels: *mut *const u8,
+) -> bool {
+    guard(false, || {
+        let Some(d) = (unsafe { decoder.as_mut() }) else {
+            return false;
+        };
+        if packet.is_null()
+            || pixels.is_null()
+            || update.is_null()
+            || len > airhand_proto::media::MAX_VIDEO_PACKET
+        {
+            return false;
+        }
+        let Ok(fields) = d.decode(key, w as usize, h as usize, mask, unsafe {
+            bytes(packet, len)
+        }) else {
+            return false;
+        };
+        let rgba = d.pixels();
+        unsafe {
+            std::ptr::copy_nonoverlapping(fields.as_ptr(), update, fields.len());
+            pixels.write(if rgba.is_empty() {
+                std::ptr::null()
+            } else {
+                rgba.as_ptr()
+            });
+        }
+        true
+    })
+}
 
 // ───────────────────────────── 句柄、字符串 ─────────────────────────────
 
@@ -44,7 +103,10 @@ unsafe fn read_str(s: *const c_char) -> Option<String> {
     if s.is_null() {
         return None;
     }
-    unsafe { CStr::from_ptr(s) }.to_str().ok().map(str::to_owned)
+    unsafe { CStr::from_ptr(s) }
+        .to_str()
+        .ok()
+        .map(str::to_owned)
 }
 
 fn out_str(s: Option<String>) -> *mut c_char {
@@ -366,7 +428,11 @@ pub unsafe extern "C" fn ah_ctl_mic(h: i64, sid: u32, data: *const u8, len: usiz
 /// # Safety
 /// `path` 是以 0 结尾的字符串
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ah_files_list(key: i64, path: *const c_char, recursive: bool) -> *mut c_char {
+pub unsafe extern "C" fn ah_files_list(
+    key: i64,
+    path: *const c_char,
+    recursive: bool,
+) -> *mut c_char {
     let path = unsafe { read_str(path) }.unwrap_or_default();
     out_str(Some(guard(r#"{"error":"io"}"#.to_string(), || {
         files::list(key, &path, recursive)
@@ -378,7 +444,12 @@ pub unsafe extern "C" fn ah_files_list(key: i64, path: *const c_char, recursive:
 /// # Safety
 /// `path` 是以 0 结尾的字符串
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ah_files_open(key: i64, path: *const c_char, size: i64, mtime: i64) -> i64 {
+pub unsafe extern "C" fn ah_files_open(
+    key: i64,
+    path: *const c_char,
+    size: i64,
+    mtime: i64,
+) -> i64 {
     let path = unsafe { read_str(path) }.unwrap_or_default();
     guard(0, || files::open(key, &path, size, mtime))
 }
@@ -441,7 +512,9 @@ pub unsafe extern "C" fn ah_host_start(cfg: *const c_char, err: *mut *mut c_char
 #[unsafe(no_mangle)]
 pub extern "C" fn ah_host_stop(h: i64) {
     let host = HOSTS.lock().unwrap().remove(&h);
-    guard((), move || drop(host));
+    if let Some(host) = host {
+        guard((), || host.stop());
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -489,6 +562,51 @@ pub extern "C" fn ah_host_wait_window(h: i64, timeout_ms: i32) -> bool {
         return true;
     };
     guard(true, || host.video_hub().wait_window(timeout(timeout_ms)))
+}
+
+/// # Safety
+/// `y` and `uv` are locked full-range NV12 planes, readable for height
+/// and height/2 rows respectively, with the specified byte strides.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ah_host_riv_screen(
+    h: i64,
+    y: *const u8,
+    y_stride: i32,
+    uv: *const u8,
+    uv_stride: i32,
+    width: i32,
+    height: i32,
+    capture_us: i64,
+    key: bool,
+    only_core: bool,
+) -> bool {
+    let Some(host) = host(h) else { return false };
+    if !(1..=4096).contains(&width)
+        || !(1..=2304).contains(&height)
+        || (width | height) & 1 != 0
+        || y.is_null()
+        || uv.is_null()
+        || !(width..=65536).contains(&y_stride)
+        || !(width..=65536).contains(&uv_stride)
+    {
+        return false;
+    }
+    let src = airhand_mobile::host::Pixels::Nv12 {
+        y: unsafe { bytes(y, (y_stride * height) as usize) },
+        y_stride: y_stride as u32,
+        uv: unsafe { bytes(uv, (uv_stride * height / 2) as usize) },
+        uv_stride: uv_stride as u32,
+    };
+    guard(false, || {
+        host.video_hub().screen(
+            src,
+            width as u16,
+            height as u16,
+            capture_us.max(0) as u64,
+            key,
+            only_core,
+        )
+    })
 }
 
 /// 编码器的一个输出（H.264 / HEVC 是 Annex-B）。`flags`：bit0 关键帧，bit1 参数集；`codec`：0 H.264 / 1 HEVC / 2 AV1

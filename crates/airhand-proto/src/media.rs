@@ -4,14 +4,14 @@
 //! 用一个头加原始数据，**同一份字节**从被控端一路传到控制端的界面：
 //!
 //! ```text
-//! 线上（画面通道）：长度 u32 LE | 头（现在 24 字节）| 负载
+//! 线上（画面通道）：长度 u32 LE | 头（至少 24 字节）| 负载
 //! 线上（声音数据报）：会话 ID | 种类 |（加密的）{ 长度 u32 LE | 头 | 负载 } × 1~3（见下面的"声音数据报"）
-//! 交给界面（WebView / 浏览器 / Android）：  头（现在 24 字节）| 负载
+//! 交给播放器（桌面 / 浏览器 / 移动端）：  头（至少 24 字节）| 负载
 //! ```
 //!
 //! 线上的包是加密的（见 [`crate::handshake`] 的"之后的每一帧"）：控制端读到一个包后原地解密，只看一眼头（统计、校验），
 //! 不解码、不拷贝，原样交给界面；
-//! 界面按同一个格式解析（`client/src/lib/media.ts`、`android/.../controller/Protocol.kt` 里的 `Media`，
+//! 界面按同一个格式解析（`web/ui/src/lib/media.ts`、`android/.../controller/Protocol.kt` 里的 `Media`，
 //! 三边都用 `crates/airhand-link/tests/protocol.json` 里的样例检查）。
 //! 光标（[`HostMsg::Cursor`](crate::session::HostMsg::Cursor) / [`HostMsg::CursorImage`](crate::session::HostMsg::CursorImage)）
 //! 由控制端合并成同样格式的光标包（[`cursor_packet`]）交给界面。
@@ -42,6 +42,7 @@
 //! | 类型 | 长度 | 用在 | 值 |
 //! |-----:|-----:|------|----|
 //! | 1    | 4    | 画面 | 参考帧：`u32 LE` 的帧序号（见下面的"参考帧"） |
+//! | 2    | 4    | 画面 | 归属代次：`u32 LE`，初始分配为 0，省略不写 |
 //!
 //! 所以读的一方必须：
 //!
@@ -49,7 +50,7 @@
 //! * 忽略不认识的标志位、为 0 的保留字节（以后可能有值）、24 字节之后不认识的部分；
 //! * 头的长度小于 24 或者超出了包的长度时丢掉这个包（[`Kind::of`] 为 `None`）。
 //!
-//! 现在的三种实现（这里、`client/src/lib/media.ts`、Android 的 `Media`）都按这个规则读。
+//! 现在的三种实现（这里、`web/ui/src/lib/media.ts`、Android 的 `Media`）都按这个规则读。
 //!
 //! 采集时间是被控端的时钟，画面和声音是同一个时钟，控制端据此做音画同步。
 //!
@@ -100,9 +101,10 @@ use crate::session::{Codec, CursorShape, CursorVisibility};
 /// 声音包、光标包的头就是这么长；画面包带扩展时更长（[`VideoHeader::encode`]）
 pub const HEADER_LEN: usize = 24;
 /// 本版本写的头最长多长（定长部分加上本版本会写的扩展）
-pub const MAX_HEADER_LEN: usize = 32;
+pub const MAX_HEADER_LEN: usize = HEADER_LEN + 2 * 6;
 /// 扩展：参考帧（见模块说明的"参考帧"）
 const EXT_REFERENCE: u8 = 1;
+const EXT_GENERATION: u8 = 2;
 /// 画面包上限（一个 4K 关键帧也远小于这个值）
 pub const MAX_VIDEO_PACKET: usize = 32 * 1024 * 1024;
 /// 声音数据报的明文（[`audio_datagram`]）上限：加密之后正好放得进一个数据报（[`crate::datagram::MAX`]）
@@ -207,19 +209,6 @@ impl std::fmt::Debug for Header {
     }
 }
 
-/// 头的扩展（见模块说明的"以后加字段"）：`(类型, 值)`。格式不对的地方（长度超出了头）之后的都不要
-fn extensions(packet: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-    let mut ext = header_len(packet).map_or(&[][..], |n| &packet[HEADER_LEN..n]);
-    std::iter::from_fn(move || {
-        let [t, l, rest @ ..] = ext else {
-            return None;
-        };
-        let value = rest.get(..*l as usize)?;
-        ext = &rest[*l as usize..];
-        Some((*t, value))
-    })
-}
-
 /// 画面包的头
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VideoHeader {
@@ -228,6 +217,8 @@ pub struct VideoHeader {
     /// 第几路画面（多屏同时显示时每个显示器一路，见 [`crate::session`] 的"多屏"）：界面据此交给那一路的解码器。
     /// 控制端检查它和这一帧来的通道（[`crate::SessionLane::Video`]）对得上
     pub stream: u8,
+    /// Same as DisplayStream::generation. Zero is the initial assignment.
+    pub generation: u32,
     pub key: bool,
     pub codec: Codec,
     pub width: u16,
@@ -251,6 +242,11 @@ impl VideoHeader {
         h[12] = self.stream;
         h[16..24].copy_from_slice(&self.capture_us.to_le_bytes());
         let mut len = HEADER_LEN;
+        if self.generation != 0 {
+            buf[len..len + 2].copy_from_slice(&[EXT_GENERATION, 4]);
+            buf[len + 2..len + 6].copy_from_slice(&self.generation.to_le_bytes());
+            len += 6;
+        }
         if let Some(r) = self.reference.filter(|_| !self.key) {
             buf[len..len + 2].copy_from_slice(&[EXT_REFERENCE, 4]);
             buf[len + 2..len + 6].copy_from_slice(&r.to_le_bytes());
@@ -276,13 +272,32 @@ impl VideoHeader {
         }
         let codec = Codec::from_code(packet[2] as u32);
         let key = packet[1] & FLAG_KEY != 0;
-        let reference = extensions(packet)
-            .find(|(t, v)| *t == EXT_REFERENCE && v.len() == 4)
-            .map(|(_, v)| u32::from_le_bytes(v.try_into().unwrap()))
-            .filter(|_| !key);
+        let mut generation = None;
+        let mut reference = None;
+        // A truncated TLV must not hide the generation and accidentally
+        // deliver a frame to the initial owner of this stream.
+        let mut ext = &packet[HEADER_LEN..header_len(packet)?];
+        while !ext.is_empty() {
+            let [kind, len, rest @ ..] = ext else {
+                return None;
+            };
+            let (value, remaining) = rest.split_at_checked(*len as usize)?;
+            ext = remaining;
+            match *kind {
+                EXT_GENERATION => {
+                    if generation.is_some() {
+                        return None;
+                    }
+                    generation = Some(u32::from_le_bytes(value.try_into().ok()?));
+                }
+                EXT_REFERENCE if !key && value.len() == 4 => reference = Some(u32_at(value, 0)),
+                _ => {}
+            }
+        }
         Some(Self {
             seq: u32_at(packet, 4),
             stream: packet[12],
+            generation: generation.unwrap_or(0),
             key,
             codec,
             width: u16_at(packet, 8),
@@ -436,6 +451,7 @@ mod tests {
     fn unknown_video_codec_preserves_the_header_and_ack_sequence() {
         let mut packet = VideoHeader {
             seq: 42,
+            generation: 0,
             stream: 0,
             key: true,
             codec: Codec::H264,
@@ -457,11 +473,12 @@ mod tests {
     }
 
     /// 参考帧扩展：增量帧带着它（头变长，负载照样从头的长度处开始）；关键帧不带；
-    /// 不认识的扩展、格式不对的扩展不影响读出认识的字段
+    /// 不认识的扩展按长度跳过；截断的扩展不能当作缺省代次
     #[test]
     fn the_reference_extension() {
         let delta = VideoHeader {
             seq: 10,
+            generation: 0,
             stream: 0,
             key: false,
             codec: Codec::H265,
@@ -480,11 +497,14 @@ mod tests {
         let key = VideoHeader { key: true, ..delta };
         assert_eq!(key.encode().len(), HEADER_LEN);
         assert_eq!(VideoHeader::decode(&key.encode()).unwrap().reference, None);
-        // 以后的扩展排在前面、后面跟着格式不对的：认识的照样读出来，不认识的跳过
+        // 以后的扩展排在前面：认识的照样读出来，不认识的跳过
         let mut p = delta.encode()[..HEADER_LEN].to_vec();
-        p.extend_from_slice(&[9, 2, 0xaa, 0xbb, 1, 4, 3, 0, 0, 0, 7, 200]);
+        p.extend_from_slice(&[9, 2, 0xaa, 0xbb, 1, 4, 3, 0, 0, 0]);
         p[3] = p.len() as u8;
         assert_eq!(VideoHeader::decode(&p).unwrap().reference, Some(3));
+        p.extend_from_slice(&[EXT_GENERATION, 4, 1]);
+        p[3] = p.len() as u8;
+        assert_eq!(VideoHeader::decode_any(&p), None);
         // 长度不对的参考帧不算
         let mut bad = delta.encode()[..HEADER_LEN].to_vec();
         bad.extend_from_slice(&[1, 2, 3, 0]);
@@ -496,6 +516,7 @@ mod tests {
     fn video_header_roundtrip() {
         let h = VideoHeader {
             seq: 9,
+            generation: 0,
             stream: 0,
             key: true,
             codec: Codec::AV1,

@@ -7,23 +7,23 @@
 //! * 命令：JSON（[`Cmd`]：`connect` 加上和桌面版、网页版一样的 [`Command`]），[`Ctl::call`] 执行。
 //!   画面的确认走单独的 [`Ctl::ack`]（每帧一次，不经过 JSON）。
 //!
-//! 和网页控制台一样用 [`Frontend::Browser`]：画面在 Kotlin 那边确认；默认送进解码器后确认，
-//! 音画同步时进入有界等待队列后确认，避免主动等待被当成网络拥塞。剪贴板也由 Kotlin 自己处理。
+//! 移动端通过 [`ClipboardMode::Events`] 接收剪贴板事件，自行处理本机权限。
+//! 帧确认走 [`Ctl::ack`]，不由剪贴板策略决定。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use airhand_link::controller::{
-    Command, ConnectOptions, ControllerService, Frontend, HostOnline, TerminalResume,
+    ClipboardMode, Command, ConnectOptions, ControllerService, HostOnline, TerminalResume,
 };
 use airhand_link::net::{MemoryTrust, Report, TrustStore, format_fingerprint, parse_fingerprint};
 use airhand_link::secure::{Identity, hex, unhex32};
-use airhand_link::{LinkConfig, Problem, ServerState};
+use airhand_link::{LinkConfig, Problem, ServerState, lan};
 use airhand_proto::handshake::DeviceAction;
 use airhand_proto::signal::{ResumeToken, WatchedDevice};
 use airhand_proto::terminal::TermSize;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -31,12 +31,12 @@ use crate::queue::Queue;
 use crate::rt::rt;
 use crate::session_queue::SessionQueue;
 
-/// 连接服务器用的配置（Kotlin 传来的 JSON）
+/// Kotlin / Swift 的连接配置。`server: "lan"` 不连接中转，直接使用命令里的地址。
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkSettings {
     pub server: String,
-    /// 设置里填的证书指纹；空字符串表示第一次连上时记下（见 `airhand_link::net`）
+    /// 中转证书指纹；空字符串表示第一次连上时记下（见 `airhand_link::net`）。LAN 必须留空。
     #[serde(default)]
     pub fingerprint: String,
     /// 之前第一次连上服务器时记下的指纹（Kotlin 保存在设置里，见 [`TRUST_EVENT`]）
@@ -47,7 +47,7 @@ pub struct LinkSettings {
     #[serde(default)]
     pub os: String,
     /// 本机的端到端加密身份：64 位十六进制的私钥（Kotlin 保存在应用的私有目录里）。
-    /// 没有时生成一个，用 [`IDENTITY_EVENT`] 交给 Kotlin 保存。做被控端和做控制端用的是同一个
+    /// 没有时生成一个，用 [`IDENTITY_EVENT`] 交给原生端保存。被控端为各中转和 LAN 分别保存身份。
     #[serde(default)]
     pub identity: Option<String>,
 }
@@ -100,6 +100,13 @@ impl LinkSettings {
 
     /// `events`：第一次连上服务器时把记下的指纹作为事件（[`TRUST_EVENT`]）放进这里
     pub fn link(&self, events: Arc<Queue<String>>) -> Result<LinkConfig> {
+        if self.server == lan::NAMESPACE {
+            ensure!(
+                self.fingerprint.is_empty() && self.trust.is_none(),
+                "LAN connections cannot use relay trust"
+            );
+            return Ok(LinkConfig::lan(lan::DEFAULT_PORT, &self.name, &self.os));
+        }
         let learned = self.trust.as_ref().and_then(|t| {
             let fp = parse_fingerprint(&t.fp).ok()??;
             Some((t.server.trim(), fp))
@@ -118,16 +125,21 @@ impl LinkSettings {
     }
 }
 
-/// Kotlin 发来的命令
+/// Kotlin / Swift 发来的命令。外层也要拒绝未被 flatten 消费的字段。
 #[derive(Debug, Deserialize)]
-#[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "cmd",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum Cmd {
-    /// 只替换列表，不等网络；快照由 `poll_event` 取。
+    /// 仅中转。只替换列表，不等网络；快照由 `poll_event` 取。
     WatchDevices {
         generation: u32,
         devices: Vec<WatchedDevice>,
     },
-    /// 连接被控端（阻塞到有结果），回复 `SessionInfo`。`code` 加上 [`ConnectOptions`] 的字段：重连凭证、
+    /// 连接被控端（阻塞到有结果），回复 `SessionInfo`。`code`（控制码或 LAN 地址）加上 [`ConnectOptions`] 的字段：重连凭证、
     /// 记下的对方公钥、配对码、开始时的画质和声音（和桌面版、网页版一样）
     Connect {
         code: String,
@@ -307,16 +319,18 @@ impl Ctl {
 
     fn connect(&self, code: &str, opts: ConnectOptions) -> String {
         let queue = Arc::new(SessionQueue::default());
-        let result = rt().block_on(
-            self.svc
-                .connect(code, opts, queue.clone(), Frontend::Browser),
-        );
+        let result = rt().block_on(self.svc.connect_with_policy(
+            code,
+            opts,
+            queue.clone(),
+            ClipboardMode::Events,
+        ));
         match result {
             Ok(info) => {
                 self.sessions.lock().unwrap().insert(info.sid, queue);
                 json!({ "ok": info }).to_string()
             }
-            Err(p) => err(p),
+            Err(failure) => json!({ "err": failure }).to_string(),
         }
     }
 }
@@ -362,8 +376,17 @@ mod tests {
             serde_json::from_value::<ConnectOptions>(fixture["connectOptions"].clone()).unwrap()
         );
         assert!(opts.audio && opts.resume.is_some_and(|r| r[15] == 16));
-        // 第一次连：只有控制码
-        let c: Cmd = serde_json::from_str(r#"{"cmd":"connect","code":"123456"}"#).unwrap();
+        // Missing mode must never silently become interactive.
+        assert!(serde_json::from_str::<Cmd>(r#"{"cmd":"connect","code":"123456"}"#).is_err());
+        assert!(
+            serde_json::from_value::<Cmd>(json!({
+                "cmd":"connect", "code":"123456", "mode":{"kind":"desktop"}, "terminal":true
+            }))
+            .is_err()
+        );
+        let c: Cmd =
+            serde_json::from_str(r#"{"cmd":"connect","code":"123456","mode":{"kind":"desktop"}}"#)
+                .unwrap();
         assert!(matches!(c, Cmd::Connect { opts, .. } if opts == ConnectOptions::default()));
     }
 
@@ -415,6 +438,53 @@ mod tests {
         assert!(cfg.link(Arc::new(Queue::new(4))).is_err());
     }
 
+    #[test]
+    fn lan_never_starts_relay_trust_or_presence() {
+        let mut cfg = json!({
+            "server":"lan", "fingerprint":"", "trust":null, "identity":"11".repeat(32),
+            "name":"phone", "os":"test"
+        });
+        let settings: LinkSettings = serde_json::from_value(cfg.clone()).unwrap();
+        let link = settings.link(Arc::new(Queue::new(4))).unwrap();
+        assert!(link.is_lan());
+        assert_eq!(link.server, "lan");
+        assert_eq!(link.name, "phone");
+        assert_eq!(link.os, "test");
+        let ctl = Ctl::start(&settings).unwrap();
+        let event: serde_json::Value =
+            serde_json::from_str(&ctl.poll_event(Duration::ZERO).unwrap()).unwrap();
+        assert_eq!(
+            event,
+            json!({"type":"server","state":{"state":"connected"}})
+        );
+        for cmd in [
+            json!({"cmd":"watchDevices","generation":1,
+                "devices":[{"code":123456,"resume":vec![7; 16]}]}),
+            json!({"cmd":"connect","code":"123456","mode":{"kind":"viewOnly"}}),
+            json!({"cmd":"connect","code":"192.168.1.2:4434","mode":{"kind":"viewOnly"},
+                "resume":vec![7; 16]}),
+            json!({"cmd":"deviceAction","code":"[fd00::1]:4434","action":"lockScreen",
+                "hostKey":"ab".repeat(32),"resume":vec![7; 16]}),
+        ] {
+            let reply: serde_json::Value =
+                serde_json::from_str(&ctl.call(&cmd.to_string())).unwrap();
+            assert_eq!(reply["err"]["kind"], "failed", "{reply}");
+            if cmd["cmd"] == "connect" {
+                assert_eq!(reply["err"]["recovery"]["action"], "stop");
+            }
+        }
+        assert!(ctl.poll_event(Duration::ZERO).is_none());
+
+        cfg["fingerprint"] = json!("ab".repeat(32));
+        assert!(Ctl::start(&serde_json::from_value(cfg.clone()).unwrap()).is_err());
+        cfg["fingerprint"] = json!("");
+        cfg["trust"] = json!({"server":"relay:4433","fp":"ab".repeat(32)});
+        assert!(Ctl::start(&serde_json::from_value(cfg.clone()).unwrap()).is_err());
+        cfg["trust"] = json!(null);
+        cfg["lanPort"] = json!(4434);
+        assert!(serde_json::from_value::<LinkSettings>(cfg).is_err());
+    }
+
     /// 第一次连上时记下的指纹：Kotlin 传回来的按服务器地址认，新记下的作为事件交给 Kotlin
     #[test]
     fn learned_fingerprint_roundtrip() {
@@ -456,10 +526,13 @@ mod tests {
         })
         .unwrap();
         let r: serde_json::Value = serde_json::from_str(&ctl.call(
-            r#"{"cmd":"connect","code":"12","resume":null,"settings":{"fps":30,"bitrateKbps":4000,"maxShort":1080,"adaptive":true,"codec":"h264"},"audio":false}"#,
+            r#"{"cmd":"connect","mode":{"kind":"desktop"},"code":"12","resume":null,"settings":{"fps":30,"bitrateKbps":4000,"maxShort":1080,"adaptive":true,"codec":"h264"},"audio":false}"#,
         ))
         .unwrap();
-        assert_eq!(r, json!({ "err": { "kind": "invalidCode" } }));
+        assert_eq!(
+            r,
+            json!({ "err": { "kind": "invalidCode", "recovery": {"action":"stop"} } })
+        );
         // 没有这个会话
         let r: serde_json::Value =
             serde_json::from_str(&ctl.call(r#"{"cmd":"keyframe","sid":9}"#)).unwrap();

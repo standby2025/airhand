@@ -33,7 +33,7 @@
 //!
 //! # 报告
 //!
-//! 每路统计收完的帧和其中因重传停顿过的帧（[`VideoStats`]、[`Ticks`]），定时报告给被控端的码率控制。
+//! 每路统计收完的帧和其中因重传停顿过的帧（[`VideoStats`]、`Ticks`），定时报告给被控端的码率控制。
 //!
 //! # 到达时刻
 //!
@@ -42,12 +42,12 @@
 //! 这两个时刻里晚的那个，和以前画面是一条有序流时读到这一帧开头的时刻一样：前面的帧在等重传时，
 //! 后面的帧即使早就到了也算晚到，码率控制把它当成排队、马上降码率。要的就是这个：公网上（尤其家宽的上行）
 //! 大流量的 UDP 常被限速，限速器超了就丢、不排队，只看每帧自己的到达时刻时码率降不下来，一直丢、一直等重传，
-//! 延迟翻倍（见 `crate::flow` 的"到达时刻"）。前一帧交出去的时刻是合并交出它的时刻（[`VideoCore::pop`] 的 `now`）。
+//! 延迟翻倍（见 `crate::flow` 的"到达时刻"）。前一帧交出去的时刻是合并交出它的时刻（`VideoCore::pop` 的 `now`）。
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 
 use airhand_proto::SessionLane;
 use airhand_proto::media::{Kind, VideoHeader};
@@ -77,7 +77,7 @@ const DECODED: usize = 1024;
 /// 还没量到往返时延时按这么多算（毫秒）
 const DEFAULT_RTT_MS: f64 = 100.0;
 /// 帧流上一帧读到一半、别的帧流照样在来的时候停了这么久（后面的帧又先到了），算是等重传卡住过
-/// （见模块说明的“报告”和 [`Ticks`]）。
+/// （见模块说明的“报告”和 `Ticks`）。
 pub const STALL: Duration = Duration::from_millis(15);
 
 /// 缺着下一帧、后面的帧到了，等多久才报告等不到了：一个半往返再加 30 ms（60 ms 到 800 ms 之间）。
@@ -106,6 +106,9 @@ pub struct Frame {
     /// 到达时刻（控制端的时钟，见 [`crate::wire::read_packet_timed`]）：画面交出来的帧是它开始到达、前一帧交出去
     /// 两个里晚的那个（见模块说明的"到达时刻"）；控制、大块通道的是它开始从网络上到达的时刻
     pub arrived: u64,
+    /// 读完最后一块的本机时刻，未计入信箱、解密、重排的等待。与码率控制的 `arrived` 不同，
+    /// 后面的帧先收齐时仍保留其原始时刻。
+    pub received: StdInstant,
     /// 从直连来的
     pub direct: bool,
 }
@@ -141,19 +144,13 @@ pub enum Video {
     Keyframe { after: u32 },
 }
 
-struct Held {
-    /// 密文（按顺序解密）
-    data: Vec<u8>,
-    arrived: u64,
-    direct: bool,
-}
-
 /// 控制、大块通道的合并（不碰 IO，测试直接用）
 struct Core {
     opener: Opener,
     /// 下一个要交出去的计数
     next: u64,
-    held: BTreeMap<u64, Held>,
+    /// 密文（按顺序解密）
+    held: BTreeMap<u64, Frame>,
     held_bytes: usize,
 }
 
@@ -167,29 +164,32 @@ impl Core {
         }
     }
 
-    /// 收到一帧（密封单元）
+    #[cfg(test)]
     fn push(&mut self, direct: bool, data: Vec<u8>, arrived: u64) -> Result<()> {
-        let c = counter_of(&data).context("a session frame is too short")?;
+        self.receive(Frame {
+            direct,
+            data,
+            arrived,
+            received: StdInstant::now(),
+        })
+    }
+
+    /// 收到一帧（密封单元）
+    fn receive(&mut self, frame: Frame) -> Result<()> {
+        let c = counter_of(&frame.data).context("a session frame is too short")?;
         if c < self.next || self.held.contains_key(&c) {
             // 另一条路先送到了
             return Ok(());
         }
-        if !direct && c != self.next {
+        if !frame.direct && c != self.next {
             bail!("a session frame was dropped or reordered");
         }
         // 直连上来早了：先放着，放不下就算了（中转上还有一份）
-        if c != self.next && self.held_bytes + data.len() > MAX_HELD_BYTES {
+        if c != self.next && self.held_bytes + frame.data.len() > MAX_HELD_BYTES {
             return Ok(());
         }
-        self.held_bytes += data.len();
-        self.held.insert(
-            c,
-            Held {
-                data,
-                arrived,
-                direct,
-            },
-        );
+        self.held_bytes += frame.data.len();
+        self.held.insert(c, frame);
         Ok(())
     }
 
@@ -201,11 +201,7 @@ impl Core {
         self.held_bytes -= h.data.len();
         self.opener.open(&mut h.data)?;
         self.next += 1;
-        Ok(Some(Frame {
-            data: h.data,
-            arrived: h.arrived,
-            direct: h.direct,
-        }))
+        Ok(Some(h))
     }
 }
 
@@ -222,9 +218,7 @@ enum Dep {
 
 struct HeldVideo {
     /// 明文（收到就解开了，要看依赖什么）
-    data: Vec<u8>,
-    arrived: u64,
-    direct: bool,
+    frame: Frame,
     seq: u32,
     dep: Dep,
 }
@@ -287,7 +281,7 @@ impl VideoCore {
 
     /// 交出第 `c` 帧时它的到达时刻（见模块说明的"到达时刻"）：它开始到达、前一帧交出去，两个里晚的那个
     fn hand_over(&mut self, h: &HeldVideo, now: Instant) -> u64 {
-        let arrived = h.arrived.max(self.handed);
+        let arrived = h.frame.arrived.max(self.handed);
         self.handed = self.clock_us(now);
         arrived
     }
@@ -295,18 +289,20 @@ impl VideoCore {
     /// 测试用：流上读到的一帧，没停过
     #[cfg(test)]
     fn push(&mut self, direct: bool, data: Vec<u8>, arrived: u64) -> Result<()> {
-        self.receive(direct, data, arrived, Duration::ZERO)
+        self.receive(
+            Frame {
+                direct,
+                data,
+                arrived,
+                received: StdInstant::now(),
+            },
+            Duration::ZERO,
+        )
     }
 
     /// 收到一帧（密封单元）：收到就解开（要看它依赖什么）
-    fn receive(
-        &mut self,
-        direct: bool,
-        mut data: Vec<u8>,
-        arrived: u64,
-        gap: Duration,
-    ) -> Result<()> {
-        let c = counter_of(&data).context("a session frame is too short")?;
+    fn receive(&mut self, mut frame: Frame, gap: Duration) -> Result<()> {
+        let c = counter_of(&frame.data).context("a session frame is too short")?;
         if c < self.next || self.held.contains_key(&c) || !self.opener.is_fresh(c) {
             // 另一条路先送到了、太晚了（已经不等它了：流上的算卡住过）
             if c < self.next && self.opener.is_fresh(c) {
@@ -314,12 +310,12 @@ impl VideoCore {
             }
             return Ok(());
         }
-        self.opener.open(&mut data)?;
+        self.opener.open(&mut frame.data)?;
         anyhow::ensure!(
-            Kind::of(&data) == Some(Kind::Video),
+            Kind::of(&frame.data) == Some(Kind::Video),
             "unexpected packet on the video stream"
         );
-        let h = VideoHeader::decode_any(&data).expect("a video packet");
+        let h = VideoHeader::decode_any(&frame.data).context("bad video packet header")?;
         let dep = match (h.key, h.reference) {
             (true, _) => Dep::Key,
             (false, Some(r)) => Dep::Ref(r),
@@ -327,13 +323,11 @@ impl VideoCore {
         };
         let overtaken = self.held.keys().next_back().is_some_and(|&l| l > c);
         self.stats.record(gap >= STALL && overtaken);
-        self.held_bytes += data.len();
+        self.held_bytes += frame.data.len();
         self.held.insert(
             c,
             HeldVideo {
-                data,
-                arrived,
-                direct,
+                frame,
                 seq: h.seq,
                 dep,
             },
@@ -352,7 +346,7 @@ impl VideoCore {
 
     fn take(&mut self, c: u64) -> Option<HeldVideo> {
         let h = self.held.remove(&c)?;
-        self.held_bytes -= h.data.len();
+        self.held_bytes -= h.frame.data.len();
         Some(h)
     }
 
@@ -382,11 +376,7 @@ impl VideoCore {
                 self.waiting = None;
                 self.lost_at = None;
                 self.asked_key = false;
-                return Some(Video::Frame(Frame {
-                    data: h.data,
-                    arrived,
-                    direct: h.direct,
-                }));
+                return Some(Video::Frame(Frame { arrived, ..h.frame }));
             }
             let Some(first) = self.held.keys().next().copied() else {
                 self.waiting = None;
@@ -466,7 +456,7 @@ impl Source {
 
 struct Event {
     source: Source,
-    packet: Result<Option<(Vec<u8>, u64)>>,
+    packet: Result<Option<Frame>>,
     /// 读到一半、别的帧流照样在来的时候最长停了多久
     gap: Duration,
 }
@@ -633,6 +623,14 @@ impl Merge {
                 };
                 let packet = read_packet_watched(&mut recv, max, now_us, tick)
                     .await
+                    .map(|packet| {
+                        packet.map(|(data, arrived)| Frame {
+                            data,
+                            arrived,
+                            received: last.map(Instant::into_std).unwrap_or_else(StdInstant::now),
+                            direct: source.direct(),
+                        })
+                    })
                     .map_err(Into::into);
                 let end = progress.is_some() || !matches!(packet, Ok(Some(_)));
                 if tx
@@ -664,9 +662,9 @@ impl Merge {
             self.frames -= 1;
         }
         match packet {
-            Ok(Some((data, arrived))) => match &mut self.core {
-                Cores::Complete(c) => c.push(source.direct(), data, arrived)?,
-                Cores::Video(v) => v.receive(source.direct(), data, arrived, gap)?,
+            Ok(Some(frame)) => match &mut self.core {
+                Cores::Complete(c) => c.receive(frame)?,
+                Cores::Video(v) => v.receive(frame, gap)?,
             },
             end if source == Source::Relay => {
                 end?;
@@ -760,6 +758,7 @@ mod tests {
     fn frame(s: &mut Sealer, seq: u32, key: bool, reference: Option<u32>) -> Vec<u8> {
         let h = VideoHeader {
             seq,
+            generation: 0,
             stream: 0,
             key,
             codec: Codec::H264,
@@ -976,12 +975,26 @@ mod tests {
         m.push(false, f[0].clone(), base + 1_000).unwrap();
         assert_eq!(arrived(m.pop(t0 + ms(2))), base + 1_000);
         // 第 3 帧先到了，第 2 帧在等重传
-        m.push(false, f[2].clone(), base + 20_000).unwrap();
+        let received = (t0 + ms(21)).into_std();
+        m.receive(
+            Frame {
+                data: f[2].clone(),
+                arrived: base + 20_000,
+                received,
+                direct: false,
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
         assert!(m.pop(t0 + ms(21)).is_none());
         // 第 2 帧的重传到了：它自己 15 ms 开始到达（第 1 帧早就交出去了）；第 3 帧等到第 2 帧交出去（90 ms）才算到达
         m.push(false, f[1].clone(), base + 15_000).unwrap();
         assert_eq!(arrived(m.pop(t0 + ms(90))), base + 15_000);
-        assert_eq!(arrived(m.pop(t0 + ms(90))), base + 90_000);
+        let Some(Video::Frame(third)) = m.pop(t0 + ms(90)) else {
+            panic!("missing third frame");
+        };
+        assert_eq!(third.arrived, base + 90_000);
+        assert_eq!(third.received, received); // 播放器仍看到真正收齐的时刻
         // 不用等的帧：就是它自己的
         m.push(false, f[3].clone(), base + 100_000).unwrap();
         assert_eq!(arrived(m.pop(t0 + ms(101))), base + 100_000);
@@ -1126,7 +1139,7 @@ mod tests {
             }
             tx.send(LaneStream {
                 recv: accept().await,
-                via: Via::Relay,
+                via: Via::Primary,
             })
             .unwrap();
         }
@@ -1174,7 +1187,7 @@ mod tests {
         send.finish().unwrap();
         tx.send(LaneStream {
             recv: server.accept_uni().await.unwrap(),
-            via: Via::Relay,
+            via: Via::Primary,
         })
         .unwrap();
         drop(tx);
@@ -1198,7 +1211,7 @@ mod tests {
             let recv = server.accept_uni().await.unwrap();
             tx.send(LaneStream {
                 recv,
-                via: Via::Relay,
+                via: Via::Primary,
             })
             .unwrap();
         };
@@ -1206,6 +1219,7 @@ mod tests {
         let big = async |s: &mut Sealer, seq: u32, key: bool, reference: Option<u32>| {
             let h = VideoHeader {
                 seq,
+                generation: 0,
                 stream: 0,
                 key,
                 codec: Codec::H264,
@@ -1294,22 +1308,28 @@ mod tests {
             .collect();
         let stalled = STALL * 2;
         let short = STALL / 2;
-        m.receive(false, f[0].clone(), 0, stalled).unwrap();
-        m.receive(false, f[2].clone(), 0, short).unwrap();
+        let packet = |i: usize| Frame {
+            data: f[i].clone(),
+            arrived: 0,
+            received: t0.into_std(),
+            direct: false,
+        };
+        m.receive(packet(0), stalled).unwrap();
+        m.receive(packet(2), short).unwrap();
         // 停了很久、第 2 帧先到了
-        m.receive(false, f[1].clone(), 0, stalled).unwrap();
+        m.receive(packet(1), stalled).unwrap();
         // 停得短
-        m.receive(false, f[4].clone(), 0, short).unwrap();
-        m.receive(false, f[3].clone(), 0, short).unwrap();
+        m.receive(packet(4), short).unwrap();
+        m.receive(packet(3), short).unwrap();
         assert_eq!(drain(&mut m, t0).len(), 5);
-        m.receive(false, f[6].clone(), 0, Duration::ZERO).unwrap();
+        m.receive(packet(6), Duration::ZERO).unwrap();
         assert!(drain(&mut m, t0).is_empty());
         let late = t0 + loss_wait(DEFAULT_RTT_MS);
         assert_eq!(drain(&mut m, late), [Got::L(4)]);
         let r = frame(&mut s, 7, true, None);
         m.push(false, r, 0).unwrap();
         assert_eq!(drain(&mut m, late), [Got::S(6), Got::F(7)]);
-        m.receive(false, f[5].clone(), 0, short).unwrap();
+        m.receive(packet(5), short).unwrap();
         let r = m.stats.take();
         assert_eq!((r.frames, r.stalled), (8, 2));
     }

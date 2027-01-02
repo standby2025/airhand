@@ -1,7 +1,7 @@
 """生成 Android 的位图图标：旧版（Android 7.x）启动图标和电视桌面的横幅。
 
 Android 8+ 的自适应图标是矢量图（res/drawable/ic_launcher_*.xml），不需要这里。
-旧版图标直接缩放桌面客户端的 client/src-tauri/icons/icon.png（源文件是 assets/icon.svg）。
+旧版图标直接缩放公共图标 assets/icons/512x512.png（源文件是 assets/icon.svg）。
 
 用法（在仓库根目录）：python android/scripts/gen_icons.py
 """
@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[2]
 RES = ROOT / "android/app/src/main/res"
-ICON = ROOT / "client/src-tauri/icons/icon.png"
+ICON = ROOT / "assets/icons/512x512.png"
 
 SIZES = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
 

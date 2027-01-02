@@ -1,6 +1,6 @@
-//! 控制端服务：维护与服务器的连接（自动重连），管理多个并发会话。
+//! 控制端服务：局域网独立拨号或维护中转连接，管理多个并发会话。
 //!
-//! 与界面无关。三种界面（桌面版的 WebView、网页控制台的浏览器、Android）用同一套接口：
+//! 与界面无关。原生桌面、网页控制台和移动端使用同一套接口：
 //!
 //! * 界面 → 服务：[`ControllerService::connect`] 开始会话（[`ConnectOptions`]），之后都是 [`Command`]（JSON 形状三边一样）；
 //! * 服务 → 界面：会话的画面、光标、声音是媒体包（[`airhand_proto::media`]，原样转交），
@@ -10,19 +10,19 @@
 //! 带字段的枚举用一个字段标明是哪一种（命令 `cmd`、事件和输入 `type`、问题和提示 `kind`）。
 //! 样例见 `crates/airhand-link/tests/protocol.json`，三种界面的测试都读它。
 //!
-//! 界面和本服务可以在同一台电脑上（桌面版、Android），也可以是经网络连过来的浏览器（网页版），
-//! 区别见 [`Frontend`]。
+//! 剪贴板由本机适配器同步，或交给界面自行处理（[`ClipboardMode`]）。
+//! 视频交付和确认独立于剪贴板策略，见 [`SessionUi`]。
 //!
 //! # 被控端掉线后的重连
 //!
-//! 会话断了由控制台决定是否重连（再调用一次 [`ControllerService::connect`]）。连上时得到的重连凭证
+//! 会话断了由 [`policy`] 决定是否重连。界面只负责取消、等待和按计划再次调用 [`ControllerService::connect_with_policy`]。连上时得到的重连凭证
 //!（[`SessionInfo::resume`]，见 `airhand_proto::signal` 模块说明）由控制台保管，重连时带上：
 //! 这样的重连不会被服务器当成猜码而限速。被控端不在线时 `connect` 返回 [`Problem::HostOffline`]，
 //! 被控端重新上线时服务器通知，本服务调用 [`HostOnline`]，控制台这时再连一次即可，等待期间不需要反复尝试。
 //! 与服务器的连接断过之后服务器不再记得谁在等谁，控制台在重新连上服务器时再连一次（还不在线的话会重新登记）。
 //!
-//! 凭证作废了（被控端的用户断开过所有控制端，或者换了控制码）时 `connect` 返回 [`Problem::Kicked`]：
-//! 自动重连就此停下；用户自己要连的（例如从"我的设备"打开）就不带凭证再连一次。
+//! 凭证作废后自动重连就此停下。用户主动打开时仅在服务内部去掉凭证再试一次。
+//! 用户提交配对码是新尝试，不带重连凭证，也绝不自动重放配对码。
 //!
 //! # 端到端加密
 //!
@@ -30,7 +30,7 @@
 //! 服务器批准之后在控制通道上做完（[`establish`]），之后每条通道的每一帧都是密文。本机的身份（[`Identity`]）由平台保存，
 //! 启动服务时给进来；被控端的公钥由界面保管（"我的设备"，和重连凭证一样，见 [`ConnectOptions::host_key`]）：
 //!
-//! * 第一次连（界面没有它的公钥）：记下对方的公钥（[`SessionInfo::host_key`]），界面保存下来；
+//! * LAN 首次连接直接要求配对，不做未固定公钥的试探连接。配对成功后界面保存 [`SessionInfo::host_key`]；
 //! * 之后只认它：对不上返回 [`Problem::HostKeyChanged`]，不自动重连，由用户决定要不要相信新的身份
 //!   （不带公钥再连一次）；
 //! * 被控端要求配对时返回 [`Problem::PairingRequired`]：界面请用户输入对方托盘里的配对码，带着它再连一次
@@ -59,7 +59,7 @@
 //! 手柄的状态当作输入发过去（`{"type":"gamepad","pad":0,...}`、拔掉时 `gamepadRemoved`，和键盘鼠标在同一个
 //! [`Command::Input`] 里），游戏让手柄震动时收到 [`SessionEvent::Rumble`]。同一个手柄只有摇杆、扳机变了的相邻几个状态
 //! 在排队时合并；不在原位的手柄每隔一会儿再发一次，丢掉排着的输入时补上每个手柄现在的样子：被控端放回原位之后
-//! 按着不动的不会一直是松开的（见 [`queue`]）。
+//! 按着不动的不会一直是松开的（见 `queue`）。
 //!
 //! # 防窥模式
 //!
@@ -69,18 +69,22 @@
 //!
 //! # 远程终端
 //!
-//! 连接选项里带上 [`ConnectOptions::terminal`] 是终端会话（见 `airhand_proto::terminal`）：对方不传画面，界面用
+//! 设置 [`ConnectOptions::mode`] 为 `SessionMode::Terminal`（见 `airhand_proto::terminal`）：对方不传画面，界面用
 //! [`Command::TerminalOpen`] 开终端，输入是 [`Command::TerminalInput`]，输出是 [`SessionEvent::TerminalOutput`]（解好的文字）。
 //! 界面显示了多少就用 [`Command::TerminalAck`] 确认多少：对方发出去、没确认的输出有上限，界面处理不过来时不会在中间越积越多。
 //! 会话断了照常重连，带着 [`SessionEvent::TerminalOpened`] 给的 `token` 和收到了哪里再开，就接回原来的终端。
 
+mod clipboard;
+mod clock;
 mod cursor;
-mod link;
+pub(crate) mod link;
+pub mod policy;
 mod queue;
 mod receiver;
 mod session;
 
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -99,7 +103,7 @@ use airhand_proto::handshake::{
 };
 use airhand_proto::media;
 use airhand_proto::session::{
-    Annotation, ControllerMsg, DeviceActionStatus, HostMsg, InputEvent, MAX_CLIPBOARD_TEXT,
+    Annotation, ControllerMsg, DeviceActionStatus, DisplayStream, HostMsg, InputEvent,
     QualitySettings, StreamView, VirtualDisplaySettings, VirtualMonitor,
 };
 use airhand_proto::signal::{
@@ -114,17 +118,16 @@ use quinn::{Connection, Endpoint};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::AbortHandle;
 use tracing::{debug, info, warn};
 
 use crate::net::{self, LinkConfig, Reconnect, Report};
 use crate::{Problem, ServerState};
+pub use clipboard::{CLIPBOARD_POLL, Clip, ClipboardMode, ClipboardSync};
+pub use clock::CaptureClockSync;
 pub use link::{Established, establish};
 pub use receiver::{FromHost, HostReceiver};
 pub use session::{AvailableTerminal, NoticeView, SessionEvent, SessionUi, UiClosed};
-
-/// 桌面版检查本机剪贴板变化的间隔
-pub const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
 
 /// 大块通道（剪贴板）最多排着这么多条：网络慢的时候再复制，丢掉的是这一次（之前排着的发完了就轮到下一次）
 const BULK_QUEUE: usize = 4;
@@ -157,51 +160,6 @@ impl crate::files::Peer for ControllerPeer {
     }
 }
 
-/// 本机剪贴板里有了什么（[`ClipboardSync::poll`]）
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Clip {
-    Text(String),
-    /// 图片本身：多个会话共用一次后台 PNG 编码与像素哈希（哈希只用来抑制本机回声，不发给对方）。
-    Image {
-        png: Bytes,
-        pixel_hash: u64,
-    },
-    /// 复制了文件（用户选中的那几个路径，见 [`crate::files`]）
-    Files(Vec<std::path::PathBuf>),
-}
-
-/// 本机剪贴板的双向同步（桌面版；实现见客户端的 `clipboard.rs`）。
-pub trait ClipboardSync: Send + 'static {
-    /// 切换观看权限时丢掉上一次同步状态，恢复后只转发新复制的内容。
-    fn reset(&mut self);
-
-    /// 每隔 [`CLIPBOARD_POLL`] 调用一次，只取已完成的读取结果；不得执行或等待系统剪贴板 IO。
-    fn poll(&mut self) -> Option<Clip>;
-    /// 写入被控端复制的文本
-    fn apply(&self, text: String);
-    /// 被控端复制了文件：放进本机剪贴板，本机有程序粘贴时才去取（见 [`crate::files`]）。放好了（放不了也要）调用
-    /// [`RemoteOffer::ready`]。默认：这个平台放不了
-    fn apply_files(&self, offer: RemoteOffer) {
-        offer.ready();
-    }
-}
-
-/// 控制台在哪里。
-pub enum Frontend {
-    /// 桌面控制台：本服务同步这台电脑的剪贴板
-    Desktop {
-        clipboard: Box<dyn ClipboardSync>,
-        /// 是否同步剪贴板（之后可用 [`Command::ClipboardSync`] 切换）
-        sync: bool,
-    },
-    /// 剪贴板由界面自己同步（网页控制台的浏览器、Android）：被控端复制的文本作为
-    /// [`SessionEvent::Clipboard`] 交给界面，界面复制的文本用 [`Command::Clipboard`] 发给被控端。
-    ///
-    /// 不管哪种界面，画面都由界面在最后一段（IPC / 网络）之后确认（[`Command::Ack`]），
-    /// 被控端的在途帧控制因此把这一段也算进去，这段慢的时候画面不会在中间越积越多。
-    Browser,
-}
-
 /// 服务器通知：控制码为 `code` 的被控端重新上线了，在等它的会话（[`Problem::HostOffline`]）现在重连
 pub type HostOnline = Arc<dyn Fn(u32) + Send + Sync>;
 
@@ -212,7 +170,7 @@ struct DeviceWatch {
 }
 
 /// 界面对一个会话的操作。JSON：`{"cmd": "input", "sid": 1, "events": [{"type": "releaseAll"}]}`，三种界面一样
-/// （桌面版和网页版经 WebSocket，见 [`crate::console`]；Android 经 JNI）。
+/// （GPUI 直接调用，网页经 `web/src/protocol.rs`，手机经 JNI 或 C ABI）。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Command {
@@ -237,10 +195,10 @@ pub enum Command {
         window: Option<u32>,
         size: Option<[u32; 2]>,
     },
-    /// 只看被控端的第 `index` 个显示器（这一路画面的大小只看画质设置）
-    Display {
+    /// 界面已经撤掉旧的解码器和输出，并应用了 Displays 的完整映射。
+    ViewReady {
         sid: u32,
-        index: u8,
+        shown: Vec<DisplayStream>,
     },
     /// 看被控端的哪几个显示器：第 `i` 项是第 `i` 路画面，带着它按显示的大小要的短边上限
     /// （见 `airhand_proto::session` 的"多屏"）
@@ -282,11 +240,6 @@ pub enum Command {
         sid: u32,
         on: bool,
     },
-    /// 兼容旧控制台的桌面内开关。独立扩展屏用 [`ConnectOptions::extension`]。
-    Extend {
-        sid: u32,
-        on: bool,
-    },
     OrientExtension {
         sid: u32,
         landscape: bool,
@@ -309,7 +262,7 @@ pub enum Command {
         sid: u32,
         text: String,
     },
-    /// 打开 / 关闭剪贴板同步（桌面版：由本服务同步这台电脑的剪贴板）
+    /// 打开 / 关闭剪贴板同步。关闭同时撤销双向文件公告和未完成的读取。
     ClipboardSync {
         sid: u32,
         enabled: bool,
@@ -383,7 +336,7 @@ impl Command {
             Command::Input { sid, .. }
             | Command::Settings { sid, .. }
             | Command::Keyframe { sid, .. }
-            | Command::Display { sid, .. }
+            | Command::ViewReady { sid, .. }
             | Command::Application { sid, .. }
             | Command::View { sid, .. }
             | Command::Audio { sid, .. }
@@ -393,7 +346,6 @@ impl Command {
             | Command::Camera { sid, .. }
             | Command::Annotate { sid, .. }
             | Command::Privacy { sid, .. }
-            | Command::Extend { sid, .. }
             | Command::OrientExtension { sid, .. }
             | Command::PositionExtension { sid, .. }
             | Command::VirtualDisplay { sid, .. }
@@ -418,8 +370,14 @@ type Pending = Arc<Mutex<HashMap<u32, oneshot::Sender<Result<SessionGrant, Probl
 ///
 /// JSON 是 camelCase，三种界面一样：`connect` 命令是它的字段加上 `code`（和各自的通道需要的，例如网页版的 `ch`）
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConnectOptions {
+    /// 仅供本地控制端决策，不进入握手。已保存设备首次手动打开仍是 false。
+    #[serde(default)]
+    pub automatic: bool,
+    /// 自上次成功或等待上线以来连续失败的次数。
+    #[serde(default)]
+    pub failures: u32,
     /// 本次连接的选路偏好。控制端和被控端都在收集候选之前检查仅中转。
     #[serde(default)]
     pub route: RoutePolicy,
@@ -444,19 +402,18 @@ pub struct ConnectOptions {
     /// 开始时要不要防窥模式（见模块说明的"防窥模式"）：重连时带上界面现在的开关
     #[serde(default)]
     pub privacy: bool,
-    /// 终端会话（见模块说明的"远程终端"）：不要画面和声音，只开终端
-    #[serde(default)]
-    pub terminal: bool,
-    #[serde(default)]
-    pub application: bool,
-    /// 以仅观看开始桌面会话。
-    #[serde(default)]
-    pub view_only: bool,
-    /// 独立扩展屏会话；首次连接和重连都在握手中传入像素尺寸。
-    #[serde(default)]
-    pub extension: Option<airhand_proto::handshake::ExtensionResolution>,
-    #[serde(default)]
-    pub extension_position: Option<ExtensionPosition>,
+    /// Required on UI bridges: a missing/unknown mode must never open an
+    /// interactive desktop in place of a viewer, terminal or single app.
+    pub mode: SessionMode,
+}
+
+impl ConnectOptions {
+    fn pairing_code(&self) -> Option<&str> {
+        self.pairing
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+    }
 }
 
 #[derive(Clone)]
@@ -473,14 +430,48 @@ struct Live {
     file_limit: Option<u64>,
 }
 
+/// Parse once at the service boundary; never try the other transport on
+/// failure. In particular a malformed control code cannot cause a LAN dial.
+#[derive(Clone, Copy)]
+enum Target {
+    Relay(u32),
+    Lan(SocketAddr),
+}
+
+impl Target {
+    fn parse(text: &str, lan: bool) -> Result<Self, Problem> {
+        if lan {
+            crate::lan::parse_address(text)
+                .map(Self::Lan)
+                .map_err(Problem::failed)
+        } else {
+            airhand_proto::parse_code(text)
+                .map(Self::Relay)
+                .ok_or(Problem::InvalidCode)
+        }
+    }
+}
+
+/// Only brokered sessions need candidate exchange and a resume token.
+struct Opened {
+    link: Established,
+    code: String,
+    host_name: String,
+    host_os: String,
+    resume: Option<ResumeToken>,
+    file_limit: Option<u64>,
+    negotiation: Option<(Endpoint, direct::Punch, SocketAddr)>,
+}
+
 struct SessionHandle {
     tx: queue::Sender,
+    view: Arc<Mutex<session::ViewGate>>,
     terminal: bool,
     /// 大块通道（剪贴板）：编码好的消息
     bulk: mpsc::Sender<Bytes>,
     task: AbortHandle,
     /// 桌面版：是否同步剪贴板
-    clipboard: Option<Arc<AtomicBool>>,
+    clipboard_gate: Option<Arc<Mutex<clipboard::ClipboardGate>>>,
     /// 每一路画面的帧什么时候到的：确认时带上（见 [`session::Arrivals`]）
     arrivals: Arc<Mutex<Vec<session::Arrivals>>>,
     /// 画面确认（控制数据报）
@@ -517,18 +508,19 @@ struct Inner {
 
 pub struct ControllerService {
     inner: Arc<Inner>,
-    task: JoinHandle<()>,
+    _relay: Option<OwnedTask<()>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
     pub sid: u32,
+    /// Display control code for a relay, canonical socket address on LAN.
     pub code: String,
     pub host_name: String,
     pub host_os: String,
-    /// 重连凭证：这个会话断了之后重连时交给 [`ControllerService::connect`]
-    pub resume: ResumeToken,
+    /// Relay grant only. LAN authenticates reconnects by pinned key.
+    pub resume: Option<ResumeToken>,
     /// 被控端的公钥（64 位十六进制）：界面保存下来，之后连它时带上（[`ConnectOptions::host_key`]）
     pub host_key: String,
     /// 安全码（见模块说明的"端到端加密"）
@@ -557,8 +549,18 @@ impl ControllerService {
             host_online,
             devices: watch::Sender::new(None),
         });
-        let task = rt.spawn(run(inner.clone(), report));
-        Self { inner, task }
+        let relay = if inner.cfg.is_lan() {
+            // Ready for an explicit LAN dial. No socket, DNS, polling or
+            // server connection is required while the controller is idle.
+            report(ServerState::Connected);
+            None
+        } else {
+            Some(OwnedTask(rt.spawn(run(inner.clone(), report))))
+        };
+        Self {
+            inner,
+            _relay: relay,
+        }
     }
 
     /// 替换本服务器上订阅的设备。与等待重连的会话无关；空列表取消订阅。
@@ -569,6 +571,13 @@ impl ControllerService {
         devices: Vec<WatchedDevice>,
         notify: impl Fn(&DevicePresence) + Send + Sync + 'static,
     ) -> Result<(), Problem> {
+        if self.inner.cfg.is_lan() {
+            return if devices.is_empty() {
+                Ok(())
+            } else {
+                Err(Problem::failed("LAN has no relay presence subscription"))
+            };
+        }
         if devices.len() > MAX_WATCHED_DEVICES {
             return Err(Problem::failed("too many watched devices"));
         }
@@ -580,18 +589,71 @@ impl ControllerService {
         Ok(())
     }
 
-    /// 连接控制码为 `code` 的被控端（用户输入的样子，允许空格 / 短横线）。
+    /// Single entry point for all interactive clients. The failure carries
+    /// the complete next transition; timers and cancellation stay in the UI.
+    pub async fn connect_with_policy(
+        &self,
+        code: &str,
+        opts: ConnectOptions,
+        ui: Arc<dyn SessionUi>,
+        clipboard_mode: ClipboardMode,
+    ) -> Result<SessionInfo, policy::Failure> {
+        if self.inner.cfg.is_lan() {
+            return self
+                .connect_lan_with_policy(code, opts, ui, clipboard_mode)
+                .await;
+        }
+        let failure = policy::on_failure(&opts);
+        self.connect(code, opts, ui, clipboard_mode)
+            .await
+            .map_err(failure)
+    }
+
+    /// Explicit entry point for a mixed controller (e.g. an authorized Web
+    /// console). The caller must check its deployment's destination allowlist.
+    pub async fn connect_lan_with_policy(
+        &self,
+        address: &str,
+        opts: ConnectOptions,
+        ui: Arc<dyn SessionUi>,
+        clipboard_mode: ClipboardMode,
+    ) -> Result<SessionInfo, policy::Failure> {
+        let failure = policy::on_lan_failure(&opts);
+        let target = Target::parse(address, true);
+        let result = match target {
+            Ok(target) => self.connect_target(target, opts, ui, clipboard_mode).await,
+            Err(reason) => Err(reason),
+        };
+        result.map_err(failure)
+    }
+
+    /// `code` is a control code on a relay, or a numeric address on a LAN service.
     /// `opts`：重连凭证、记下的被控端公钥、配对码、开始时的画质和声音（见 [`ConnectOptions`]）
     pub async fn connect(
         &self,
         code: &str,
         opts: ConnectOptions,
         ui: Arc<dyn SessionUi>,
-        frontend: Frontend,
+        clipboard_mode: ClipboardMode,
     ) -> Result<SessionInfo, Problem> {
-        let code = airhand_proto::parse_code(code).ok_or(Problem::InvalidCode)?;
-        let pairing = match opts.pairing.as_deref().map(str::trim) {
-            None | Some("") => None,
+        let target = Target::parse(code, self.inner.cfg.is_lan())?;
+        self.connect_target(target, opts, ui, clipboard_mode).await
+    }
+
+    async fn connect_target(
+        &self,
+        target: Target,
+        opts: ConnectOptions,
+        ui: Arc<dyn SessionUi>,
+        clipboard_mode: ClipboardMode,
+    ) -> Result<SessionInfo, Problem> {
+        if matches!(target, Target::Lan(_)) && opts.resume.is_some() {
+            return Err(Problem::failed("unexpected relay credential for LAN"));
+        }
+        let resume = policy::resume_for_attempt(&opts);
+        let retry_revoked = policy::retry_revoked(&opts);
+        let pairing = match opts.pairing_code() {
+            None => None,
             Some(p) => Some(airhand_proto::parse_pairing(p).ok_or(Problem::PairingFailed)?),
         };
         let host_key = match opts.host_key.as_deref() {
@@ -600,6 +662,26 @@ impl ControllerService {
                 Some(secure::unhex32(k).ok_or_else(|| Problem::failed("invalid saved host key"))?)
             }
         };
+        match opts.mode {
+            SessionMode::DeviceAction(_) => {
+                return Err(Problem::failed("use the device action API"));
+            }
+            SessionMode::Extension { size, .. } if !size.valid() => {
+                return Err(Problem::failed("invalid extension resolution"));
+            }
+            _ => {}
+        }
+        // An address is only a locator. Without an existing pin we already
+        // know we need a PAKE, so do not spend a QUIC + XX handshake just
+        // to ask, or disclose the controller identity to an unverified peer.
+        if matches!(target, Target::Lan(_)) {
+            if opts.automatic && pairing.is_some() {
+                return Err(Problem::failed("automatic pairing is not permitted"));
+            }
+            if host_key.is_none() && pairing.is_none() {
+                return Err(Problem::PairingRequired);
+            }
+        }
         // 端到端握手的第一条消息随请求一起发给服务器，它转给被控端（见模块说明的"端到端加密"）。
         // 开始时的画质和声音在介绍里：被控端一开始就按它建编码器，不用先按默认设置建一个再重建
         let mut intro = secure::controller_intro(
@@ -608,34 +690,22 @@ impl ControllerService {
             opts.settings,
             opts.audio,
             opts.view,
-            opts.privacy && !opts.view_only && opts.extension.is_none(),
+            opts.privacy && opts.mode == SessionMode::Desktop,
         );
-        intro.route = (opts.route != RoutePolicy::Auto).then_some(opts.route);
-        intro.mode = match (
-            opts.terminal,
-            opts.application,
-            opts.view_only,
-            opts.extension,
-        ) {
-            (false, false, false, None) => SessionMode::Desktop,
-            (true, false, false, None) => SessionMode::Terminal,
-            (false, true, false, None) => SessionMode::Application,
-            (false, false, true, None) => SessionMode::ViewOnly,
-            (false, false, false, Some(size)) => {
-                if !size.valid() {
-                    return Err(Problem::failed("invalid extension resolution"));
-                }
-                intro.extension_position = opts.extension_position;
-                SessionMode::Extension(size)
+        if matches!(target, Target::Relay(_)) {
+            intro.route = opts.route;
+        }
+        intro.mode = opts.mode;
+        let opened = match self
+            .open_link(target, host_key, pairing.as_deref(), resume, &intro)
+            .await
+        {
+            Err(Problem::Kicked) if retry_revoked => {
+                self.open_link(target, host_key, None, None, &intro).await?
             }
-            _ => return Err(Problem::failed("conflicting session modes")),
+            result => result?,
         };
-        let (live, grant, link) = self
-            .open_link(code, host_key, pairing.as_deref(), opts.resume, &intro)
-            .await?;
-        self.start_session(
-            code, live, grant, link, ui, frontend, intro.mode, opts.route,
-        )
+        self.start_session(opened, ui, clipboard_mode, intro.mode, intro.route)
     }
 
     /// 只连已配对的设备一次。不建可重连的会话，不接入剪贴板；断线时不能推断成功，也不能重发。
@@ -646,7 +716,7 @@ impl ControllerService {
         resume: Option<ResumeToken>,
         action: DeviceAction,
     ) -> Result<DeviceActionStatus, Problem> {
-        let code = airhand_proto::parse_code(code).ok_or(Problem::InvalidCode)?;
+        let target = Target::parse(code, self.inner.cfg.is_lan())?;
         let key = secure::unhex32(host_key).ok_or(Problem::PairingRequired)?;
         let mut intro = secure::controller_intro(
             &self.inner.cfg.name,
@@ -658,9 +728,10 @@ impl ControllerService {
         );
         intro.mode = SessionMode::DeviceAction(action);
         tokio::time::timeout(Duration::from_secs(20), async {
-            let (_, _, mut link) = self
-                .open_link(code, Some(key), None, resume, &intro)
-                .await?;
+            let mut link = self
+                .open_link(target, Some(key), None, resume, &intro)
+                .await?
+                .link;
             match link.receiver.recv().await {
                 Ok(FromHost::Control(HostMsg::DeviceAction(status))) => Ok(status),
                 Ok(FromHost::Control(HostMsg::Bye(reason))) => Err(reason.into()),
@@ -674,12 +745,39 @@ impl ControllerService {
     /// 普通会话和一次性设备操作使用相同的中转授权、公钥校验和端到端握手。
     async fn open_link(
         &self,
-        code: u32,
+        target: Target,
         host_key: Option<PublicKey>,
         pairing: Option<&str>,
         resume: Option<ResumeToken>,
         intro: &ControllerIntro,
-    ) -> Result<(Live, SessionGrant, Established), Problem> {
+    ) -> Result<Opened, Problem> {
+        let code = match target {
+            Target::Relay(code) => code,
+            Target::Lan(address) => {
+                if resume.is_some() {
+                    return Err(Problem::failed("unexpected relay credential for LAN"));
+                }
+                let (conn, id, init) =
+                    crate::lan::dial(address, &self.inner.identity, host_key, pairing, intro)
+                        .await?;
+                let mut link = link::establish_on(None, &conn, id, init)
+                    .await
+                    .map_err(|e| crate::lan::setup_error(e, conn.close_reason()))?;
+                let (host_name, host_os) = link
+                    .host
+                    .take()
+                    .ok_or_else(|| Problem::failed("missing LAN identity"))?;
+                return Ok(Opened {
+                    link,
+                    code: address.to_string(),
+                    host_name,
+                    host_os,
+                    resume: None,
+                    file_limit: None,
+                    negotiation: None,
+                });
+            }
+        };
         let (initiator, init) = secure::initiate(InitiatorParams {
             code,
             me: &self.inner.identity,
@@ -733,22 +831,35 @@ impl ControllerService {
         // 在控制通道上做完握手：确认对方的身份、让对方确认本机
         let link = establish(&live.router, &live.conn, grant.session_id, initiator)
             .await
-            .map_err(|e| Problem::from_error(e, Problem::failed))?;
-        Ok((live, grant, link))
+            .map_err(|e| establish_problem(e, live.conn.close_reason().is_some()))?;
+        Ok(Opened {
+            link,
+            code: airhand_proto::format_code(code),
+            host_name: grant.host_name,
+            host_os: grant.host_os,
+            resume: Some(grant.resume),
+            file_limit: live.file_limit,
+            negotiation: Some((live.endpoint, live.punch, grant.observed)),
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn start_session(
         &self,
-        code: u32,
-        live: Live,
-        grant: SessionGrant,
-        link: Established,
+        opened: Opened,
         ui: Arc<dyn SessionUi>,
-        frontend: Frontend,
+        clipboard_mode: ClipboardMode,
         session_mode: SessionMode,
         policy: RoutePolicy,
     ) -> Result<SessionInfo, Problem> {
+        let Opened {
+            link,
+            code,
+            host_name,
+            host_os,
+            resume,
+            file_limit,
+            negotiation,
+        } = opened;
         let (peer, safety) = (link.peer, link.safety.clone());
         let arrivals = Arc::new(Mutex::new(session::arrivals()));
 
@@ -763,10 +874,10 @@ impl ControllerService {
         };
         let (file_keys, file_streams) = link.files;
         let (files, files_task) = Files::start(
-            grant.session_id,
+            link.session_id,
             link.paths.clone(),
             file_keys,
-            live.file_limit,
+            file_limit,
             ControllerPeer(Mutex::new(Some((tx.clone(), bulk_tx.clone())))),
             file_streams,
         );
@@ -774,53 +885,51 @@ impl ControllerService {
         let view_only = session_mode == SessionMode::ViewOnly;
         tx.set_view_only(view_only);
         files.set_paused(view_only);
+        if let ClipboardMode::Local { enabled, .. } = &clipboard_mode {
+            files.set_clipboard_enabled(*enabled);
+        }
         let remote: Arc<Mutex<Option<RemoteOffer>>> = Arc::default();
         // Ping、画面确认：控制数据报，中转上发、直连通着时直连上也发
         let feedback = Arc::new(session::Feedback::new(link.datagrams));
-        // 直连：等被控端发来候选地址
-        let (offers_tx, offers) = mpsc::channel(4);
-        let answer = tx.clone();
-        let diagnostics = direct::controller::Diagnostics::new(policy);
-        let direct = direct::controller::run(direct::controller::Session {
-            diagnostics: diagnostics.clone(),
-            endpoint: live.endpoint.clone(),
-            punch: live.punch.clone(),
-            session_id: grant.session_id,
-            observed: grant.observed,
-            paths: link.paths.clone(),
-            feed: link.feed,
-            offers,
-            answer: Box::new(move |offer| {
-                let _ = answer.send(ControllerMsg::Direct(offer));
-            }),
-        });
-        let (mode, clipboard) = match frontend {
-            Frontend::Desktop { clipboard, sync } => {
-                let enabled = Arc::new(AtomicBool::new(sync));
-                let mode = session::Mode::Desktop {
-                    clip: Arc::new(Mutex::new(clipboard)),
-                    enabled: enabled.clone(),
-                };
-                (mode, Some(enabled))
+        let direct = negotiation.map(|(endpoint, punch, observed)| {
+            let (offers_tx, offers) = mpsc::channel(4);
+            let answer = tx.clone();
+            let diagnostics = direct::controller::Diagnostics::new(policy);
+            let task = direct::controller::run(direct::controller::Session {
+                diagnostics: diagnostics.clone(),
+                endpoint,
+                punch,
+                observed,
+                session_id: link.session_id,
+                paths: link.paths.clone(),
+                feed: link.feed,
+                offers,
+                answer: Box::new(move |offer| {
+                    let _ = answer.send(ControllerMsg::Direct(offer));
+                }),
+            });
+            session::Direct {
+                diagnostics,
+                offers: offers_tx,
+                task: Box::pin(task),
             }
-            Frontend::Browser => (session::Mode::Browser, None),
-        };
+        });
+        let local_clipboard = clipboard::LocalClipboard::from_mode(clipboard_mode);
+        let view = Arc::new(Mutex::new(session::ViewGate::new(session_mode)));
+        let clipboard_gate = local_clipboard.as_ref().map(|local| local.gate.clone());
         let io = session::SessionIo {
+            view: view.clone(),
             control: link.control,
             bulk: (link.bulk.0, bulk_rx, link.bulk.1),
             bulk_tx: bulk_tx.clone(),
             recv: link.receiver,
             ui,
-            mode,
+            local_clipboard,
             arrivals: arrivals.clone(),
             feedback: feedback.clone(),
             paths: link.paths,
-            direct: session::Direct {
-                diagnostics,
-                offers: offers_tx,
-                task: Box::pin(direct),
-            },
-            mic: (grant.session_id, mic_rx, link.mic),
+            direct,
+            mic: (link.session_id, mic_rx, link.mic),
             camera: (camera.clone(), link.camera),
             files: (files.clone(), files_task),
             remote: remote.clone(),
@@ -841,10 +950,11 @@ impl ControllerService {
             sid,
             SessionHandle {
                 tx,
+                view,
                 terminal,
                 bulk: bulk_tx,
                 task: handle.abort_handle(),
-                clipboard,
+                clipboard_gate,
                 arrivals,
                 feedback,
                 mic,
@@ -854,13 +964,13 @@ impl ControllerService {
                 remote,
             },
         );
-        info!(sid, code, host = %grant.host_name, %safety, "session established");
+        info!(sid, lan = resume.is_none(), "session established");
         Ok(SessionInfo {
             sid,
-            code: airhand_proto::format_code(code),
-            host_name: grant.host_name,
-            host_os: grant.host_os,
-            resume: grant.resume,
+            code,
+            host_name,
+            host_os,
+            resume,
             host_key: secure::hex(&peer),
             safety,
         })
@@ -888,7 +998,25 @@ impl ControllerService {
                 };
                 return s.tx.send(ControllerMsg::RequestKeyframe { after, stream });
             }
-            Command::Display { sid, index } => (sid, ControllerMsg::SelectDisplay { index }),
+            Command::ViewReady { sid, shown } => {
+                let sessions = self.inner.sessions.lock().unwrap();
+                let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                let mut view = s.view.lock().unwrap();
+                let mut held = s.held.lock().unwrap();
+                if !view.confirm(&shown, held.as_mut()) {
+                    return Ok(());
+                }
+                s.tx.send(ControllerMsg::ViewReady(shown))?;
+                for (i, after) in view.take_missed().into_iter().enumerate() {
+                    if let Some(after) = after {
+                        s.tx.send(ControllerMsg::RequestKeyframe {
+                            after,
+                            stream: i as u8,
+                        })?;
+                    }
+                }
+                return Ok(());
+            }
             Command::Application { sid, window, size } => {
                 (sid, ControllerMsg::Application { id: window, size })
             }
@@ -913,6 +1041,9 @@ impl ControllerService {
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
                 // 切入立即停止，切出必须等被控端确认。
                 if on {
+                    if let Some(q) = s.held.lock().unwrap().as_mut() {
+                        q.clear();
+                    }
                     s.tx.set_view_only(true);
                     s.files.set_paused(true);
                     s.mic.on.store(false, Ordering::Relaxed);
@@ -921,7 +1052,6 @@ impl ControllerService {
                 return s.tx.send(ControllerMsg::ViewOnly { on });
             }
             Command::Privacy { sid, on } => (sid, ControllerMsg::Privacy { on }),
-            Command::Extend { sid, on } => (sid, ControllerMsg::Extend { on }),
             Command::OrientExtension { sid, landscape } => {
                 (sid, ControllerMsg::OrientExtension { landscape })
             }
@@ -955,24 +1085,29 @@ impl ControllerService {
             Command::Clipboard { sid, text } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-                if s.tx.view_only() {
+                if s.tx.view_only()
+                    || s.files.paused()
+                    || s.clipboard_gate
+                        .as_ref()
+                        .is_some_and(|g| !g.lock().unwrap().enabled())
+                {
                     return Ok(());
                 }
                 // 文字取代之前公告的文件
                 s.files.withdraw();
-                send_clipboard(&s.bulk, text);
+                clipboard::send_text(&s.bulk, text);
                 return Ok(());
             }
             Command::ClipboardSync { sid, enabled } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-                // 网页版、Android 没有这个开关：剪贴板由界面自己决定发不发
-                if let Some(c) = &s.clipboard {
-                    c.store(enabled, Ordering::Relaxed);
-                    if !enabled {
-                        // 不让正在取回的图片在关闭同步之后才写进本机剪贴板。
-                        s.files.remote_cleared();
-                    }
+                // 事件模式也必须在文件层撤销授权，仅清理浏览器的文件列表不够。
+                if let Some(gate) = &s.clipboard_gate {
+                    gate.lock().unwrap().set(enabled);
+                }
+                s.files.set_clipboard_enabled(enabled);
+                if !enabled {
+                    s.remote.lock().unwrap().take();
                 }
                 return Ok(());
             }
@@ -1069,18 +1204,13 @@ impl ControllerService {
             }
             // 按顺序发出去；发的时候又来了的也排在后面一起发，空了才不再扣
             loop {
-                let next = {
-                    let mut held = held.lock().unwrap();
-                    match held.as_mut().and_then(VecDeque::pop_front) {
-                        Some(m) => m,
-                        None => {
-                            *held = None;
-                            break;
-                        }
-                    }
+                let mut held = held.lock().unwrap();
+                let Some(next) = held.as_mut().and_then(VecDeque::pop_front) else {
+                    *held = None;
+                    break;
                 };
                 if tx.send(next).is_err() {
-                    held.lock().unwrap().take();
+                    *held = None;
                     break;
                 }
             }
@@ -1092,8 +1222,51 @@ impl ControllerService {
     pub fn offer_files(&self, sid: u32, provider: Arc<dyn Provider>) -> Result<(), Problem> {
         let sessions = self.inner.sessions.lock().unwrap();
         let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+        if s.clipboard_gate
+            .as_ref()
+            .is_some_and(|g| !g.lock().unwrap().enabled())
+        {
+            return Err(Problem::NoSession);
+        }
         s.files.offer(provider);
         Ok(())
+    }
+
+    /// Release the native clipboard lease on focus transfer. File replies for
+    /// this one copy can still arrive; no local files remain readable by B.
+    pub fn detach_clipboard_files(&self, sid: u32) -> Option<RemoteOffer> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let s = sessions.get(&sid)?;
+        let mut gate = s.clipboard_gate.as_ref()?.lock().unwrap();
+        if !gate.enabled() {
+            return None;
+        }
+        gate.set(false);
+        let offer = s.remote.lock().unwrap().take();
+        s.files.detach_copy(offer)
+    }
+
+    /// An explicit action in a second, interactive desktop window. No
+    /// provider is constructed from filenames supplied by another machine.
+    pub fn forward_clipboard_files(&self, sid: u32, copy: RemoteOffer) -> bool {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let Some(s) = sessions.get(&sid) else {
+            return false;
+        };
+        let Some(gate) = &s.clipboard_gate else {
+            return false;
+        };
+        let mut gate = gate.lock().unwrap();
+        if !gate.enabled() || s.tx.view_only() || s.terminal || s.files.paused() {
+            return false;
+        }
+        // Don't let slow metadata for the last local copy overwrite this one.
+        gate.set(true);
+        if s.files.forward_copy(copy).is_none() {
+            return false;
+        }
+        s.files.remote_cleared();
+        true
     }
 
     /// 被控端剪贴板里最新的文件（网页版、Android：界面收到 [`SessionEvent::ClipboardFiles`] 之后从这里取）。
@@ -1103,7 +1276,7 @@ impl ControllerService {
         let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
         let offer = s.remote.lock().unwrap().clone();
         offer
-            .filter(|o| o.clip() == clip)
+            .filter(|o| o.clip() == clip && o.is_current())
             .ok_or_else(|| Problem::failed("these clipboard files are no longer available"))
     }
 
@@ -1180,17 +1353,6 @@ impl ControllerService {
     }
 }
 
-/// 把剪贴板文本排进大块通道（见 [`Command::Clipboard`]）。太大的、空的不发；前面还排着好几次没发完时丢掉这一次
-fn send_clipboard(bulk: &mpsc::Sender<Bytes>, text: String) {
-    if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT {
-        return;
-    }
-    let msg = framing::encode_with_spare(&ControllerMsg::Clipboard { text }, SEAL_OVERHEAD);
-    if let Err(mpsc::error::TrySendError::Full(_)) = bulk.try_send(Bytes::from(msg)) {
-        warn!("the clipboard lane is busy (slow network), dropped this clipboard update");
-    }
-}
-
 /// 远程终端的一条请求
 fn terminal(r: TermRequest) -> ControllerMsg {
     ControllerMsg::Terminal(Some(r))
@@ -1203,12 +1365,52 @@ fn server_gone() -> Problem {
     }
 }
 
+// A grant can race a relay disconnect. Preserve typed refusals even if the
+// connection closed too, and never infer a network error from an error string.
+fn establish_problem(error: anyhow::Error, relay_closed: bool) -> Problem {
+    let timeout = error.is::<tokio::time::error::Elapsed>();
+    let transport = relay_closed
+        || error.is::<quinn::ConnectionError>()
+        || error.is::<quinn::WriteError>()
+        || error.chain().any(|cause| cause.is::<std::io::Error>());
+    Problem::from_error(error, |detail| {
+        if transport {
+            Problem::ServerLost { detail }
+        } else if timeout {
+            Problem::HostUnresponsive
+        } else {
+            Problem::Failed { detail }
+        }
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn handshake_disconnect_does_not_hide_a_refusal_or_retry_invalid_messages() {
+    let refusal = anyhow!(Problem::HostKeyChanged).context("handshake");
+    assert_eq!(establish_problem(refusal, true), Problem::HostKeyChanged);
+    let lost = crate::wire::WireError::Io(std::io::ErrorKind::ConnectionReset.into());
+    assert!(matches!(
+        establish_problem(anyhow!(lost), false),
+        Problem::ServerLost { .. }
+    ));
+    assert!(matches!(
+        establish_problem(anyhow!("invalid handshake"), false),
+        Problem::Failed { .. }
+    ));
+    let timeout = tokio::time::timeout(Duration::from_secs(1), std::future::pending::<()>())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        establish_problem(anyhow!(timeout).context("handshake"), false),
+        Problem::HostUnresponsive
+    );
+}
+
 impl Drop for ControllerService {
     fn drop(&mut self) {
         for (_, s) in self.inner.sessions.lock().unwrap().drain() {
             s.task.abort();
         }
-        self.task.abort();
     }
 }
 

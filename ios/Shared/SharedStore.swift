@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 
 /// App 和屏幕广播扩展共用的存储：都在 App Group 的共享目录里（没有 App Group 时退回 App 自己的目录，
@@ -30,8 +32,36 @@ enum SharedStore {
     }
 
     static func write<T: Encodable>(_ name: String, _ v: T) {
-        guard let d = try? JSONEncoder().encode(v) else { return }
-        try? d.write(to: url(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try? put(name, v)
+    }
+
+    /// 不把读失败当成初次启动：否则可能恢复已经删掉的编译时服务器，或覆盖已验证的证书。
+    static func existing<T: Decodable>(_ name: String, as: T.Type) throws -> T? {
+        do {
+            return try JSONDecoder().decode(T.self, from: Data(contentsOf: url(name)))
+        } catch let e as CocoaError where e.code == .fileReadNoSuchFile {
+            return nil
+        }
+    }
+
+    static func put<T: Encodable>(_ name: String, _ v: T) throws {
+        try JSONEncoder().encode(v).write(to: url(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    /// 原子替换只能保护单次写入。两个进程读、改、写时锁定同一个不被替换的文件。
+    private static let profileLock = NSLock()
+
+    static func locked<T>(_ work: () throws -> T) throws -> T {
+        profileLock.lock()
+        defer { profileLock.unlock() }
+        let fd = open(url("profile.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno != EINTR { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        defer { flock(fd, LOCK_UN) }
+        return try work()
     }
 
     static func readRaw(_ name: String) -> JSON? {
@@ -44,35 +74,34 @@ enum SharedStore {
     }
 
     static func remove(_ name: String) { try? FileManager.default.removeItem(at: url(name)) }
+}
 
-    // ── 文件名 ──
-    static let settingsFile = "settings.json"
-    /// 广播扩展首次连接主服务器时记下的证书，不能由扩展回写整份设置。
-    static let hostTrustFile = "host-trust.json"
-    static let identityFile = "identity.json"
-    /// 本机做被控端时分配到的控制码和取回它用的密钥
-    static let hostCodeFile = "host.json"
-    /// 配对码和配对过的控制端（Rust 的 PairingState，原样存、原样传回去）
-    static let pairingFile = "pairing.json"
-    /// 广播扩展的实时状态（扩展写、App 读）
-    static let hostLiveFile = "host-live.json"
-    /// App 发给广播扩展的命令
-    static let hostCommandFile = "host-command.json"
+/// 首页输入或粘贴控制码时的连接方式。
+enum ConnectMode: String, CaseIterable, Codable {
+    case control, viewOnly = "view_only", extend = "extension_mode", terminal
 }
 
 /// 设置（App 和扩展都读；只有 App 写）
 struct AppSettings: Codable, Equatable {
-    var server: String = BuildDefaults.server
     var route: RoutePolicy = .auto
-    var fingerprint: String = BuildDefaults.fingerprint
-    /// 第一次连上服务器时记下的证书指纹（指纹留空时）
-    var trustServer: String? = nil
-    var trustFp: String? = nil
     var relays: [Relay] = []
-    /// 远程页选中的额外服务器；空表示主服务器。
-    var selectedServer = ""
+    /// 远程页上次选中的中转地址；切换到局域网时仍保留。
+    var selectedServer = "" {
+        didSet { selectedServer = relay(selectedServer)?.server ?? relay(oldValue)?.server ?? relays.first?.server ?? "" }
+    }
+    var useLAN = false
+    var controllerServer: String { useLAN || relays.isEmpty ? LANEndpoint.server : selectedServer }
+    /// 控制端无需开启共享。下面两个设置仅在系统屏幕直播期间生效。
+    var lanEnabled = false
+    var lanPort = LANEndpoint.defaultPort
+    var sharedServers: [String] {
+        (lanEnabled ? [LANEndpoint.server] : []) + relays.filter(\.share).map(\.server)
+    }
     var deviceName: String = ""
-    var preset: String = Preset.default.rawValue
+    var preset: String = Preset.default.rawValue {
+        didSet { resolution = Preset.of(preset).resolution }
+    }
+    var resolution: StreamResolution = .auto
     /// 用户选的编码格式（空 = 自动）
     var codec: String = ""
     /// auto / trackpad / touch
@@ -90,27 +119,36 @@ struct AppSettings: Codable, Equatable {
     var checkUpdates: Bool = true
     /// 远程终端的字号（终端页面的 CSS 像素，8...28）：双指缩放、菜单里改，所有终端共用
     var terminalFont: Int = 13
-    /// 仅用于首页输入、粘贴控制码的连接偏好。保留旧版的三个 JSON 字段。
-    var preferTerminal: Bool = false
-    var preferViewOnly: Bool = false
-    var preferExtension: Bool = false
+    var codeMode: ConnectMode = .control
 
-    init() {}
+    /// 只有全新安装才放入编译时的服务器。它和后来添加的条目一样可以暂停、编辑、删除。
+    init(seed: String = BuildDefaults.server, fingerprint: String = BuildDefaults.fingerprint) {
+        guard let address = Relay.canonicalAddress(seed), let pin = Relay.normalizeFp(fingerprint) else { return }
+        relays = [Relay(server: address, fingerprint: pin, share: true)]
+        selectedServer = address
+    }
+
+    private struct Entry: Decodable {
+        let relay: Relay?
+        init(from decoder: Decoder) { relay = try? Relay(from: decoder) }
+    }
 
     init(from decoder: Decoder) throws {
-        // 每一项都有默认值：以后加了新的设置，旧文件照样读得出
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let d = AppSettings()
-        server = ((try? c.decode(String.self, forKey: .server)) ?? d.server).trimmingCharacters(in: .whitespacesAndNewlines)
+        let d = AppSettings(seed: "")
         route = (try? c.decode(RoutePolicy.self, forKey: .route)) ?? d.route
-        fingerprint = (try? c.decode(String.self, forKey: .fingerprint)) ?? d.fingerprint
-        trustServer = try? c.decode(String.self, forKey: .trustServer)
-        trustFp = try? c.decode(String.self, forKey: .trustFp)
-        relays = Relay.validated((try? c.decode([Relay].self, forKey: .relays)) ?? [], primary: server)
-        let selected = try? c.decode(String.self, forKey: .selectedServer)
-        selectedServer = relays.first { $0.server == selected }?.server ?? ""
+        let entries = try c.decodeIfPresent([Entry].self, forKey: .relays) ?? []
+        relays = Relay.validated(entries.compactMap(\.relay))
+        let selected = (try? c.decode(String.self, forKey: .selectedServer)).flatMap(Relay.canonicalAddress)
+        selectedServer = relays.first { $0.server == selected }?.server ?? relays.first?.server ?? ""
+        useLAN = (try? c.decode(Bool.self, forKey: .useLAN)) ?? false
+        if let port = try? c.decode(Int.self, forKey: .lanPort), (1...65535).contains(port) {
+            lanPort = port
+            lanEnabled = (try? c.decode(Bool.self, forKey: .lanEnabled)) ?? false
+        }
         deviceName = (try? c.decode(String.self, forKey: .deviceName)) ?? d.deviceName
         preset = (try? c.decode(String.self, forKey: .preset)) ?? d.preset
+        resolution = (try? c.decode(StreamResolution.self, forKey: .resolution)) ?? Preset.of(preset).resolution
         codec = (try? c.decode(String.self, forKey: .codec)) ?? d.codec
         touchMode = (try? c.decode(String.self, forKey: .touchMode)) ?? d.touchMode
         followPhoneOrientation = (try? c.decode(Bool.self, forKey: .followPhoneOrientation)) ?? d.followPhoneOrientation
@@ -123,22 +161,11 @@ struct AppSettings: Codable, Equatable {
         updateChannel = (try? c.decode(String.self, forKey: .updateChannel)).flatMap { ["stable", "prerelease"].contains($0) ? $0 : nil } ?? d.updateChannel
         checkUpdates = (try? c.decode(Bool.self, forKey: .checkUpdates)) ?? d.checkUpdates
         terminalFont = (try? c.decode(Int.self, forKey: .terminalFont)).flatMap { (8...28).contains($0) ? $0 : nil } ?? d.terminalFont
-        preferTerminal = (try? c.decode(Bool.self, forKey: .preferTerminal)) ?? d.preferTerminal
-        preferViewOnly = (try? c.decode(Bool.self, forKey: .preferViewOnly)) ?? d.preferViewOnly
-        preferExtension = (try? c.decode(Bool.self, forKey: .preferExtension)) ?? d.preferExtension
+        codeMode = (try? c.decode(ConnectMode.self, forKey: .codeMode)) ?? d.codeMode
     }
 
     static func load() -> AppSettings {
-        var s = SharedStore.read(SharedStore.settingsFile, as: AppSettings.self) ?? AppSettings()
-        s.readHostTrust()
-        return s
-    }
-    func save() { SharedStore.write(SharedStore.settingsFile, self) }
-
-    mutating func readHostTrust() {
-        guard fingerprint.isEmpty, primaryRelay.remembered == nil,
-              let t = SharedStore.readRaw(SharedStore.hostTrustFile), t.str("server") == server, let fp = t.str("fp") else { return }
-        learnTrust(server, fp: fp)
+        (try? HostStore.shared.transaction { $0.settings }) ?? AppSettings(seed: "")
     }
 }
 
@@ -153,87 +180,24 @@ enum BuildDefaults {
     }
 }
 
-/// 本机的端到端加密身份（64 位十六进制的私钥）：做控制端、被控端用的是同一个，配对过的设备靠它认出本机
+/// 仅供控制端。并发启动多条控制连接时，也只生成一次；每个被控端由 Rust 独立生成身份。
 enum IdentityStore {
     struct File: Codable { var key: String }
 
-    static func load() -> String? { SharedStore.read(SharedStore.identityFile, as: File.self)?.key }
-
-    static func save(_ key: String) {
-        guard key.count == 64, load() == nil else { return }
-        SharedStore.write(SharedStore.identityFile, File(key: key))
+    static func controllerKey() throws -> String {
+        try SharedStore.locked {
+            let file = "controller-identity.json"
+            if let saved = try SharedStore.existing(file, as: File.self) {
+                guard saved.key.utf8.count == 64, saved.key.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                return saved.key
+            }
+            let key = hexString(Curve25519.KeyAgreement.PrivateKey().rawRepresentation)
+            try SharedStore.put(file, File(key: key))
+            return key
+        }
     }
-}
-
-/// 本机做被控端时的控制码（固定不变，直到用户更换）
-struct SavedHostCode: Codable, Equatable {
-    var code: Int
-    var secret: String
-
-    static func load() -> SavedHostCode? { SharedStore.read(SharedStore.hostCodeFile, as: SavedHostCode.self) }
-    func save() { SharedStore.write(SharedStore.hostCodeFile, self) }
-    static func clear() { SharedStore.remove(SharedStore.hostCodeFile) }
-}
-
-/// 广播扩展的实时状态（扩展每隔一会儿、有变化时写）
-struct HostLive: Codable, Equatable {
-    struct Viewer: Codable, Equatable, Identifiable {
-        var id: String
-        var key: String
-        var name: String
-        var ip: String
-        var safety: String
-        var justPaired: Bool
-    }
-
-    var running = false
-    /// 写入的时间（秒）：扩展被系统停掉时来不及写，太旧的状态当作没在共享
-    var updated: Double = 0
-    /// connecting / connected / disconnected
-    var server = "connecting"
-    var serverProblem: String? = nil
-    var code: Int? = nil
-    var pairingCode: String? = nil
-    var pairingLocked = false
-    var pairedCount = 0
-    var viewers: [Viewer] = []
-    var watching = false
-    var audioActive = false
-    var audioFailure: String? = nil
-
-    var isLive: Bool { running && Date().timeIntervalSince1970 - updated < 6 }
-
-    static func load() -> HostLive? { SharedStore.read(SharedStore.hostLiveFile, as: HostLive.self) }
-    func save() { SharedStore.write(SharedStore.hostLiveFile, self) }
-}
-
-/// App 发给广播扩展的命令
-struct HostCommand: Codable {
-    var id: String
-    /// kickAll / newCode / newPairingCode / forgetPaired / stop
-    var op: String
-
-    static func send(_ op: String) {
-        SharedStore.write(SharedStore.hostCommandFile, HostCommand(id: UUID().uuidString, op: op))
-        IPC.post(IPC.hostCommand)
-    }
-}
-
-/// 配对状态（Rust 的 PairingState：`{code, locked, paired:[{key,name,since}]}`），原样存着
-enum PairingFile {
-    static func load() -> JSON? { SharedStore.readRaw(SharedStore.pairingFile) }
-    static func save(_ state: Any) { SharedStore.writeRaw(SharedStore.pairingFile, state) }
-    static var pairedCount: Int { (load()?.arr("paired") ?? []).count }
-
-    /// 忘掉配对过的设备（没在共享时直接改文件）
-    static func forgetPaired() {
-        guard var s = load() else { return }
-        s["paired"] = [Any]()
-        save(s)
-    }
-
-    /// 换一个配对码：下次开始共享时由 Rust 生成
-    static func reset() { SharedStore.remove(SharedStore.pairingFile) }
 }
 
 /// 进程之间的通知（Darwin notify）：只是“有变化了，去读文件”
@@ -241,7 +205,7 @@ enum IPC {
     static let hostLive = "app.airhand.ios.host.live"
     static let hostCommand = "app.airhand.ios.host.command"
 
-    private final class Box { let f: () -> Void; init(_ f: @escaping () -> Void) { self.f = f } }
+    private final class Box { var f: () -> Void; init(_ f: @escaping () -> Void) { self.f = f } }
     private static var boxes: [String: Box] = [:]
     private static let lock = NSLock()
 
@@ -253,16 +217,20 @@ enum IPC {
     static func observe(_ name: String, _ f: @escaping () -> Void) {
         lock.lock()
         defer { lock.unlock() }
-        let box = Box(f)
+        // 保持观察者地址稳定。更换广播时，Darwin 可能还有旧通知正在递送。
         if let old = boxes[name] {
-            CFNotificationCenterRemoveObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(old).toOpaque(),
-                                               CFNotificationName(name as CFString), nil)
+            old.f = f
+            return
         }
+        let box = Box(f)
         boxes[name] = box
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(box).toOpaque(), { _, observer, _, _, _ in
             guard let observer else { return }
             let box = Unmanaged<Box>.fromOpaque(observer).takeUnretainedValue()
-            DispatchQueue.main.async { box.f() }
+            DispatchQueue.main.async {
+                let callback = IPC.lock.withLock { box.f }
+                callback()
+            }
         }, name as CFString, nil, .deliverImmediately)
     }
 }

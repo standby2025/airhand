@@ -14,9 +14,11 @@ The UI follows the system language (Chinese / English), dark theme.
 
 ## Remote
 
-**Multiple servers**: configure the primary server under **Settings → Server**, then tap **Add server** and enter `host:port` and optionally a label and certificate fingerprint. Switch servers above the connection modes on **Remote**. Airhand remembers your selection and keeps devices and certificates separate, even when two servers use the same control code. Open sessions and reconnects keep their original server. **Share** always uses the primary server.
+**[LAN connections](usage.md#lan-connections)**: select LAN and type the displayed `IP:port` or scan the QR code. First use still requires the LAN pairing code. To host, allow Local Network access in the foreground before starting the system screen broadcast. No relay is required; hosting remains view only.
 
-Tap a server in Settings to edit it or remove an additional server. Close its sessions before changing the address or fingerprint or removing it. Stop sharing before editing the primary server. Removing a server clears its certificate record; saved devices reappear when you add the same address again.
+**Multiple servers**: add up to 16 servers in **Settings**. Enter `host:port` and optionally a label and certificate fingerprint. All entries are peers. The selection on **Remote** only chooses the server for new connections and the device list. Open sessions and reconnects keep their original server. The same control code on two servers identifies two different devices.
+
+Close the remote sessions on a server before changing its address or fingerprint or removing it. You can remove any entry, including the last. Removing or replacing an address deletes its certificate and local host credentials. Saved remote devices reappear if you add that address again. Adding a server does not enable sharing.
 
 - Choose a connection type, then enter or paste a **6-digit control code**. The sixth digit starts the connection. Tap **Cancel** to stop it. If the field already contains a complete code, changing the mode won't retry it; tap **Connect** to try again. The remote screen opens once connected. Errors appear below the field.
 - **Pairing code**: the first connection to a device asks for the 6-digit pairing code it shows; afterwards it remembers this iPhone / iPad. If its identity changed (reinstalled, or impersonated) you pair again
@@ -61,18 +63,20 @@ Two **input modes** (switch any time in the menu; the default is set in Settings
 
 To drag multiple files in trackpad mode, move the pointer over any selected file **without tapping first**. Hold for about 0.35 seconds, then slide. Lift your finger to drop the files. Devices with haptic feedback give a light tap when you can start dragging.
 
+Choose **Stream resolution** in Settings or the session quality menu. **Auto** fits the view in physical pixels up to the preset limit once rotation or split-screen resizing settles. It ignores the keyboard and doesn't resize an extended display. You can also select a fixed short-side cap or **Native** for no cap. The Native preset selects Native; other presets select Auto. Host and decoder limits still apply.
+
 After zooming in, Airhand asks the remote for a sharper picture once your fingers stop (720p / 1080p / 1440p / 4K steps, up to the remote's native resolution), and goes back to the quality setting when you zoom out.
 
 - **Keyboard**: the picture shrinks above it; an extra row has Esc, Tab, Ctrl, Alt, Shift, Win (⌘ for Macs), arrows, Home / End, PgUp / PgDn, Del, F1–F12. Modifiers are sticky: tap once for the next key, twice to lock. IME composition (pinyin…) shows above the row and is sent when committed
 - **Hardware keyboard**: physical keys are sent as key down / up (hold W in a game). Shortcuts the system keeps (⌘Tab, ⌘Space, Globe) can't be passed — use the shortcuts page
 - **Mouse / trackpad (iPad)**: move, left / right / middle / side buttons and the wheel map to the remote; the remote's cursor shape is drawn locally. When the remote hides its cursor (games) or “Lock mouse” is on, the pointer is **locked** and raw movement is sent; hold Esc to release (iPadOS only allows pointer lock in full screen)
 - Phones show the supported **Back / Home / Recents** keys below the picture unless the keyboard is open. **Input → Keyboard** lists phone system actions or shortcuts for the remote computer's OS
-- For a remote computer, the shortcuts page lets you add your own key combinations, change them with the pencil, reorder them after tapping Edit, and delete the ones you added. The list is saved on this iPhone or iPad separately for each remote OS (Mac uses ⌘C for Copy, Windows and Linux use Ctrl+C); built-in shortcuts added in later versions show up at the end
+- For a remote computer, the shortcuts page lets you add your own key combinations, change them with the pencil, reorder them after tapping Edit, and delete the ones you added. The list is saved on this iPhone or iPad separately for each remote OS (Mac uses ⌘C for Copy, Windows and Linux use Ctrl+C)
 - With the keyboard open for a remote computer, **Shortcuts** at the right end of the extra keys row swaps the system keyboard for the same list as buttons (with Add and Edit), at the keyboard's height; it turns into **Keyboard**, which switches back. The extra keys stay above both
 - **Clipboard**: text copied on the remote lands in this device's clipboard; the menu can send this device's text to the remote clipboard or type it (iOS asks once to allow pasting)
 - **Files**: files copied on the remote show a prompt; “Save to Files” transfers them into Files › On My iPhone › Airhand. “Send files” puts files from this device on the remote clipboard to paste there (only a list is sent until pasted)
 - **Sound** with adaptive jitter buffer; **A/V sync** for videos; **microphone** forwarding to Windows, macOS 14.2+ and Linux hosts, with system echo cancellation
-- **Privacy mode** (Windows and Mac hosts): for automatic activation, choose **Settings → This device → Privacy mode → Turn on when remote desktop starts** on the **host computer**. You can still switch it on or off from your phone. Wait until the page reports that privacy mode is on. A failure also pops up a message. See [Usage → Privacy mode](usage.md#privacy-mode)
+- **Privacy mode** (Windows and Mac hosts): for automatic activation, choose **Share this device → Privacy mode → On desktop connection** on the **host computer**. You can still switch it on or off from your phone. Wait until the page reports that privacy mode is on. A failure also pops up a message. See [Usage → Privacy mode](usage.md#privacy-mode)
 - A quick trip to another app keeps the session; after a longer time in the background iOS suspends the app and the session reconnects when you return (with its resume token — no pairing code needed). On the home page the picture drops to 5 fps; the card at the top returns to it
 
 **[Windows virtual display settings](usage.md#windows-virtual-display-settings)**: in the session menu, choose **Quick → Virtual display settings**. For isolation and headless desktops, follow the iPhone or iPad’s orientation, choose a preset or enter a size. Adjust Windows scale separately. Choose the size before enabling isolation when possible. The privacy screen does not switch monitors.
@@ -95,11 +99,11 @@ Gamepads connected to the iPhone / iPad (Xbox, PlayStation, Switch Pro, MFi) are
 
 ## Share
 
-Tap **Start sharing the screen** on the Share page and choose “Start Broadcast” in the system sheet. Then:
+Enable sharing separately for each server you want to use. This choice is independent of **Remote** and does not start recording. Tap **Start sharing the screen** on the Share page and choose “Start Broadcast” in the system sheet. All enabled servers use one ReplayKit broadcast and show the same screen.
 
-- The **control code** (fixed until you change it) and **pairing code** are shown large, with copy and share
-- A **notification** appears when a device connects (who, from which IP, safety code); “Viewing this device” lists them, with **Disconnect all**
-- Pairing code, forgetting paired devices and changing the control code work like on computers and Android
+- Each server has its own **control code**, **pairing code**, paired devices and viewer list. Check the server address before sending an invitation. Changing codes, forgetting devices or disconnecting viewers for one server leaves the others alone.
+- Enabling another server during a broadcast makes the screen available there immediately after confirmation. Turning one off disconnects its viewers and preserves its codes and pairings. Turning off the last one ends the broadcast.
+- A notification identifies each connection. You can disconnect viewers on one server or all servers.
 - Viewers can only **watch** (iOS doesn't allow injecting touches) and hear what this device plays (never the microphone); controllers show “view only”
 - Landscape screens are rotated upright; a still screen isn't encoded, with a few refinement frames for sharp text
 - Sharing runs in the system **broadcast upload extension**, so it keeps going in other apps (red recording indicator in the status bar). Stop it from the Share page or the red indicator
@@ -108,11 +112,11 @@ Tap **Start sharing the screen** on the Share page and choose “Start Broadcast
 
 Like computers and Android, Airhand checks GitHub Releases ([sqlpxc/airhand](https://github.com/sqlpxc/airhand/releases)) for new versions. The options are under About in Settings: **Update channel** (**Stable** by default; **Pre-release** also announces the `-rc.N` versions being tested, and switching back to stable doesn't downgrade), **Check automatically** (on by default: when you return to Airhand, at most every 6 hours, announcing a new version once) and Check for updates.
 
-iOS doesn't let apps install updates themselves, and the released IPA has no real signature: when there's a new version, Download opens the release page; re-sign the IPA and install it over the old one like the first time (settings and saved devices are kept). Only released IPAs check for updates; your own builds have no update options by default, see [Building → Updates](building.md#updates).
+iOS doesn't let apps install updates themselves, and the released IPA has no real signature: when there's a new version, Download opens the release page. Re-sign the IPA and install it in place to keep settings and saved devices. Only released IPAs check for updates; your own builds have no update options by default, see [Building → Updates](building.md#updates).
 
 ## Data
 
-Settings, saved devices, the end-to-end identity, control code, pairing state and game layouts live in the App Group (`group.app.airhand.ios`) container, readable only by Airhand and its broadcast extension, not backed up, deleted with the app. Received files are in the app's Documents/Airhand (visible in Files). Logs go to the system log (subsystem `app.airhand`).
+Airhand (`app.airhand.ios`) and its broadcast extension (`app.airhand.ios.broadcast`) share the private App Group `group.app.airhand.ios`. It holds settings, saved devices, the controller identity, each server’s host identity, control code, reclaim secret and pairing state, and game layouts. These are not backed up and are deleted with the app. Received files are in the app's Documents/Airhand (visible in Files). Logs go to the system log (subsystem `app.airhand`).
 
 ## Building
 
@@ -121,12 +125,12 @@ On a Mac with Xcode 27+ (which needs Apple silicon and macOS 26.6 or later; the 
 ```bash
 cd ios
 # IPA without a real signature (ad-hoc signed, entitlements included): build/Airhand.ipa
-AIRHAND_SERVER=relay.example.com:4433 AIRHAND_SERVER_FP=<fingerprint> scripts/build-ipa.sh
+AIRHAND_SERVER=relay.example.com:4433 AIRHAND_SERVER_FP="<fingerprint>" scripts/build-ipa.sh
 # Signed with your Apple developer account (signed in to Xcode): build/export/Airhand.ipa
-TEAM_ID=<team id> EXPORT_METHOD=development AIRHAND_SERVER=... AIRHAND_SERVER_FP=... scripts/build-ipa.sh
+TEAM_ID="<team id>" EXPORT_METHOD=development AIRHAND_SERVER=... AIRHAND_SERVER_FP=... scripts/build-ipa.sh
 ```
 
-`EXPORT_METHOD` can also be `ad-hoc`, `app-store-connect` (TestFlight / App Store) or `enterprise`. For development, run `xcodegen generate` and open `ios/Airhand.xcodeproj`; a build phase compiles the Rust core (`ios/native`), including the native terminal emulator, for the current SDK with `scripts/build-rust.sh`.
+`EXPORT_METHOD` can also be `ad-hoc`, `app-store-connect` (TestFlight / App Store) or `enterprise`. For development, run `xcodegen generate` in `ios/` and open `Airhand.xcodeproj`. A build phase runs `scripts/build-rust.sh` to compile the C ABI wrapper in `native/` and the shared `airhand-mobile` and `airhand-terminal` crates for the current SDK.
 
 iOS only runs signed apps: use your developer account, Xcode with a free Apple ID (re-install every 7 days; if the App Group capability isn't available, remote control still works but sharing doesn't), or re-sign the unsigned IPA with tools like Sideloadly / AltStore (the app and its extension must share one App Group).
 
@@ -134,24 +138,33 @@ iOS only runs signed apps: use your developer account, Xcode with a free Apple I
 
 - **One network stack**: `crates/airhand-mobile` is the phone core shared by Android and iOS (controller service wrapper, the host's server connection and sessions, flow and bitrate control, clipboard files). Android wraps it with JNI in `android/native`; iOS with a C ABI in `ios/native` (`include/airhand.h`, `import AirhandCore` in Swift). Commands and events are JSON as on Android; media packets are handed over without copying; Rust never calls back into Swift — Swift threads `poll`
 - **Controller** logic mirrors Android (`RemoteSession.swift` ↔ `RemoteSession.kt`): reconnects, waiting for offline hosts, revoked tokens, background frame rate, sharper picture when zoomed
-- **Video**: Annex-B → length-prefixed, parameter sets → format description (av1C built from the AV1 sequence header), `VTDecompressionSession` in real-time mode, decoded frames marked display-immediately on an `AVSampleBufferDisplayLayer`. Acknowledged when submitted to the decoder (in the bounded wait queue with A/V sync). Codecs follow what this device decodes in hardware (AV1 > HEVC > H.264)
+- **Video**: prefer RIV, then AV1, HEVC and H.264. Rust decodes the desktop and only dirty pixels update the Metal texture. `VTDecompressionSession` decodes the video layer synchronously. Core Image composites cropped video; full-screen pictures go directly to `AVSampleBufferDisplayLayer`. Resume at a keyframe after losing a dependency or the display.
+- **RIV sharing**: VideoToolbox handles continuous full-screen motion. To bound broadcast extension memory, hybrid still-image refinement is limited to 1,048,576 pixels. Larger captures stay on the video path. With no common video codec the host scales to roughly a megapixel for lossless-only transmission.
 - **Audio**: Opus via AudioToolbox, the same jitter buffer / drift / A/V sync algorithm as Android and the web console; one `AVAudioEngine` for playback and microphone (needed for echo cancellation)
 - **Input**: gestures (`Gestures.swift` = `Gestures.kt`), soft keyboard (hidden text field, waits for IME composition), hardware keys (HID usage → `KeyboardEvent.code`), mouse (`GCMouse` raw deltas, hover position, pointer lock), game controls — all become protocol input events, coalesced every 8 ms
 - **Host** runs in the broadcast extension: `Shared/HostRunner.swift` rotates ReplayKit frames upright, scales to the requested short side, encodes with VideoToolbox (H.264 / HEVC, low latency, no B-frames, keyframes only on demand) and encodes app audio as 20 ms Opus packets; flow control, bitrate and keyframes are decided by Rust's `VideoHub` (same as the Android host). The extension memory limit (~50 MB) keeps buffers minimal
-- **App ↔ extension**: shared settings / identity / code / pairing files in the App Group; live state in `host-live.json`, commands in `host-command.json`, each side nudged with Darwin notifications
+- **App ↔ extension**: the app writes settings in the App Group. `host-profiles.json` holds per-server credentials and trust, and `host-live.json` holds the broadcast heartbeat, registrations and command queue. Both processes lock updates and use Darwin notifications to signal changes. Commands and events are checked against the current registration, not just its address.
 - The host reports the new protocol platform `ios`; desktop, web and Android controllers hide mouse modes and show “view only”
 
 ## Testing
 
 ```bash
-cargo test                       # repository root: protocol, link, mobile core, server
+cargo test --locked              # repository root: protocol, link, mobile core, terminal, relay
 cd ios && xcodegen generate && xcodebuild -project Airhand.xcodeproj -scheme Airhand -sdk iphonesimulator \
   -destination 'platform=iOS Simulator,name=iPhone 17' test   # Swift unit tests incl. the shared protocol fixture
 ```
 
-End to end without devices: run a server and the simulated host (`ios/native`: `cargo run --release --example fake_host`, a color test pattern encoded with OpenH264 through the same network code as an iPhone host), then `ios/scripts/sim-run.sh -AirhandConnect <code> -AirhandPairing <pairing>`. Debug builds also accept `-AirhandSelfTest 1` (scripted gestures and typing, check the inputs `fake_host` prints), `-AirhandNoTips 1`, `-AirhandOpenMenu 1`, `-AirhandKeyboard 1`, `-AirhandGame 1`, `-AirhandEditGame 1`, `-AirhandTab share|settings`.
+To test the controller without a device, start a [local test relay](development.md#tests). From the **repository root**, run the shared example `crates/airhand-mobile/examples/synthetic_host.rs`. It sends an OpenH264 color pattern through the same network code as an iPhone host.
 
-The simulator has no screen broadcast: `-AirhandHostSelfTest 1` runs the same `HostRunner` with a synthetic picture and a 440 Hz tone; connect with the protocol-level controller in `android/native` (`cargo run --release --example probe -- <code> 8 --audio --pairing <pairing> --server 127.0.0.1:4433`) or with a second simulator.
+```bash
+cargo run --locked --release -p airhand-mobile --features synthetic-host --example synthetic_host -- --server 127.0.0.1:4433
+# In another terminal at the repository root, substitute the codes printed above:
+ios/scripts/sim-run.sh -AirhandConnect "<code>" -AirhandPairing "<pairing>"
+```
+
+Debug builds also accept `-AirhandSelfTest 1` (scripted gestures and typing, check the inputs `synthetic_host` prints), `-AirhandNoTips 1`, `-AirhandOpenMenu 1`, `-AirhandKeyboard 1`, `-AirhandGame 1`, `-AirhandEditGame 1`, `-AirhandTab share|settings`.
+
+The simulator has no screen broadcast: `-AirhandHostSelfTest 1` runs the same `HostRunner` with a synthetic picture and a 440 Hz tone; connect with the protocol-level controller in `android/native` (`cargo run --release --example probe -- "<code>" 8 --audio --pairing "<pairing>" --server 127.0.0.1:4433`) or with a second simulator.
 
 ## Known limitations
 
@@ -163,5 +176,5 @@ The simulator has no screen broadcast: `-AirhandHostSelfTest 1` runs the same `H
 - Pointer lock only on iPad in full screen
 - ⌘Tab, ⌘Space, Globe and similar shortcuts are kept by the system
 - Reading this device's clipboard (Input → Clipboard) shows iOS's paste prompt once
-- Direct LAN connections need the “Local Network” permission; without it everything goes through the relay (or public IPv6)
+- LAN connections require Local Network permission. They never fall back to a relay. Control-code sessions can still use the relay or another reachable path.
 - On IPv6-only networks (NAT64), use a host name for the server: iOS doesn't synthesize NAT64 addresses for IPv4 literals

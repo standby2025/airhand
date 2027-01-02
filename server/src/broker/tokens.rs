@@ -90,7 +90,7 @@ impl Broker {
     ///   服务器重启之后也认得，被控端不在线也能验证（[`Broker::vouches`]）；
     /// * 后一半由控制码和被控端的密钥算出（[`token_auth`]）：密钥只有服务器和被控端知道，所以只能从服务器那里得到，
     ///   也不能从它反推出密钥（取回控制码要用）。被控端取回控制码时密钥不变，凭证仍然有效（包括服务器重启之后）；
-    ///   换了密钥（[`ClientMsg::Rekey`]）就作废了。
+    ///   换了密钥（[`airhand_proto::signal::ClientMsg::Rekey`]）就作废了。
     pub(super) fn resume_token(&self, code: u32, secret: &[u8; 16]) -> ResumeToken {
         let mut t = [0u8; 16];
         t[..8].copy_from_slice(&token_proof(&self.key, code));

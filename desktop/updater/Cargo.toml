@@ -1,0 +1,46 @@
+[package]
+name = "airhand-updater"
+description = "Airhand desktop update settings and optional update worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Reading update preferences does not require the HTTP client or installers.
+runtime = [
+    "dep:base64", "dep:hex", "dep:rand", "dep:ring", "dep:rustls", "dep:semver",
+    "dep:serde_json", "dep:sha2", "dep:tokio", "dep:tracing", "dep:ureq",
+    "dep:libc", "dep:rustix", "dep:windows",
+]
+
+[dependencies]
+airhand-paths.workspace = true
+serde = { version = "1", features = ["derive"] }
+url = "2"
+
+base64 = { version = "0.23", optional = true }
+hex = { version = "0.4", optional = true, default-features = false, features = ["alloc"] }
+rand = { version = "0.9", optional = true }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "logging"] }
+semver = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+tokio = { version = "1", optional = true, features = ["sync"] }
+tracing = { version = "0.1", optional = true }
+ureq = { version = "3.6", optional = true, default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+rustix = { version = "1", features = ["fs"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "3.6", optional = true, default-features = false, features = ["win-system-proxy"] }
+windows = { version = "0.62", optional = true, features = [
+    "Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
+    "Win32_System_Com", "Win32_System_Registry",
+    "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"

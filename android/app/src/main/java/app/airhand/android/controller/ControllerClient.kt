@@ -6,24 +6,36 @@ import android.os.Looper
 import android.util.Log
 import app.airhand.android.core.Native
 import app.airhand.android.core.Problem
+import app.airhand.android.core.RoutePolicy
 import app.airhand.android.core.ServerState
 import app.airhand.android.data.DeviceStore
+import app.airhand.android.data.Lan
 import app.airhand.android.data.SavedDevice
 import app.airhand.android.data.SettingsStore
 import app.airhand.android.data.relay
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import kotlin.concurrent.thread
+
+/** 没有中转也能启动局域网控制端；绝不借用上次中转的证书或指纹。 */
+internal fun SettingsStore.controllerConfig(address: String, os: String): JSONObject? {
+    val relay = if (address == Lan.SERVER) null else value.relay(address) ?: return null
+    return JSONObject()
+        .put("server", address)
+        .put("fingerprint", relay?.fingerprint.orEmpty())
+        .put("trust", relay?.trustJson() ?: JSONObject.NULL)
+        .put("name", deviceName())
+        .put("os", os)
+        .put("identity", controllerIdentity())
+}
 
 /**
  * 控制端与中转服务器的连接（Rust 的 `ControllerService`）：应用在前台、或者有会话时保持连接，
@@ -31,6 +43,8 @@ import kotlin.concurrent.thread
  */
 class ControllerClient(private val settings: SettingsStore, val address: String, private val devices: DeviceStore) {
     private val lock = Any()
+    private val lan get() = address == Lan.SERVER
+    internal val route get() = if (lan) RoutePolicy.AUTO else settings.value.route
 
     @Volatile
     private var handle = 0L
@@ -58,10 +72,13 @@ class ControllerClient(private val settings: SettingsStore, val address: String,
         if (handle != 0L) Native.ctlCall(handle, command.toString())
     }
 
-    private val _hostOnline = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    // 会话线程直接收到通知，不经过可能合并状态或丢掉上线通知的 UI 队列。
+    private val sessions = mutableSetOf<SessionConnection>()
 
-    /** 在等的被控端（6 位控制码）重新上线了 */
-    val hostOnline: SharedFlow<String> = _hostOnline.asSharedFlow()
+    private fun setServerLocked(state: ServerState) {
+        _server.value = state
+        sessions.forEach { it.relay(handle, state) }
+    }
 
     private val _pendingActions = MutableStateFlow<Set<String>>(emptySet())
     val pendingActions = _pendingActions.asStateFlow()
@@ -92,26 +109,32 @@ class ControllerClient(private val settings: SettingsStore, val address: String,
     }
 
     /** 应用进入 / 离开前台 */
-    fun setForeground(fg: Boolean) = synchronized(lock) {
+    fun setForeground(fg: Boolean, stopIdle: Boolean = false) = synchronized(lock) {
+        if (disposed) return@synchronized
         foreground = fg
         if (fg) {
             main.removeCallbacks(stopLater)
             startLocked()
         } else if (users == 0) {
             main.removeCallbacks(stopLater)
-            main.postDelayed(stopLater, IDLE_STOP_MS)
+            if (stopIdle) stopLocked() else main.postDelayed(stopLater, IDLE_STOP_MS)
         }
         refreshPresenceLocked()
     }
 
     /** 会话开始用这条连接（会话结束时 [release]） */
-    fun acquire() = synchronized(lock) {
+    internal fun acquire(session: SessionConnection? = null) = synchronized(lock) {
         users++
         main.removeCallbacks(stopLater)
         startLocked()
+        if (session != null) {
+            sessions += session
+            session.relay(handle, _server.value)
+        }
     }
 
-    fun release() = synchronized(lock) {
+    internal fun release(session: SessionConnection? = null) = synchronized(lock) {
+        if (session != null) sessions -= session
         users = (users - 1).coerceAtLeast(0)
         if (users == 0 && !foreground) {
             main.removeCallbacks(stopLater)
@@ -127,26 +150,18 @@ class ControllerClient(private val settings: SettingsStore, val address: String,
     }
 
     private fun startLocked() {
-        if (disposed || handle != 0L) return
-        val s = settings.value.relay(address) ?: return
-        val cfg = JSONObject()
-            .put("server", s.server)
-            .put("fingerprint", s.fingerprint)
-            .put("trust", s.trustJson())
-            .put("name", settings.deviceName())
-            .put("os", osName())
-            // 本机的端到端加密身份：配对过的电脑靠它认出本机
-            .put("identity", settings.identity())
+        if (disposed || address.isEmpty() || handle != 0L) return
+        val cfg = settings.controllerConfig(address, osName()) ?: return
         val h = try {
             Native.ctlStart(cfg.toString())
         } catch (e: IllegalArgumentException) {
             Log.w(TAG, "can't start the controller: ${e.message}")
-            _server.value = ServerState.Disconnected(Problem("failed", e.message))
+            setServerLocked(ServerState.Disconnected(Problem("failed", e.message)))
             return
         }
         handle = h
-        _server.value = ServerState.Connecting
-        presenceJob = CoroutineScope(Dispatchers.Default).launch {
+        setServerLocked(ServerState.Connecting)
+        if (!lan) presenceJob = CoroutineScope(Dispatchers.Default).launch {
             devices.flow.collect {
                 synchronized(lock) { if (handle == h) refreshPresenceLocked() }
             }
@@ -162,7 +177,7 @@ class ControllerClient(private val settings: SettingsStore, val address: String,
         presenceJob = null
         refreshPresenceLocked()
         Native.ctlStop(h)
-        _server.value = ServerState.Connecting
+        setServerLocked(ServerState.Connecting)
     }
 
     private fun pump(h: Long) {
@@ -172,19 +187,30 @@ class ControllerClient(private val settings: SettingsStore, val address: String,
             when (e.optString("type")) {
                 "server" -> synchronized(lock) {
                     if (handle == h) {
-                        _server.value = ServerState.parse(e.getJSONObject("state"))
+                        setServerLocked(ServerState.parse(e.getJSONObject("state")))
                         refreshPresenceLocked()
                     }
                 }
                 "devicePresence" -> synchronized(lock) {
                     if (handle == h) presence.snapshot(e)
                 }
-                "hostOnline" -> _hostOnline.tryEmit(e.optInt("code").toString())
-                // 第一次连上服务器：记下它的证书指纹（不重新连接）
-                "serverTrust" -> synchronized(lock) {
-                    if (handle == h && e.optString("server") == address) settings.learnTrust(address, e.optString("fp"))
+                "hostOnline" -> synchronized(lock) {
+                    if (handle == h) {
+                        val code = e.optInt("code").toString()
+                        sessions.forEach { it.hostOnline(code) }
+                    }
                 }
-                "identity" -> settings.learnIdentity(e.optString("key"))
+                // 仅阻塞这个地址的后台事件线程。先与主线程上的设置编辑、共享端首次信任串行，
+                // 再处理 connected，避免信任冲突的连接唤醒等待中的会话。
+                "serverTrust" -> if (!lan && e.optString("server") == address) runBlocking(Dispatchers.Main.immediate) {
+                    synchronized(lock) {
+                        if (handle == h && !disposed && !settings.learnTrust(address, e.optString("fp"))) {
+                            // 若被控端先记住了另一张证书，必须按已保存的指纹重新验证。
+                            stopLocked()
+                            if (foreground || users > 0) startLocked()
+                        }
+                    }
+                }
             }
         }
     }

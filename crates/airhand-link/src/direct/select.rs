@@ -111,7 +111,7 @@ impl Selector {
             policy,
             relay: Path::default(),
             direct: Path::default(),
-            media: Via::Relay,
+            media: Via::Primary,
             better_since: None,
             hold_until: None,
             used_direct: false,
@@ -160,7 +160,7 @@ impl Selector {
 
     fn path(&self, via: Via) -> &Path {
         match via {
-            Via::Relay => &self.relay,
+            Via::Primary => &self.relay,
             Via::Direct => &self.direct,
         }
     }
@@ -168,7 +168,7 @@ impl Selector {
     /// `via` 上的探测弹回来了，用了 `rtt_ms`
     pub fn sample(&mut self, via: Via, rtt_ms: f64, now: Instant) {
         match via {
-            Via::Relay => self.relay.sample(rtt_ms, now),
+            Via::Primary => self.relay.sample(rtt_ms, now),
             Via::Direct => self.direct.sample(rtt_ms, now),
         }
     }
@@ -177,11 +177,11 @@ impl Selector {
     /// 不管现在走的是哪条路都是一次"断了"：丢了的帧要靠关键帧补上，码率控制也不能再等它们的确认
     pub fn broken(&mut self, now: Instant) -> Switch {
         self.direct.last = None;
-        self.media = Via::Relay;
+        self.media = Via::Primary;
         self.better_since = None;
         self.hold_until = Some(now + HOLD_AFTER_LOSS);
         Switch {
-            to: Via::Relay,
+            to: Via::Primary,
             lost: true,
         }
     }
@@ -193,7 +193,7 @@ impl Selector {
         }
         let direct_alive = self.direct.alive(now);
         let (to, lost) = match self.media {
-            Via::Direct if !direct_alive => (Via::Relay, true),
+            Via::Direct if !direct_alive => (Via::Primary, true),
             Via::Direct if self.policy == RoutePolicy::PreferDirect => return None,
             Via::Direct => {
                 let (Some(d), Some(r)) = (self.direct.rtt(), self.relay.rtt()) else {
@@ -208,9 +208,9 @@ impl Selector {
                 if now.saturating_duration_since(since) < SWITCH_BACK_AFTER {
                     return None;
                 }
-                (Via::Relay, false)
+                (Via::Primary, false)
             }
-            Via::Relay => {
+            Via::Primary => {
                 let held = self.hold_until.is_some_and(|t| now < t);
                 let Some(d) = self.direct.rtt().filter(|_| direct_alive && !held) else {
                     self.better_since = None;
@@ -259,7 +259,7 @@ mod tests {
         for _ in 0..ticks {
             *now += PROBE_EVERY;
             if let Some(r) = relay {
-                s.sample(Via::Relay, r, *now);
+                s.sample(Via::Primary, r, *now);
             }
             if let Some(d) = direct {
                 s.sample(Via::Direct, d, *now);
@@ -291,7 +291,7 @@ mod tests {
         );
         assert_eq!(
             run(&mut prefer, &mut now, 5, Some(8.), None),
-            [to(Via::Relay, true)]
+            [to(Via::Primary, true)]
         );
         assert_eq!(prefer.report(2, now).state, PathState::Lost);
         assert_eq!(prefer.report(2, now).direct_us, None);
@@ -326,7 +326,7 @@ mod tests {
         let mut s = Selector::default();
         let mut now = Instant::now();
         assert!(run(&mut s, &mut now, 40, Some(30.0), Some(60.0)).is_empty());
-        assert_eq!(s.media(), Via::Relay);
+        assert_eq!(s.media(), Via::Primary);
     }
 
     /// 画面走的直连上排着队（码率控制允许的那几十毫秒）：不算直连变慢，不换回中转
@@ -357,7 +357,7 @@ mod tests {
         let early = run(&mut s, &mut now, SAMPLES - 1, Some(50.0), Some(90.0));
         assert!(early.is_empty(), "{early:?}");
         let switches = run(&mut s, &mut now, ticks, Some(50.0), Some(90.0));
-        assert_eq!(switches, [to(Via::Relay, false)]);
+        assert_eq!(switches, [to(Via::Primary, false)]);
         // 又快回来了：不会马上换回去，过一会儿才换
         let quick = run(&mut s, &mut now, 4, Some(50.0), Some(20.0));
         assert!(quick.is_empty(), "{quick:?}");
@@ -373,7 +373,7 @@ mod tests {
         run(&mut s, &mut now, 3, Some(50.0), Some(20.0));
         assert_eq!(s.media(), Via::Direct);
         let switches = run(&mut s, &mut now, 4, Some(50.0), None);
-        assert_eq!(switches, [to(Via::Relay, true)]);
+        assert_eq!(switches, [to(Via::Primary, true)]);
         // 很快又通了：先等 HOLD_AFTER_LOSS
         let ticks = (HOLD_AFTER_LOSS.as_millis() / PROBE_EVERY.as_millis()) as usize;
         let held = run(&mut s, &mut now, ticks - 4, Some(50.0), Some(20.0));
@@ -381,9 +381,9 @@ mod tests {
         let back = run(&mut s, &mut now, 20, Some(50.0), Some(20.0));
         assert_eq!(back, [to(Via::Direct, false)]);
         // 往直连上写失败：也一样；已经在中转上了也算（写任务丢掉了直连上的帧）
-        assert_eq!(s.broken(now), to(Via::Relay, true));
-        assert_eq!(s.media(), Via::Relay);
-        assert_eq!(s.broken(now), to(Via::Relay, true));
+        assert_eq!(s.broken(now), to(Via::Primary, true));
+        assert_eq!(s.media(), Via::Primary);
+        assert_eq!(s.broken(now), to(Via::Primary, true));
         assert!(run(&mut s, &mut now, 4, Some(50.0), Some(20.0)).is_empty());
     }
 

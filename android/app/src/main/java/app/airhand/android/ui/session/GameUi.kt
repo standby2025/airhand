@@ -664,8 +664,8 @@ private val StickKinds: List<Triple<List<String>, PadStick?, String?>> = listOf(
     Triple(GameBind.WASD, null, "W A S D"),
     Triple(GameBind.ARROWS, null, "↑ ← ↓ →"),
     Triple(GameBind.DPAD, null, null),
-    Triple(GameBind.WASD, PadStick.LEFT, null),
-    Triple(GameBind.WASD, PadStick.RIGHT, null),
+    Triple(emptyList(), PadStick.LEFT, null),
+    Triple(emptyList(), PadStick.RIGHT, null),
 )
 
 private fun stickKindTitle(analog: PadStick?): Int = when (analog) {
@@ -789,8 +789,8 @@ internal fun KeyPicker(
                         KeyCap(stringResource(R.string.game_stick) + " · WASD") { onStick(GameBind.WASD, null) }
                         KeyCap(stringResource(R.string.game_stick) + " · ↑←↓→") { onStick(GameBind.ARROWS, null) }
                         KeyCap(stringResource(R.string.game_pad_dpad)) { onStick(GameBind.DPAD, null) }
-                        KeyCap(stringResource(R.string.game_pad_left_stick)) { onStick(GameBind.WASD, PadStick.LEFT) }
-                        KeyCap(stringResource(R.string.game_pad_right_stick)) { onStick(GameBind.WASD, PadStick.RIGHT) }
+                        KeyCap(stringResource(R.string.game_pad_left_stick)) { onStick(emptyList(), PadStick.LEFT) }
+                        KeyCap(stringResource(R.string.game_pad_right_stick)) { onStick(emptyList(), PadStick.RIGHT) }
                     }
                 }
                 GameKeys.groups.filter { !keyboardOnly || it.tokens.all(SavedShortcut::isKey) }.forEach { g ->

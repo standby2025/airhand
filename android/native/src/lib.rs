@@ -110,6 +110,86 @@ pub extern "system" fn Java_app_airhand_android_core_Native_checkFingerprint(
 
 // ───────────────────────────── 控制端 ─────────────────────────────
 
+// Each VideoDecoder owns a dedicated HandlerThread. Never pin an ART array
+// during Core decode, nor keep a global decoder lock across independent sessions.
+#[derive(Default)]
+struct Riv {
+    input: Vec<u8>,
+    decoder: airhand_mobile::riv::Decoder,
+}
+
+thread_local! {
+    static RIV: std::cell::RefCell<Riv> = Default::default();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_rivReset(_: JNIEnv, _: JClass) {
+    RIV.with(|r| *r.borrow_mut() = Riv::default());
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_rivDecode(
+    env: JNIEnv,
+    _: JClass,
+    data: JByteArray,
+    offset: jint,
+    len: jint,
+    key: jboolean,
+    w: jint,
+    h: jint,
+    mask: jint,
+    update: JIntArray,
+) -> jboolean {
+    guard(JNI_FALSE, || {
+        RIV.with(|r| {
+            if offset < 0
+                || len <= 0
+                || len as usize > media::MAX_VIDEO_PACKET
+                || offset.saturating_add(len) > env.get_array_length(&data).unwrap_or_default()
+                || env.get_array_length(&update).unwrap_or_default() != 12
+            {
+                return JNI_FALSE;
+            }
+            let Riv { input, decoder } = &mut *r.borrow_mut();
+            input.resize(len as usize, 0);
+            // JNI jbyte has identical size and alignment to u8.
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(input.as_mut_ptr().cast(), input.len()) };
+            if env.get_byte_array_region(data, offset, dst).is_err() {
+                return JNI_FALSE;
+            }
+            let Ok(fields) =
+                decoder.decode(key != JNI_FALSE, w as usize, h as usize, mask as u8, input)
+            else {
+                return JNI_FALSE;
+            };
+            if env.set_int_array_region(update, 0, &fields).is_ok() {
+                JNI_TRUE
+            } else {
+                JNI_FALSE
+            }
+        })
+    })
+}
+
+/// Only borrowed for a synchronous glTexSubImage2D on the same thread.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_rivPixels(
+    mut env: JNIEnv,
+    _: JClass,
+) -> jni::sys::jobject {
+    RIV.with(|r| {
+        let state = r.borrow();
+        let pixels = state.decoder.pixels();
+        if pixels.is_empty() {
+            return std::ptr::null_mut();
+        }
+        unsafe { env.new_direct_byte_buffer(pixels.as_ptr().cast_mut(), pixels.len()) }
+            .map(|v| v.into_raw())
+            .unwrap_or_default()
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_airhand_android_core_Native_ctlStart(
     mut env: JNIEnv,
@@ -424,7 +504,9 @@ pub extern "system" fn Java_app_airhand_android_core_Native_hostStop(
     h: jlong,
 ) {
     let host = HOSTS.lock().unwrap().remove(&h);
-    drop(host);
+    if let Some(host) = host {
+        guard((), || host.stop());
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -536,6 +618,39 @@ pub extern "system" fn Java_app_airhand_android_core_Native_hostVideo(
             height.clamp(0, u16::MAX as i32) as u16,
         )
     });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_airhand_android_core_Native_hostRivScreen(
+    env: JNIEnv,
+    _: JClass,
+    h: jlong,
+    buf: JByteBuffer,
+    width: jint,
+    height: jint,
+    capture_us: jlong,
+    key: jboolean,
+    only_core: jboolean,
+) -> jboolean {
+    let Some(host) = host(h) else {
+        return JNI_FALSE;
+    };
+    if !(1..=4096).contains(&width) || !(1..=2304).contains(&height) {
+        return JNI_FALSE;
+    }
+    let Some(pixels) = direct_slice(&env, &buf, 0, width * height * 4) else {
+        return JNI_FALSE;
+    };
+    guard(JNI_FALSE, || {
+        host.video_hub().screen(
+            host::Pixels::Gl(pixels),
+            width as u16,
+            height as u16,
+            capture_us.max(0) as u64,
+            key != JNI_FALSE,
+            only_core != JNI_FALSE,
+        ) as jboolean
+    })
 }
 
 /// 一个 Opus 包

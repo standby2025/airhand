@@ -3,7 +3,7 @@
 
 use airhand_link::Problem;
 use airhand_link::controller::{
-    ConnectOptions, ControllerService, Frontend, SessionEvent, SessionUi, UiClosed, establish,
+    ClipboardMode, ConnectOptions, ControllerService, SessionEvent, SessionUi, UiClosed, establish,
 };
 use airhand_link::host::{Gate, HostStreams, Incoming, Request, Router};
 use airhand_link::lanes::open_lane;
@@ -25,6 +25,7 @@ use super::limits::{FAIL_LIMIT, limiter_key, registration_key};
 use super::registry::MAX_WAITING;
 use super::tokens::{ct_eq, hmac_sha256};
 use super::*;
+use crate::codes::temp_db;
 
 mod device_presence;
 mod relay_bench;
@@ -60,10 +61,12 @@ fn incoming(
     let (kick_tx, kick) = watch::channel(ByeReason::Kicked);
     let inc = Incoming {
         conn: host.conn.clone(),
-        router: router.clone(),
+        origin: airhand_link::host::Origin::Relay {
+            router: router.clone(),
+            code,
+        },
         session_id,
         init,
-        code,
         peer,
         kick,
         direct: None,
@@ -95,7 +98,10 @@ fn initiate(code: u32) -> (Initiator, Vec<u8>) {
 
 /// 回应这个被控端收到的会话请求：端到端握手、打开会话。会话一直开着，直到任务被中止
 fn answer(sig: Signal, code: u32) -> tokio::task::JoinHandle<()> {
-    let gate = KnownGate(Identity::generate());
+    answer_with_gate(sig, code, KnownGate(Identity::generate()))
+}
+
+fn answer_with_gate(sig: Signal, code: u32, gate: impl Gate) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut sessions = Vec::new();
         let mut buf = Vec::new();
@@ -113,6 +119,94 @@ fn answer(sig: Signal, code: u32) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+/// Exercise the actual relay refusal, handshake and re-entry from the saved
+/// device, not just the policy table or an individual platform's JSON parser.
+#[tokio::test]
+async fn revoked_resume_cannot_block_a_fresh_pairing_or_restart_an_automatic_connection() {
+    use airhand_link::controller::policy::Retry;
+    use airhand_link::host::{Pairing, PairingState, PairingStore};
+    struct NoUi;
+    impl SessionUi for NoUi {
+        fn packet(&self, _: Vec<u8>) -> Result<(), UiClosed> {
+            Ok(())
+        }
+        fn event(&self, _: SessionEvent) -> Result<(), UiClosed> {
+            Ok(())
+        }
+    }
+    impl PairingStore for NoUi {
+        fn changed(&self, _: &PairingState) {}
+    }
+    struct NeedsPairing(Identity, Pairing);
+    impl Gate for NeedsPairing {
+        fn identity(&self) -> Identity {
+            self.0.clone()
+        }
+        fn is_known(&self, key: &PublicKey) -> bool {
+            self.1.is_known(key)
+        }
+        fn begin_pairing(&self) -> Option<Box<dyn secure::PairingAttempt + '_>> {
+            self.1.begin()
+        }
+    }
+    let (broker, cfg) = start().await;
+    let (mut host, id) = register(&cfg, None).await;
+    let gate = NeedsPairing(Identity::generate(), Pairing::new(None, NoUi));
+    let pairing = gate.1.state().code;
+    let host_key = secure::hex(gate.0.public());
+    let stale = broker.resume_token(id.code, &id.secret);
+    write_msg(&mut host.send, &ClientMsg::Rekey { secret: id.secret })
+        .await
+        .unwrap();
+    assert!(matches!(next(&mut host).await, ServerMsg::Rekeyed { .. }));
+    let responder = answer_with_gate(host, id.code, gate);
+    let (tx, mut state) = watch::channel(airhand_link::ServerState::Connecting);
+    let svc = ControllerService::start(
+        Arc::new(cfg),
+        tokio::runtime::Handle::current(),
+        Arc::new(move |s| {
+            tx.send_replace(s);
+        }),
+        Arc::new(|_| {}),
+        Identity::generate(),
+    );
+    drop(
+        timeout(
+            Duration::from_secs(5),
+            state.wait_for(|s| *s == airhand_link::ServerState::Connected),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+    );
+    let code = id.code.to_string();
+    let connect = |automatic, pairing| {
+        svc.connect_with_policy(
+            &code,
+            ConnectOptions {
+                automatic,
+                pairing,
+                resume: Some(stale),
+                host_key: Some(host_key.clone()),
+                ..Default::default()
+            },
+            Arc::new(NoUi),
+            ClipboardMode::Events,
+        )
+    };
+    let auto = connect(true, None).await.unwrap_err();
+    assert_eq!((auto.reason, auto.recovery), (Problem::Kicked, Retry::Stop));
+    let manual = connect(false, None).await.unwrap_err();
+    assert_eq!(
+        (manual.reason, manual.recovery),
+        (Problem::PairingRequired, Retry::Stop)
+    );
+    let paired = connect(false, Some(pairing)).await.unwrap();
+    assert_eq!(paired.host_key, host_key);
+    assert_ne!(paired.resume.unwrap(), stale);
+    responder.abort();
 }
 
 #[test]
@@ -189,11 +283,7 @@ fn test_config(db: Option<std::path::PathBuf>) -> Config {
 
 /// 进程内的服务器（只监听 127.0.0.1），固定控制码只记在内存里
 async fn start() -> (Arc<Broker>, LinkConfig) {
-    start_with(None).await
-}
-
-async fn start_with(db: Option<std::path::PathBuf>) -> (Arc<Broker>, LinkConfig) {
-    start_cfg(test_config(db)).await
+    start_cfg(test_config(None)).await
 }
 
 fn test_endpoint() -> (quinn::Endpoint, CertificateDer<'static>) {
@@ -572,18 +662,31 @@ async fn resume_and_wait_for_the_host() {
         ConnectError::Revoked
     );
 
-    // 每条连接最多等 MAX_WAITING 个被控端；连接断开后全部忘掉
+    // A full subscription rejects new codes explicitly without orphaning
+    // existing waiters. Re-registering the same code is idempotent.
+    let mut pending = Vec::new();
     for i in 0..MAX_WAITING as u32 + 8 {
         let c = CODE_MIN + i;
         if c != code {
             let t = broker.resume_token(c, &[0; 16]);
-            assert_eq!(
-                ask(&mut stranger, 100 + i, c, Some(t)).await.unwrap_err(),
-                ConnectError::Offline
-            );
+            let answer = ask(&mut stranger, 100 + i, c, Some(t)).await.unwrap_err();
+            if pending.len() == MAX_WAITING {
+                assert_eq!(answer, ConnectError::RateLimited);
+            } else {
+                assert_eq!(answer, ConnectError::Offline);
+                pending.push((c, t));
+            }
         }
     }
     assert_eq!(waiter_count(&broker), MAX_WAITING);
+    let (first, token) = pending[0];
+    assert!(broker.waiters.lock().contains_key(&first));
+    assert_eq!(
+        ask(&mut stranger, 500, first, Some(token))
+            .await
+            .unwrap_err(),
+        ConnectError::Offline
+    );
     stranger.conn.close(VarInt::from_u32(0), b"");
     wait_until("the waiters are forgotten", || waiter_count(&broker) == 0).await;
 }
@@ -626,7 +729,7 @@ async fn controller_service_waits_for_the_host() {
                 ..Default::default()
             },
             Arc::new(NoUi),
-            Frontend::Browser,
+            ClipboardMode::Events,
         )
     };
     let first = loop {
@@ -638,7 +741,7 @@ async fn controller_service_waits_for_the_host() {
     };
     let device = airhand_proto::signal::WatchedDevice {
         code: id.code,
-        resume: first.unwrap().resume,
+        resume: first.unwrap().resume.unwrap(),
     };
     let token = Some(device.resume);
     // 同一条信令连接上，设备列表和等待重连各收各的通知，列表不占用重连名额。
@@ -778,6 +881,7 @@ async fn unknown_video_codec_does_not_end_the_controller_session() {
         for seq in [1, 2] {
             let mut header = VideoHeader {
                 seq,
+                generation: 0,
                 stream: 0,
                 key: true,
                 codec: Codec::H264,
@@ -824,7 +928,7 @@ async fn unknown_video_codec_does_not_end_the_controller_session() {
                     &id.code.to_string(),
                     ConnectOptions::default(),
                     ui.clone(),
-                    Frontend::Browser,
+                    ClipboardMode::Events,
                 )
                 .await
             {
@@ -892,6 +996,7 @@ async fn two_video_streams_travel_through_the_relay() {
             for stream in [1u8, 0] {
                 let header = VideoHeader {
                     seq,
+                    generation: 0,
                     stream,
                     key: seq == 1,
                     codec: Codec::H264,
@@ -934,7 +1039,7 @@ async fn two_video_streams_travel_through_the_relay() {
                     &id.code.to_string(),
                     ConnectOptions::default(),
                     ui.clone(),
-                    Frontend::Browser,
+                    ClipboardMode::Events,
                 )
                 .await
             {
@@ -962,38 +1067,63 @@ async fn two_video_streams_travel_through_the_relay() {
     host_task.await.unwrap();
 }
 
-/// 测试用的数据库文件。放在 target/ 里：服务器的后台任务在测试结束前一直开着数据库，Windows 上删不掉
-fn temp_db() -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../target/test-tmp")
-        .join(format!("broker-{:016x}", rand::random::<u64>()));
-    let file = dir.join("airhand.db");
-    (dir, file)
+/// 每次启动单独用一个运行时：监听、连接和中转任务都可能持有 Broker。
+/// 重启或删除临时目录之前先销毁整个运行时，最后一个 Broker 析构时会等数据库写线程退出。
+fn run_server<T>(
+    file: &std::path::Path,
+    test: impl AsyncFnOnce(Arc<Broker>, LinkConfig) -> T,
+) -> T {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (broker, cfg) = runtime.block_on(start_cfg(test_config(Some(file.to_owned()))));
+    let weak = Arc::downgrade(&broker);
+    let result = runtime.block_on(test(broker, cfg));
+    drop(runtime);
+    assert!(weak.upgrade().is_none(), "test server still running");
+    result
+}
+
+#[test]
+fn broker_tasks_release_the_test_database() {
+    let (dir, file) = temp_db();
+    run_server(&file, async |broker, cfg| {
+        let (_host, id) = register_with(&cfg, None, true).await;
+        assert!(broker.bindings.lock().contains(id.code));
+        // 连接仍在，且写线程还有可能在处理刚排进来的写入。
+        broker.bindings.lock().touch(id.code);
+    });
+    assert!(file.try_exists().unwrap());
+    let root = dir.path().to_owned();
+    drop(dir);
+    assert!(!root.try_exists().unwrap());
 }
 
 /// 服务器重启之后（只剩数据库，内存里的东西都不记得了），控制端可能比被控端先回来：凭证照样可以用；
 /// 不保存控制码的被控端也能取回原来的控制码（密钥是这台服务器签发的）
-#[tokio::test]
-async fn resume_survives_a_server_restart() {
-    let (dir, file) = temp_db();
-    let (old, cfg) = start_with(Some(file.clone())).await;
-    let (host, id) = register(&cfg, None).await;
-    let mut ctrl = connect_signal(&cfg, Role::Controller, None).await.unwrap();
-    let token = ask(&mut ctrl, 1, id.code, None).await.unwrap().resume;
-    old.flush_bindings().await;
-    drop((host, ctrl, old));
+#[test]
+fn resume_survives_a_server_restart() {
+    let (_dir, file) = temp_db();
+    let (id, token) = run_server(&file, async |old, cfg| {
+        let (_host, id) = register(&cfg, None).await;
+        let mut ctrl = connect_signal(&cfg, Role::Controller, None).await.unwrap();
+        let token = ask(&mut ctrl, 1, id.code, None).await.unwrap().resume;
+        old.flush_bindings().await;
+        (id, token)
+    });
 
-    let (_new, cfg) = start_with(Some(file)).await;
-    let mut ctrl = connect_signal(&cfg, Role::Controller, None).await.unwrap();
-    assert_eq!(
-        ask(&mut ctrl, 1, id.code, Some(token)).await.unwrap_err(),
-        ConnectError::Offline
-    );
-    let (_host, again) = register(&cfg, Some(id)).await;
-    assert_eq!(again, id);
-    assert!(matches!(next(&mut ctrl).await, ServerMsg::HostOnline { code } if code == id.code));
-    assert!(ask(&mut ctrl, 2, id.code, Some(token)).await.is_ok());
-    let _ = std::fs::remove_dir_all(dir);
+    run_server(&file, async |_new, cfg| {
+        let mut ctrl = connect_signal(&cfg, Role::Controller, None).await.unwrap();
+        assert_eq!(
+            ask(&mut ctrl, 1, id.code, Some(token)).await.unwrap_err(),
+            ConnectError::Offline
+        );
+        let (_host, again) = register(&cfg, Some(id)).await;
+        assert_eq!(again, id);
+        assert!(matches!(next(&mut ctrl).await, ServerMsg::HostOnline { code } if code == id.code));
+        assert!(ask(&mut ctrl, 2, id.code, Some(token)).await.is_ok());
+    });
 }
 
 /// 注册不能用来探测控制码有没有人用：拿不出服务器为这个控制码签发的密钥，不管它有没有人用都分配一个新的
@@ -1092,111 +1222,114 @@ async fn session_lane_limits_reject_oversized_control_and_wrong_lanes() {
 
 /// 本机用户断开所有控制端时换密钥：之前的重连凭证作废，控制码不变。
 /// 被控端用新密钥取回控制码；没来得及保存新密钥时，旧密钥也还认（同时再换一个），保存了之后旧的就不认了
-#[tokio::test]
-async fn rekey_voids_tokens_and_keeps_the_code() {
-    let (dir, file) = temp_db();
-    let (broker, cfg) = start_with(Some(file.clone())).await;
-    let (mut host, id) = register_with(&cfg, None, true).await;
-    let mut ctrl = connect_signal(&cfg, Role::Controller, None).await.unwrap();
-    let old_token = ask(&mut ctrl, 1, id.code, None).await.unwrap().resume;
-    assert!(matches!(next(&mut host).await, ServerMsg::Incoming { .. }));
+#[test]
+fn rekey_voids_tokens_and_keeps_the_code() {
+    let (_dir, file) = temp_db();
+    let (id, secret) = run_server(&file, async |broker, cfg| {
+        let (mut host, id) = register_with(&cfg, None, true).await;
+        let mut ctrl = connect_signal(&cfg, Role::Controller, None).await.unwrap();
+        let old_token = ask(&mut ctrl, 1, id.code, None).await.unwrap().resume;
+        assert!(matches!(next(&mut host).await, ServerMsg::Incoming { .. }));
 
-    write_msg(&mut host.send, &ClientMsg::Rekey { secret: id.secret })
-        .await
-        .unwrap();
-    let ServerMsg::Rekeyed { secret } = next(&mut host).await else {
-        panic!("expected Rekeyed");
-    };
-    assert_ne!(secret, id.secret);
-    // 旧凭证作废了
-    assert_eq!(
-        ask(&mut ctrl, 2, id.code, Some(old_token))
+        write_msg(&mut host.send, &ClientMsg::Rekey { secret: id.secret })
             .await
-            .unwrap_err(),
-        ConnectError::Revoked
-    );
-    // 控制码本身照样能连，拿到的是新凭证
-    let fresh = ask(&mut ctrl, 3, id.code, None).await.unwrap().resume;
-    assert_ne!(fresh, old_token);
-    assert!(ask(&mut ctrl, 4, id.code, Some(fresh)).await.is_ok());
+            .unwrap();
+        let ServerMsg::Rekeyed { secret } = next(&mut host).await else {
+            panic!("expected Rekeyed");
+        };
+        assert_ne!(secret, id.secret);
+        // 旧凭证作废了
+        assert_eq!(
+            ask(&mut ctrl, 2, id.code, Some(old_token))
+                .await
+                .unwrap_err(),
+            ConnectError::Revoked
+        );
+        // 控制码本身照样能连，拿到的是新凭证
+        let fresh = ask(&mut ctrl, 3, id.code, None).await.unwrap().resume;
+        assert_ne!(fresh, old_token);
+        assert!(ask(&mut ctrl, 4, id.code, Some(fresh)).await.is_ok());
 
-    // 服务器重启（新的绑定在回答 Rekeyed 之前就落盘了）
-    host.conn.close(VarInt::from_u32(0), b"");
-    wait_until("the host is gone", || broker.stats().hosts == 0).await;
-    broker.flush_bindings().await;
-    drop((host, ctrl, broker));
-    let (broker, cfg) = start_with(Some(file)).await;
-    // 被控端没来得及保存新密钥，拿着旧的来：控制码还给它，并且换一个新的
-    let (h1, again) = register_with(&cfg, Some(id), true).await;
-    assert_eq!(again.code, id.code);
-    assert!(again.secret != id.secret && again.secret != secret);
-    h1.conn.close(VarInt::from_u32(0), b"");
-    wait_until("the host is gone", || broker.stats().hosts == 0).await;
-    // 带着新密钥回来：之后旧密钥不再认
-    let (h2, back) = register_with(&cfg, Some(again), true).await;
-    assert_eq!(back, again);
-    h2.conn.close(VarInt::from_u32(0), b"");
-    wait_until("the host is gone", || broker.stats().hosts == 0).await;
-    broker.reserved.lock().clear();
-    let (_h3, stolen) = register_with(&cfg, Some(id), true).await;
-    assert_ne!(stolen.code, id.code);
-    let _ = std::fs::remove_dir_all(dir);
+        // 服务器重启（新的绑定在回答 Rekeyed 之前就落盘了）
+        host.conn.close(VarInt::from_u32(0), b"");
+        wait_until("the host is gone", || broker.stats().hosts == 0).await;
+        broker.flush_bindings().await;
+        (id, secret)
+    });
+    run_server(&file, async |broker, cfg| {
+        // 被控端没来得及保存新密钥，拿着旧的来：控制码还给它，并且换一个新的
+        let (h1, again) = register_with(&cfg, Some(id), true).await;
+        assert_eq!(again.code, id.code);
+        assert!(again.secret != id.secret && again.secret != secret);
+        h1.conn.close(VarInt::from_u32(0), b"");
+        wait_until("the host is gone", || broker.stats().hosts == 0).await;
+        // 带着新密钥回来：之后旧密钥不再认
+        let (h2, back) = register_with(&cfg, Some(again), true).await;
+        assert_eq!(back, again);
+        h2.conn.close(VarInt::from_u32(0), b"");
+        wait_until("the host is gone", || broker.stats().hosts == 0).await;
+        broker.reserved.lock().clear();
+        let (_h3, stolen) = register_with(&cfg, Some(id), true).await;
+        assert_ne!(stolen.code, id.code);
+    });
 }
 
 /// 同一把已保存密钥的重复换钥是幂等的；断线、服务器重启都不能丢失归属。
-#[tokio::test]
-async fn repeated_rekey_preserves_the_last_confirmed_secret() {
-    let (dir, file) = temp_db();
-    let (broker, cfg) = start_with(Some(file.clone())).await;
-    let (mut host, saved) = register_with(&cfg, None, true).await;
-    let request = ClientMsg::Rekey {
-        secret: saved.secret,
-    };
-    write_msg(&mut host.send, &request).await.unwrap();
-    write_msg(&mut host.send, &request).await.unwrap();
-    let ServerMsg::Rekeyed { secret: first } = next(&mut host).await else {
-        panic!()
-    };
-    let ServerMsg::Rekeyed { secret: duplicate } = next(&mut host).await else {
-        panic!()
-    };
-    assert_eq!(first, duplicate);
-    assert_eq!(
-        broker.bindings.lock().check(saved.code, &saved.secret),
-        crate::codes::Owner::Previous
-    );
-    host.conn.close(VarInt::from_u32(0), b"replies not saved");
-    wait_until("the host disconnected", || broker.stats().hosts == 0).await;
-    broker.flush_bindings().await;
-    let (restarted, cfg) = start_with(Some(file)).await;
-    let (mut host, recovered) = register_full(&cfg, Some(saved), true, true).await;
-    assert_eq!(recovered.code, saved.code);
-    assert_ne!(recovered.secret, saved.secret);
-    // 新请求证明已经保存 recovered：只在这时淘汰原来的 saved。
-    write_msg(
-        &mut host.send,
-        &ClientMsg::Rekey {
-            secret: recovered.secret,
-        },
-    )
-    .await
-    .unwrap();
-    let ServerMsg::Rekeyed { secret: next } = next(&mut host).await else {
-        panic!()
-    };
-    assert_ne!(next, recovered.secret);
-    assert_eq!(
-        restarted
-            .bindings
-            .lock()
-            .check(saved.code, &recovered.secret),
-        crate::codes::Owner::Previous
-    );
-    assert_eq!(
-        restarted.bindings.lock().check(saved.code, &saved.secret),
-        crate::codes::Owner::Other
-    );
-    let _ = std::fs::remove_dir_all(dir);
+#[test]
+fn repeated_rekey_preserves_the_last_confirmed_secret() {
+    let (_dir, file) = temp_db();
+    let saved = run_server(&file, async |broker, cfg| {
+        let (mut host, saved) = register_with(&cfg, None, true).await;
+        let request = ClientMsg::Rekey {
+            secret: saved.secret,
+        };
+        write_msg(&mut host.send, &request).await.unwrap();
+        write_msg(&mut host.send, &request).await.unwrap();
+        let ServerMsg::Rekeyed { secret: first } = next(&mut host).await else {
+            panic!()
+        };
+        let ServerMsg::Rekeyed { secret: duplicate } = next(&mut host).await else {
+            panic!()
+        };
+        assert_eq!(first, duplicate);
+        assert_eq!(
+            broker.bindings.lock().check(saved.code, &saved.secret),
+            crate::codes::Owner::Previous
+        );
+        host.conn.close(VarInt::from_u32(0), b"replies not saved");
+        wait_until("the host disconnected", || broker.stats().hosts == 0).await;
+        broker.flush_bindings().await;
+        saved
+    });
+    run_server(&file, async |restarted, cfg| {
+        let (mut host, recovered) = register_full(&cfg, Some(saved), true, true).await;
+        assert_eq!(recovered.code, saved.code);
+        assert_ne!(recovered.secret, saved.secret);
+        // 新请求证明已经保存 recovered：只在这时淘汰原来的 saved。
+        write_msg(
+            &mut host.send,
+            &ClientMsg::Rekey {
+                secret: recovered.secret,
+            },
+        )
+        .await
+        .unwrap();
+        let ServerMsg::Rekeyed { secret: next } = next(&mut host).await else {
+            panic!()
+        };
+        assert_ne!(next, recovered.secret);
+        assert_eq!(
+            restarted
+                .bindings
+                .lock()
+                .check(saved.code, &recovered.secret),
+            crate::codes::Owner::Previous
+        );
+        assert_eq!(
+            restarted.bindings.lock().check(saved.code, &saved.secret),
+            crate::codes::Owner::Other
+        );
+    });
 }
 
 /// 被控端服务（airhand-link）：本机用户断开所有控制端时请服务器换密钥，并保存新密钥；被断开的控制端拿着旧凭证连不回来
@@ -1364,36 +1497,37 @@ async fn host_service_retries_an_unanswered_rekey() {
 
 /// 不保存控制码的被控端发了 Rekey 却没等到回答（断线了），服务器又恰好重启（什么都没记下）：
 /// 被控端注册时带上 rekey，服务器还回控制码的同时换密钥，旧密钥不会"重新生效"、旧凭证也就恢复不了
-#[tokio::test]
-async fn rekey_on_register_survives_a_lost_answer_and_a_restart() {
-    let (dir, file) = temp_db();
-    let (old, cfg) = start_with(Some(file.clone())).await;
-    let (host, id) = register(&cfg, None).await;
-    let mut ctrl = connect_signal(&cfg, Role::Controller, None).await.unwrap();
-    let token = ask(&mut ctrl, 1, id.code, None).await.unwrap().resume;
-    old.flush_bindings().await;
-    drop((host, ctrl, old));
+#[test]
+fn rekey_on_register_survives_a_lost_answer_and_a_restart() {
+    let (_dir, file) = temp_db();
+    let (id, token) = run_server(&file, async |old, cfg| {
+        let (_host, id) = register(&cfg, None).await;
+        let mut ctrl = connect_signal(&cfg, Role::Controller, None).await.unwrap();
+        let token = ask(&mut ctrl, 1, id.code, None).await.unwrap().resume;
+        old.flush_bindings().await;
+        (id, token)
+    });
 
-    let (broker, cfg) = start_with(Some(file)).await;
-    let (h1, again) = register_full(&cfg, Some(id), false, true).await;
-    assert_eq!(again.code, id.code);
-    assert_ne!(again.secret, id.secret);
-    let mut ctrl = connect_signal(&cfg, Role::Controller, None).await.unwrap();
-    assert_eq!(
-        ask(&mut ctrl, 1, id.code, Some(token)).await.unwrap_err(),
-        ConnectError::Revoked
-    );
-    // 新密钥又没收到、拿着旧的回来：控制码还给它，但再换一个，旧凭证一直作废
-    h1.conn.close(VarInt::from_u32(0), b"");
-    wait_until("the host is gone", || broker.stats().hosts == 0).await;
-    let (_h2, third) = register(&cfg, Some(id)).await;
-    assert_eq!(third.code, id.code);
-    assert!(third.secret != id.secret && third.secret != again.secret);
-    assert_eq!(
-        ask(&mut ctrl, 2, id.code, Some(token)).await.unwrap_err(),
-        ConnectError::Revoked
-    );
-    let _ = std::fs::remove_dir_all(dir);
+    run_server(&file, async |broker, cfg| {
+        let (h1, again) = register_full(&cfg, Some(id), false, true).await;
+        assert_eq!(again.code, id.code);
+        assert_ne!(again.secret, id.secret);
+        let mut ctrl = connect_signal(&cfg, Role::Controller, None).await.unwrap();
+        assert_eq!(
+            ask(&mut ctrl, 1, id.code, Some(token)).await.unwrap_err(),
+            ConnectError::Revoked
+        );
+        // 新密钥又没收到、拿着旧的回来：控制码还给它，但再换一个，旧凭证一直作废
+        h1.conn.close(VarInt::from_u32(0), b"");
+        wait_until("the host is gone", || broker.stats().hosts == 0).await;
+        let (_h2, third) = register(&cfg, Some(id)).await;
+        assert_eq!(third.code, id.code);
+        assert!(third.secret != id.secret && third.secret != again.secret);
+        assert_eq!(
+            ask(&mut ctrl, 2, id.code, Some(token)).await.unwrap_err(),
+            ConnectError::Revoked
+        );
+    });
 }
 
 /// 我的设备里保存的凭证可能作废了（对方断开过所有控制端）：对方在线时回答 Revoked（控制端改用控制码直接连），
@@ -1834,7 +1968,7 @@ async fn controller_service_gets_audio_over_datagrams() {
                         ..ConnectOptions::default()
                     },
                     ui.clone(),
-                    Frontend::Browser,
+                    ClipboardMode::Events,
                 )
                 .await;
             match r {
@@ -1912,11 +2046,8 @@ async fn clipboard_files_cross_the_relay_both_ways() {
             out.extend_from_slice(&buf[..n]);
         }
     }
-    let dir = std::env::temp_dir().join(format!(
-        "airhand-relay-files-{}-{}",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
+    let files = tempfile::tempdir().unwrap();
+    let dir = files.path().to_owned();
     std::fs::create_dir_all(dir.join("folder").join("sub")).unwrap();
     let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(dir.join("folder").join("sub").join("big.bin"), &big).unwrap();
@@ -1947,7 +2078,7 @@ async fn clipboard_files_cross_the_relay_both_ways() {
                     &code,
                     ConnectOptions::default(),
                     ui.clone(),
-                    Frontend::Browser,
+                    ClipboardMode::Events,
                 )
                 .await;
             match r {
@@ -2060,7 +2191,6 @@ async fn clipboard_files_cross_the_relay_both_ways() {
         "{e:?}"
     );
     drop(session);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 新分配的控制码按来源限量；取回自己原来的控制码不算
@@ -2181,99 +2311,101 @@ async fn connections_are_limited_per_network() {
 
 /// 固定的控制码：服务器重启（只剩数据库里的绑定）之后，只有原来的被控端能取回，别人拿不走；
 /// 被控端放弃（Release）后作废（谁的密钥都不认），也不再保留
-#[tokio::test]
-async fn fixed_codes_are_never_handed_out() {
-    let (dir, file) = temp_db();
-    let (old, cfg) = start_with(Some(file.clone())).await;
-    let (host, id) = register_with(&cfg, None, true).await;
-    host.conn.close(VarInt::from_u32(0), b"");
-    wait_until("the host is gone", || old.stats().hosts == 0).await;
-    old.flush_bindings().await;
-    drop((host, old));
+#[test]
+fn fixed_codes_are_never_handed_out() {
+    let (_dir, file) = temp_db();
+    let id = run_server(&file, async |old, cfg| {
+        let (host, id) = register_with(&cfg, None, true).await;
+        host.conn.close(VarInt::from_u32(0), b"");
+        wait_until("the host is gone", || old.stats().hosts == 0).await;
+        old.flush_bindings().await;
+        id
+    });
 
-    let (broker, cfg) = start_with(Some(file.clone())).await;
-    assert_eq!(broker.stats().fixed, 1);
-    // 冒领：知道控制码、不知道密钥
-    let thief = Reclaim {
-        code: id.code,
-        secret: [0xEE; 16],
-    };
-    let (_thief, got) = register(&cfg, Some(thief)).await;
-    assert_ne!(got.code, id.code);
-    // 原来的被控端
-    let (mut host, again) = register_with(&cfg, Some(id), true).await;
-    assert_eq!(again, id);
+    run_server(&file, async |broker, cfg| {
+        assert_eq!(broker.stats().fixed, 1);
+        // 冒领：知道控制码、不知道密钥
+        let thief = Reclaim {
+            code: id.code,
+            secret: [0xEE; 16],
+        };
+        let (_thief, got) = register(&cfg, Some(thief)).await;
+        assert_ne!(got.code, id.code);
+        // 原来的被控端
+        let (mut host, again) = register_with(&cfg, Some(id), true).await;
+        assert_eq!(again, id);
 
-    // 放弃控制码：作废，断开后不保留
-    write_msg(&mut host.send, &ClientMsg::Release)
-        .await
-        .unwrap();
-    wait_until("the code is retired", || {
-        broker.bindings.lock().is_retired(id.code)
-    })
-    .await;
-    let st = broker.stats();
-    assert_eq!((st.fixed, st.retired), (0, 1));
-    host.conn.close(VarInt::from_u32(0), b"");
-    wait_until("the host is gone", || broker.stats().hosts == 1).await;
-    assert!(!broker.reserved.lock().contains_key(&id.code));
-    // Persistence is asynchronous; await the disk barrier outside broker locks.
-    broker.flush_bindings().await;
-    let saved = Bindings::open(Some(&file)).unwrap();
-    assert!(saved.is_retired(id.code) && !saved.contains(id.code));
-    assert_eq!(saved.check(id.code, &id.secret), crate::codes::Owner::Other);
-    let _ = std::fs::remove_dir_all(dir);
+        // 放弃控制码：作废，断开后不保留
+        write_msg(&mut host.send, &ClientMsg::Release)
+            .await
+            .unwrap();
+        wait_until("the code is retired", || {
+            broker.bindings.lock().is_retired(id.code)
+        })
+        .await;
+        let st = broker.stats();
+        assert_eq!((st.fixed, st.retired), (0, 1));
+        host.conn.close(VarInt::from_u32(0), b"");
+        wait_until("the host is gone", || broker.stats().hosts == 1).await;
+        assert!(!broker.reserved.lock().contains_key(&id.code));
+        // Persistence is asynchronous; await the disk barrier outside broker locks.
+        broker.flush_bindings().await;
+        let saved = Bindings::open(Some(&file)).unwrap();
+        assert!(saved.is_retired(id.code) && !saved.contains(id.code));
+        assert_eq!(saved.check(id.code, &id.secret), crate::codes::Owner::Other);
+    });
 }
 
 /// 更换控制码（Release）之后，拿着旧密钥的被控端取不回换掉的控制码：正在断开时、断开之后、服务器重启之后都一样，
 /// 保存控制码（`keep`）的和不保存的都一样。老版本的客户端停下再启动被控端（macOS / Linux 打开、关掉控制台）时
 /// 带着的就是更换之前的控制码；空闲的控制码出示本服务器签发过的密钥就能取回，所以放弃了的控制码不能只是删掉绑定
-#[tokio::test]
-async fn released_codes_cannot_be_reclaimed() {
-    let (dir, file) = temp_db();
-    let (broker, cfg) = start_with(Some(file.clone())).await;
-    let mut released = Vec::new();
-    for keep in [true, false] {
-        let (mut host, id) = register_with(&cfg, None, keep).await;
-        write_msg(&mut host.send, &ClientMsg::Release)
-            .await
-            .unwrap();
-        wait_until("the server handled the release", || {
-            broker
-                .hosts
-                .lock()
-                .get(&id.code)
-                .is_some_and(|h| h.released)
-        })
-        .await;
-        // 还没断开（服务器还登记着它）：不能顶替它取走控制码
-        let (_other, got) = register_with(&cfg, Some(id), keep).await;
-        assert_ne!(
-            got.code, id.code,
-            "taken over while disconnecting (keep: {keep})"
-        );
-        host.conn.close(VarInt::from_u32(0), b"");
-        wait_until("the host is gone", || {
-            !broker.hosts.lock().contains_key(&id.code)
-        })
-        .await;
-        let (_again, got) = register_with(&cfg, Some(id), keep).await;
-        assert_ne!(
-            got.code, id.code,
-            "reclaimed after disconnecting (keep: {keep})"
-        );
-        released.push(id);
-    }
-    broker.flush_bindings().await;
-    drop(broker);
+#[test]
+fn released_codes_cannot_be_reclaimed() {
+    let (_dir, file) = temp_db();
+    let released = run_server(&file, async |broker, cfg| {
+        let mut released = Vec::new();
+        for keep in [true, false] {
+            let (mut host, id) = register_with(&cfg, None, keep).await;
+            write_msg(&mut host.send, &ClientMsg::Release)
+                .await
+                .unwrap();
+            wait_until("the server handled the release", || {
+                broker
+                    .hosts
+                    .lock()
+                    .get(&id.code)
+                    .is_some_and(|h| h.released)
+            })
+            .await;
+            // 还没断开（服务器还登记着它）：不能顶替它取走控制码
+            let (_other, got) = register_with(&cfg, Some(id), keep).await;
+            assert_ne!(
+                got.code, id.code,
+                "taken over while disconnecting (keep: {keep})"
+            );
+            host.conn.close(VarInt::from_u32(0), b"");
+            wait_until("the host is gone", || {
+                !broker.hosts.lock().contains_key(&id.code)
+            })
+            .await;
+            let (_again, got) = register_with(&cfg, Some(id), keep).await;
+            assert_ne!(
+                got.code, id.code,
+                "reclaimed after disconnecting (keep: {keep})"
+            );
+            released.push(id);
+        }
+        broker.flush_bindings().await;
+        released
+    });
 
     // 服务器重启之后（只剩数据库，服务器的密钥还是那个，以前签发的密钥都认得）
-    let (_broker, cfg) = start_with(Some(file)).await;
-    for id in released {
-        let (_host, got) = register_with(&cfg, Some(id), true).await;
-        assert_ne!(got.code, id.code, "reclaimed after a server restart");
-    }
-    let _ = std::fs::remove_dir_all(dir);
+    run_server(&file, async |_broker, cfg| {
+        for id in released {
+            let (_host, got) = register_with(&cfg, Some(id), true).await;
+            assert_ne!(got.code, id.code, "reclaimed after a server restart");
+        }
+    });
 }
 
 /// 两个地址族同端口、同证书的真实中转。系统禁用 IPv6 时仍验证仅中转和单栈回退。
@@ -2354,7 +2486,12 @@ async fn route_policy_controls_candidate_exchange_and_dual_stack_observations() 
                     ..Default::default()
                 };
                 match svc
-                    .connect(&id.code.to_string(), opts, ui.clone(), Frontend::Browser)
+                    .connect(
+                        &id.code.to_string(),
+                        opts,
+                        ui.clone(),
+                        ClipboardMode::Events,
+                    )
                     .await
                 {
                     Err(Problem::NotConnected) => {
@@ -2506,7 +2643,7 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
                     &code,
                     ConnectOptions::default(),
                     ui.clone(),
-                    Frontend::Browser,
+                    ClipboardMode::Events,
                 )
                 .await
             {
@@ -2567,6 +2704,7 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
                         seq += 1;
                         let header = VideoHeader {
                             seq,
+                            generation: 0,
                             stream: 0,
                             key: std::mem::take(&mut key),
                             codec: Codec::H264,

@@ -23,6 +23,7 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.opengl.EGLSurface
+import android.opengl.GLES20
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -34,7 +35,9 @@ import android.view.Display
 import android.view.Surface
 import app.airhand.android.core.Codec
 import app.airhand.android.core.DisplayInfo
+import app.airhand.android.core.Egl
 import app.airhand.android.core.Native
+import app.airhand.android.core.TextureBlit
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
@@ -111,7 +114,7 @@ class ScreenCapture(
     // ───────────────────────────── 渲染线程 ─────────────────────────────
 
     private lateinit var egl: Egl
-    private lateinit var blit: OesBlit
+    private lateinit var blit: TextureBlit
     private lateinit var texture: SurfaceTexture
     private lateinit var textureSurface: Surface
     private var virtualDisplay: VirtualDisplay? = null
@@ -119,15 +122,15 @@ class ScreenCapture(
     private var real = Point(0, 0)
     private var dpi = 320
 
-    private var encoder: Encoder? = null
+    private var encoder: Target? = null
     private var settings = Tick(fps = 30, maxShort = 1080, codec = Codec.H264, kbps = 4000)
 
-    private data class Tick(val fps: Int, val maxShort: Int, val codec: Codec, val kbps: Int)
+    private data class Tick(val fps: Int, val maxShort: Int, val codec: Codec, val kbps: Int, val rivVideo: Codec? = null)
 
     private fun loop() {
         try {
             egl = Egl()
-            blit = OesBlit()
+            blit = TextureBlit()
             texture = SurfaceTexture(blit.texture)
             texture.setOnFrameAvailableListener({
                 synchronized(lock) {
@@ -163,6 +166,9 @@ class ScreenCapture(
         val pacer = Pacer(settings.fps)
         val texMatrix = FloatArray(16)
         var lastPts = 0L
+        var stillAt = Long.MAX_VALUE
+        var screen = false
+        var pixels: ByteBuffer? = null
         while (running) {
             if (displayChanged) {
                 displayChanged = false
@@ -177,6 +183,7 @@ class ScreenCapture(
                 }
             }
             if (!active) {
+                pixels = null
                 if (encoder != null) {
                     encoder?.release()
                     encoder = null
@@ -200,8 +207,11 @@ class ScreenCapture(
                     maxShort = o.optInt("maxShort", 1080),
                     codec = Codec.fromWire(o.optString("codec")) ?: Codec.H264,
                     kbps = o.optInt("kbps", 4000),
+                    rivVideo = Codec.fromWire(o.optString("rivVideo")),
                 )
-                if (next.maxShort != settings.maxShort || next.codec != settings.codec || next.fps != settings.fps) {
+                if (next.maxShort != settings.maxShort || next.codec != settings.codec ||
+                    next.rivVideo != settings.rivVideo || next.fps != settings.fps
+                ) {
                     encoder?.release()
                     encoder = null
                 }
@@ -215,6 +225,9 @@ class ScreenCapture(
             }
 
             if (encoder == null) {
+                pixels = null
+                screen = false
+                stillAt = Long.MAX_VALUE
                 encoder = createEncoder() ?: run {
                     synchronized(lock) { lock.wait(1000) }
                     null
@@ -227,7 +240,7 @@ class ScreenCapture(
                 if (!frameAvailable && !force) lock.wait(40)
             }
             if (consumeFrame()) dirty = true
-            if (!dirty && !force) continue
+            if (!dirty && !force && System.nanoTime() < stillAt) continue
 
             // 帧率节流：按画面的时间戳排时间线（见 Pacer），不按上一帧画完的时刻
             val wait = pacer.waitNanos(System.nanoTime())
@@ -240,12 +253,31 @@ class ScreenCapture(
             if (consumeFrame()) dirty = true
 
             texture.getTransformMatrix(texMatrix)
-            val pts = max(texture.timestamp, lastPts + 1000).let { if (force && !dirty) max(System.nanoTime(), lastPts + 1000) else it }
+            val pts = max(if (dirty) texture.timestamp else System.nanoTime(), lastPts + 1000)
+            val idle = !force && !dirty
+            val sparse = screen && pts - lastPts > 60_000_000
             lastPts = pts
             try {
                 egl.makeCurrent(enc.eglSurface)
                 blit.draw(enc.width, enc.height, texMatrix)
-                egl.swap(enc.eglSurface, pts)
+                val riv = settings.codec == Codec.RIV
+                val onlyCore = enc is Lossless
+                // Never stall the GPU on motion. One exact trial after settling,
+                // then deltas for slow edits. A full-rate stream stays on OES.
+                val exact = if (onlyCore || (riv && (idle || sparse))) {
+                    val rgba = pixels ?: ByteBuffer.allocateDirect(enc.width * enc.height * 4).also { pixels = it }
+                    rgba.clear()
+                    GLES20.glReadPixels(0, 0, enc.width, enc.height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, rgba)
+                    check(GLES20.glGetError() == GLES20.GL_NO_ERROR)
+                    Native.hostRivScreen(h, rgba, enc.width, enc.height, pts / 1000, force, onlyCore)
+                } else false
+                if (!exact && !onlyCore && !idle) {
+                    if (screen) enc.requestKeyframe()
+                    egl.swap(enc.eglSurface, pts)
+                }
+                force = onlyCore && !exact // recheck settings without bypassing the pacer
+                screen = exact
+                stillAt = if (riv && !exact && !idle && !onlyCore) System.nanoTime() + 220_000_000 else Long.MAX_VALUE
                 egl.makeIdle()
             } catch (e: Exception) {
                 Log.w(TAG, "can't draw a frame: $e")
@@ -254,7 +286,6 @@ class ScreenCapture(
                 continue
             }
             dirty = false
-            force = false
             // 画面的时间戳不像是 nanoTime 的时钟（个别设备）就按现在算
             val now = System.nanoTime()
             pacer.done(if (pts in now - 1_000_000_000L..now) pts else now)
@@ -281,16 +312,14 @@ class ScreenCapture(
         return Point(m.widthPixels, m.heightPixels)
     }
 
-    private fun createEncoder(): Encoder? {
+    private fun createEncoder(): Target? {
         if (real.x == 0) real = realSize()
-        val codec = settings.codec.takeIf { it in encodable } ?: Codec.H264
-        val info = pickEncoder(codec) ?: pickEncoder(Codec.H264) ?: run {
-            call(JSONObject().put("op", "capture").put("failure", "no video encoder"))
-            return null
-        }
-        val c = if (info.supportedTypes.any { it.equals(codec.mime, true) }) codec else Codec.H264
-        val caps = info.getCapabilitiesForType(c.mime).videoCapabilities
-        val (w, h) = encodeSize(real.x, real.y, settings.maxShort, caps)
+        val riv = settings.codec == Codec.RIV
+        val c = if (riv) settings.rivVideo else settings.codec.takeIf { it in encodable } ?: Codec.H264
+        val info = c?.let { pickEncoder(it) }
+        if (!riv && info == null) return null
+        val caps = if (c != null) info?.getCapabilitiesForType(c.mime)?.videoCapabilities else null
+        val (w, h) = encodeSize(real.x, real.y, settings.maxShort, caps, riv)
         if (vdSize.x != w || vdSize.y != h) {
             texture.setDefaultBufferSize(w, h)
             virtualDisplay?.resize(w, h, dpi)
@@ -304,15 +333,22 @@ class ScreenCapture(
         } else {
             virtualDisplay?.surface = textureSurface
         }
-        return try {
-            val e = Encoder(info, c, w, h, settings.fps, settings.kbps)
+        fun report(name: String, hardware: Boolean) {
             call(
                 JSONObject().put("op", "encoder").put(
                     "info",
-                    JSONObject().put("codec", c.wire).put("name", info.name).put("hardware", isHardware(info))
+                    JSONObject().put("codec", if (riv) Codec.RIV.wire else c!!.wire).put("name", name).put("hardware", hardware)
                         .put("width", w).put("height", h),
                 ),
             )
+        }
+        if (c == null || info == null) {
+            report("RIV / Lossless", false)
+            return Lossless(w, h)
+        }
+        return try {
+            val e = Encoder(info, c, w, h, settings.fps, settings.kbps)
+            report(if (riv) "RIV / ${c.label} · ${info.name}" else info.name, isHardware(info))
             // 上报编码器会清空 Rust 缓存的旧参数集。之后才能交出新编码器的 SPS/PPS，
             // 否则切到 H.264 时可能连后续补发的关键帧也都缺少参数集。
             e.startDraining()
@@ -320,16 +356,37 @@ class ScreenCapture(
             e
         } catch (ex: Exception) {
             Log.w(TAG, "can't start ${info.name} at ${w}x$h: $ex")
+            if (riv) {
+                report("RIV / Lossless", false)
+                return Lossless(w, h)
+            }
             call(JSONObject().put("op", "capture").put("failure", "can't start the encoder ${info.name}: $ex"))
             null
         }
     }
 
+    private interface Target {
+        val width: Int
+        val height: Int
+        val eglSurface: EGLSurface
+        fun requestKeyframe() {}
+        fun setBitrate(kbps: Int) {}
+        fun release()
+    }
+
+    private inner class Lossless(override val width: Int, override val height: Int) : Target {
+        override val eglSurface = egl.offscreen(width, height)
+        override fun release() {
+            egl.makeIdle()
+            egl.destroy(eglSurface)
+        }
+    }
+
     /** 一个编码器及其输出线程 */
-    private inner class Encoder(info: MediaCodecInfo, val codec: Codec, val width: Int, val height: Int, fps: Int, kbps: Int) {
+    private inner class Encoder(info: MediaCodecInfo, val codec: Codec, override val width: Int, override val height: Int, fps: Int, kbps: Int) : Target {
         private val mc: MediaCodec = MediaCodec.createByCodecName(info.name)
         private val inputSurface: Surface
-        val eglSurface: EGLSurface
+        override val eglSurface: EGLSurface
 
         @Volatile
         private var draining = true
@@ -379,12 +436,12 @@ class ScreenCapture(
 
         fun startDraining() = drain.start()
 
-        fun setBitrate(kbps: Int) = runCatching {
-            mc.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, kbps * 1000) })
+        override fun setBitrate(kbps: Int) {
+            runCatching { mc.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, kbps * 1000) }) }
         }
 
-        fun requestKeyframe() = runCatching {
-            mc.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+        override fun requestKeyframe() {
+            runCatching { mc.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
         }
 
         private fun drainLoop() {
@@ -423,7 +480,7 @@ class ScreenCapture(
             }
         }
 
-        fun release() {
+        override fun release() {
             draining = false
             drain.join(500)
             runCatching { egl.makeIdle() }
@@ -465,7 +522,7 @@ class ScreenCapture(
 
         /** 手机能编码的格式（HEVC / AV1 只算硬件编码器） */
         val encodable: List<Codec> by lazy {
-            Codec.ANDROID.filter { pickEncoder(it) != null }.ifEmpty { listOf(Codec.H264) }
+            listOf(Codec.RIV) + Codec.VIDEO.filter { pickEncoder(it) != null }.ifEmpty { listOf(Codec.H264) }
         }
 
         /**
@@ -518,9 +575,10 @@ class ScreenCapture(
         }
 
         /** 编码尺寸：短边不超过 `maxShort`（0 = 不限），满足编码器的限制，宽高都是 16 的倍数 */
-        fun encodeSize(w: Int, h: Int, maxShort: Int, caps: MediaCodecInfo.VideoCapabilities?): Pair<Int, Int> {
+        fun encodeSize(w: Int, h: Int, maxShort: Int, caps: MediaCodecInfo.VideoCapabilities?, riv: Boolean = false): Pair<Int, Int> {
             val short = min(w, h)
             var scale = if (maxShort in 1 until short) maxShort.toDouble() / short else 1.0
+            if (riv) scale = minOf(scale, 4096.0 / w, 2304.0 / h)
             fun align(v: Double) = max(16, (v / 16).roundToInt() * 16)
             repeat(30) {
                 val (ew, eh) = align(w * scale) to align(h * scale)

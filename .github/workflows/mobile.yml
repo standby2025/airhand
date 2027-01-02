@@ -1,0 +1,90 @@
+name: Mobile checks
+on:
+  pull_request:
+    paths:
+      - "android/**"
+      - "ios/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - ".github/scripts/**"
+      - ".github/workflows/mobile.yml"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  AIRHAND_SERVER: 127.0.0.1:4433
+
+jobs:
+  android:
+    name: Android unit tests and Kotlin/Rust JNI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: x86_64-linux-android
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Prepare cargo-ndk, Android SDK and Gradle plugins
+        timeout-minutes: 20
+        run: bash .github/scripts/setup-android.sh
+      # Local JVM tests alone need not trigger the generated JNI library task.
+      - name: Run the Kotlin suite and assemble an x86_64 APK
+        working-directory: android
+        run: |
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug -Pairhand.abis=x86_64 \
+            -Pkotlin.compiler.execution.strategy=in-process
+          git diff --exit-code -- native/Cargo.lock
+      - name: Verify APK exports and exercise the Kotlin bridge on the host JVM
+        working-directory: android
+        run: |
+          cargo build --locked --manifest-path native/Cargo.toml --lib --examples
+          unzip -p app/build/outputs/apk/debug/*.apk lib/x86_64/libairhand_android.so > "$RUNNER_TEMP/android.so"
+          nm -D --defined-only -j "$RUNNER_TEMP/android.so" | \
+            java -Xcheck:jni -Djava.library.path=native/target/debug \
+              -cp app/build/intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes \
+              ../.github/scripts/AndroidBridge.java
+
+  ios:
+    name: iOS Swift tests and device build
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: aarch64-apple-ios-sim,aarch64-apple-ios
+      - name: Select the release SDK and XcodeGen
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+          bash .github/scripts/setup-xcodegen.sh
+      - name: Run Swift unit tests with the simulator Rust library
+        working-directory: ios
+        run: |
+          cargo fetch --locked --manifest-path native/Cargo.toml
+          xcodegen generate
+          xcodebuild -project Airhand.xcodeproj -scheme Airhand -configuration Debug -sdk iphonesimulator \
+            -destination 'platform=iOS Simulator,name=iPhone 17,OS=27.2' \
+            -parallel-testing-enabled NO AIRHAND_SERVER="$AIRHAND_SERVER" test
+      - name: Build the release app and broadcast extension without developer credentials
+        run: |
+          ios/scripts/build-ipa.sh
+          test -s ios/build/Airhand.ipa
+          git diff --exit-code -- ios/native/Cargo.lock

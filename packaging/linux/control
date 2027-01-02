@@ -1,0 +1,19 @@
+Source: airhand
+Section: net
+Priority: optional
+Maintainer: Airhand contributors <sqlpxc@users.noreply.github.com>
+Homepage: https://github.com/sqlpxc/airhand
+
+Package: airhand
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends},
+ libvulkan1, libwayland-client0, libwayland-cursor0, libxkbcommon0, libxkbcommon-x11-0,
+ libpulse0, libpipewire-0.3-0 (>= 0.3.49), libsdl2-2.0-0 (>= 2.0.9),
+ libgstreamer1.0-0 (>= 1.22), libgstreamer-plugins-base1.0-0 (>= 1.22),
+ gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad,
+ gstreamer1.0-gl, xdg-utils
+Recommends: gstreamer1.0-libav, gstreamer1.0-pipewire, xdg-desktop-portal, fuse3, pkexec
+Suggests: xvfb, xauth, x11-utils, openbox, xterm, sway, foot, jq
+Description: Low-latency remote desktop over QUIC
+ Airhand is a native desktop host and controller. Control multiple computers
+ with GPU-accelerated video, audio and clipboard synchronization.

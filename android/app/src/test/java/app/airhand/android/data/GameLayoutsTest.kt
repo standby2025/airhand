@@ -17,7 +17,7 @@ class GameLayoutsTest {
         id = "abc",
         name = "射击",
         controls = listOf(
-            GameStick(1, 0.15f, 0.68f, 150f, GameBind.WASD, sprint = "ShiftLeft", floating = false),
+            GameStick(1, 0.15f, 0.68f, 150f, keys = GameBind.WASD, sprint = "ShiftLeft", floating = false),
             GameKey(2, 0.84f, 0.72f, 84f, listOf(GameBind.mouse("left")), label = "开火", look = true),
             GameKey(3, 0.5f, 0.1f, 44f, listOf("ControlLeft", "Digit1"), mode = KeyMode.TOGGLE),
             GameKey(4, 0.9f, 0.2f, 50f, listOf(GameBind.WHEEL_DOWN)),
@@ -33,22 +33,25 @@ class GameLayoutsTest {
     }
 
     @Test
-    fun dataRoundTripsAndKeepsDeviceOrder() {
+    fun dataRoundTripsAndKeepsOnlyScopedDevicesInOrder() {
+        val home = deviceKey("home:4433", "111111")
+        val work = deviceKey("work:4433", "111111")
         val d = GameData(
             listOf(sample, sample.copy(id = "def", name = "b")),
-            linkedMapOf("111111" to DeviceGame(true, "def"), "222222" to DeviceGame(false, null)),
+            linkedMapOf(home to DeviceGame(true, "def"), work to DeviceGame(false, null)),
         )
-        val back = GameData.parse(JSONObject(d.toJson().toString()))
+        val json = JSONObject(d.toJson().toString())
+        json.getJSONArray("devices").put(JSONObject().put("code", "111111").put("on", true))
+        val back = GameData.parse(json)
         assertEquals(d, back)
-        assertEquals(listOf("111111", "222222"), back.devices.keys.toList())
+        assertEquals(listOf(home, work), back.devices.keys.toList())
     }
 
     @Test
-    fun virtualMouseIsPerDeviceAndOptionalForOldLayouts() {
+    fun virtualMouseIsPerDeviceAndIndependentOfGameKeys() {
         val mouse = VirtualMouse(true, 0.2f, 1f, 120, 55)
         val data = GameData(listOf(sample), mapOf("relay/1" to DeviceGame(mouse = mouse), "relay/2" to DeviceGame(true, "abc")))
         val json = JSONObject(data.toJson().toString())
-        json.getJSONArray("devices").getJSONObject(1).remove("mouse")
         val back = GameData.parse(json)
         assertEquals(data, back)
         assertFalse(back.isOn("relay/1"))
@@ -133,12 +136,13 @@ class GameLayoutsTest {
 
         val s = GameStick(1, 0.5f, 0.5f, sprint = "ShiftLeft")
         assertFalse(s.usesPad)
-        val left = s.kind(GameBind.WASD, PadStick.LEFT)
+        val left = s.kind(emptyList(), PadStick.LEFT)
         assertEquals(PadStick.LEFT, left.analog)
+        assertTrue(left.keys.isEmpty())
         assertNull("Shift 不是手柄摇杆的加按键", left.sprint)
         assertTrue(left.usesPad)
         val withLs = left.copy(sprint = GameBind.pad("ls"))
-        assertEquals(GameBind.pad("ls"), withLs.kind(GameBind.WASD, PadStick.RIGHT).sprint)
+        assertEquals(GameBind.pad("ls"), withLs.kind(emptyList(), PadStick.RIGHT).sprint)
         assertNull(withLs.kind(GameBind.ARROWS, null).sprint)
         assertTrue(s.kind(GameBind.DPAD, null).usesPad)
 
@@ -167,7 +171,11 @@ class GameLayoutsTest {
                 assertTrue("$t $c 压着菜单细线", hypot(dx, dy) >= r)
                 when (c) {
                     is GameKey -> assertTrue("$t $c", c.binds.isNotEmpty() && c.binds.all(GameBind::valid))
-                    is GameStick -> assertTrue("$t $c", c.keys.size == 4 && c.keys.all(GameBind::valid))
+                    is GameStick -> if (c.analog == null) {
+                        assertTrue("$t $c", c.keys.size == 4 && c.keys.all(GameBind::valid))
+                    } else {
+                        assertTrue("$t $c", c.keys.isEmpty())
+                    }
                 }
             }
             for (i in cs.indices) for (j in i + 1 until cs.size) {

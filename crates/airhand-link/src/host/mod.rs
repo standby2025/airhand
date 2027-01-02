@@ -1,6 +1,6 @@
 //! 被控端：与服务器的连接（注册、取回控制码、断开所有控制端、更换控制码），以及每个会话。
 //!
-//! 桌面版（`client/src-tauri/src/host/`）和 Android（`android/native/src/host/`）共用这里，协议层的事只有这一份；
+//! 桌面版（`desktop/host/src/runtime/`）和 Android（`android/native/src/host/`）共用这里，协议层的事只有这一份；
 //! 采集、编码、注入输入这些各平台不同的事情由它们实现 [`Platform`]：
 //!
 //! * [`run`]：一直连着服务器（掉线自动重连，取回原来的控制码），每来一个控制端就调用 `session` 开始一个会话；
@@ -70,13 +70,15 @@ pub enum HostCmd {
     KickAll,
     /// 断开所有控制端并更换控制码（旧控制码立即失效）
     NewCode,
+    /// 停止此注册，通知已连接的控制端。不换密钥、不放弃控制码、不再重连。
+    Stop,
 }
 
 impl HostCmd {
     /// 告诉被断开的控制端的原因
     pub fn reason(self) -> ByeReason {
         match self {
-            HostCmd::KickAll => ByeReason::Kicked,
+            HostCmd::KickAll | HostCmd::Stop => ByeReason::Kicked,
             HostCmd::NewCode => ByeReason::CodeChanged,
         }
     }
@@ -84,6 +86,8 @@ impl HostCmd {
 
 /// 被控端服务发生的事（桌面版写进托盘的状态，Android 变成给 Kotlin 的事件）
 pub trait HostEvents: Send + Sync + 'static {
+    /// Actual bound addresses (including network changes), never a control code.
+    fn lan_addresses(&self, _addresses: Vec<std::net::SocketAddr>) {}
     /// 与服务器的连接状态（注册成功之后才算 `Connected`）
     fn server(&self, state: ServerState);
     /// 注册成功（每次连上服务器都会），或者服务器换了密钥（本机用户断开所有控制端之后）。
@@ -99,17 +103,26 @@ pub trait HostEvents: Send + Sync + 'static {
     fn kicked(&self, _cmd: HostCmd) {}
 }
 
+/// Shared relay registration or a dedicated exporter-bound LAN connection.
+pub enum Origin {
+    Relay {
+        router: Arc<Router>,
+        code: u32,
+    },
+    Lan {
+        config: Arc<LinkConfig>,
+        binding: crate::lan::Binding,
+    },
+}
+
 /// 有控制端要连进来（交给 `run` 的 `session`）
 pub struct Incoming {
     pub conn: Connection,
-    /// 这条服务器连接上的会话的通道、数据报从这里来
-    pub router: Arc<Router>,
+    pub origin: Origin,
     pub session_id: u64,
-    /// 控制端的端到端握手的第一条消息（`ServerMsg::Incoming::init`）
+    /// Noise init from `ServerMsg::Incoming` or the first LAN stream.
     pub init: Vec<u8>,
-    /// 本机现在的控制码（配对时要用）
-    pub code: u32,
-    /// 服务器看到的控制端（名称是控制端自己报的，IP 是服务器看到的）
+    /// For LAN only the source IP is available before authentication.
     pub peer: Peer,
     /// 本机用户断开所有控制端时收到原因：会话应发 Bye 然后结束
     pub kick: watch::Receiver<ByeReason>,
@@ -119,7 +132,8 @@ pub struct Incoming {
     pub file_limit: Option<u64>,
 }
 
-/// 被控端服务：一直连着服务器，直到 future 被丢掉（丢掉时依次释放会话、QUIC 连接）。
+/// 一条独立的注册。在线时可用 [`HostCmd::Stop`] 通知会话后退出；
+/// 连接中或退避时可直接丢弃 future 释放会话和 QUIC 连接。
 ///
 /// * `keep`：让服务器一直为本机保留控制码（被控端会保存控制码，见 `airhand_proto::signal` 的"固定控制码"）；
 /// * `reclaim`：上次保存的控制码，第一次连接就取回它；
@@ -136,6 +150,9 @@ pub async fn run<E, S, F>(
     S: Fn(Incoming) -> F + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
+    if let net::Trust::Lan { port } = link.trust {
+        return crate::lan::listen(link, port, events, session, cmds).await;
+    }
     let report: Report = {
         let e = events.clone();
         Arc::new(move |s| e.server(s))
@@ -149,7 +166,10 @@ pub async fn run<E, S, F>(
         reconnect.begin();
         let result = connect_once(&link, keep, &mut id, &*events, &session, &mut cmds).await;
         events.offline();
-        reconnect.end("host", result).await;
+        if matches!(result, Ok(Exit::Stopped)) {
+            return;
+        }
+        reconnect.end("host", result.map(|_| ())).await;
     }
 }
 
@@ -162,7 +182,12 @@ struct Identity {
     rekey: bool,
 }
 
-/// 返回 `Ok(())` 表示需要立即重连（更换控制码），`Err` 表示掉线。
+enum Exit {
+    Stopped,
+    NewCode,
+}
+
+/// 换码后立即重连，主动下线时退出，其余断线按退避策略重试。
 async fn connect_once<E, S, F>(
     link: &LinkConfig,
     keep: bool,
@@ -170,7 +195,7 @@ async fn connect_once<E, S, F>(
     events: &E,
     session: &S,
     cmds: &mut mpsc::UnboundedReceiver<HostCmd>,
-) -> Result<()>
+) -> Result<Exit>
 where
     E: HostEvents,
     S: Fn(Incoming) -> F,
@@ -250,10 +275,9 @@ where
                     info!(session_id, name = %peer.name, ip = %peer.ip, "controller wants to connect");
                     let run = session(Incoming {
                         conn: sig.conn.clone(),
-                        router: router.clone(),
+                        origin: Origin::Relay { router: router.clone(), code },
                         session_id,
                         init,
-                        code,
                         peer,
                         kick: kick_tx.subscribe(),
                         direct: direct.as_ref().map(|(hub, _)| HostLink {
@@ -303,14 +327,20 @@ where
                         write_msg(&mut sig.send, &ClientMsg::Rekey { secret: saved.secret }).await?;
                     }
                 }
-                events.kicked(cmd);
+                // Mark existing handshakes as kicked before revoking the
+                // relay's terminal generation. A handshake that obtains a
+                // fresh generation must already see the kick in drive().
                 kick_tx.send_replace(cmd.reason());
-                if cmd == HostCmd::NewCode {
-                    // 给会话一点时间把 Bye 发出去，然后放弃旧控制码重新注册
+                events.kicked(cmd);
+                if matches!(cmd, HostCmd::NewCode | HostCmd::Stop) {
+                    // 给会话一点时间发出 Bye，正常放开桌面资源。
                     let _ = tokio::time::timeout(Duration::from_millis(800), async {
                         while sessions.join_next().await.is_some() {}
                     })
                     .await;
+                    if cmd == HostCmd::Stop {
+                        return Ok(Exit::Stopped);
+                    }
                     // 解除服务器上的绑定，并忘掉保存的控制码（万一重新注册之前就退出了，下次启动也不会再用旧码）
                     let release = async {
                         write_msg(&mut sig.send, &ClientMsg::Release).await?;
@@ -323,7 +353,7 @@ where
                     *reclaim = None;
                     events.released().await;
                     sig.conn.close(quinn::VarInt::from_u32(0), b"new code");
-                    return Ok(());
+                    return Ok(Exit::NewCode);
                 }
             }
             reason = sig.conn.closed() => bail!(reason),

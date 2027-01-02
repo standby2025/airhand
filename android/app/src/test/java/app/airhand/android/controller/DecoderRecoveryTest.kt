@@ -2,6 +2,7 @@ package app.airhand.android.controller
 
 import app.airhand.android.controller.DecodeWatchdog.Action
 import app.airhand.android.core.Codec
+import app.airhand.android.core.Quality
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -12,17 +13,31 @@ class DecoderRecoveryTest {
     private val selection = CodecSelection(host)
     private val watch = DecodeWatchdog()
 
-    @Test fun desktopOnlyCodecsAreNeverSelectedEvenWhenTheHostOffersThem() {
-        assertEquals(listOf(Codec.AV1, Codec.H265, Codec.H264), selection.available(host))
-        for (codec in listOf(Codec.AV1_HIGH, Codec.RIV)) {
-            assertFalse(codec in Codec.ANDROID)
-            assertEquals(Codec.AV1, selection.pick(host, codec))
-            assertEquals(Codec.H264, selection.pick(listOf(codec, Codec.H264), null))
-        }
+    @Test fun onlyRivAdvertisesTheMeasuredMask() {
+        val q = Quality(30, 4_000, 1080, rivVideoMask = selection.rivMask)
+        assertEquals("riv", q.toJson().getString("codec"))
+        assertEquals(28, q.toJson().getInt("rivVideoMask"))
+        assertEquals(0, q.copy(rivVideoMask = 0).toJson().getInt("rivVideoMask"))
+        assertFalse(q.copy(codec = Codec.H264).toJson().has("rivVideoMask"))
+    }
+
+    @Test fun rivNegotiatesOnlyTheLocalVideoLayersAndCanStayLossless() {
+        assertEquals(listOf(Codec.RIV, Codec.AV1, Codec.H265, Codec.H264), selection.available(host))
+        assertFalse(Codec.AV1_HIGH in Codec.ANDROID)
+        assertEquals(Codec.RIV, selection.pick(host, Codec.AV1_HIGH))
+        assertEquals(28, selection.rivMask)
+        Codec.VIDEO.forEach { selection.rejectLayer(it) }
+        assertEquals(0, selection.rivMask)
+        assertEquals(Codec.RIV, selection.pick(host, null))
+        selection.retry(Codec.RIV)
+        assertEquals(28, selection.rivMask)
+        assertEquals(16, CodecSelection(listOf(Codec.RIV, Codec.H264)).rivMask)
+        assertEquals(Codec.H264, selection.pick(listOf(Codec.AV1_HIGH, Codec.H264), null))
     }
 
     @Test fun handshakeAndReconnectUseTheSamePriorityAndRespectFailures() {
-        assertEquals(Codec.AV1, selection.pick(host, null))
+        assertEquals(Codec.RIV, selection.pick(host, null))
+        assertEquals(Codec.AV1, selection.reject(Codec.RIV, host))
         assertEquals(Codec.H264, selection.pick(host, Codec.H264))
         assertEquals(Codec.H265, selection.reject(Codec.AV1, host))
         assertTrue(selection.rejected(Codec.AV1))

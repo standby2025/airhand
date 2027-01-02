@@ -49,6 +49,12 @@ pub(crate) struct Diagnostics {
 }
 
 impl Diagnostics {
+    pub(crate) fn lan(address: SocketAddr) -> Self {
+        let diagnostics = Self::new(RoutePolicy::PreferDirect);
+        diagnostics.current.lock().unwrap().family = Some(if address.is_ipv4() { 4 } else { 6 });
+        diagnostics
+    }
+
     pub fn new(policy: RoutePolicy) -> Self {
         let state = if policy == RoutePolicy::RelayOnly {
             PathState::RelayOnly
@@ -202,7 +208,7 @@ pub(crate) async fn run(s: Session) {
             },
         };
         let (ours, families) =
-            candidates(&endpoint, &punch, paths.relay(), observed, offer.round).await;
+            candidates(&endpoint, &punch, paths.primary(), observed, offer.round).await;
         diagnostics.begin(&offer, families);
         debug!(session_id, round = offer.round, ?ours, theirs = ?offer.addrs, "the host offers a direct path");
         let addrs = usable(&offer.addrs, &endpoint);

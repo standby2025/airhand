@@ -62,7 +62,7 @@ class GameControlsTest {
     private val g = GameControls(out, timers, geo, slop = 8f)
 
     // 中心：摇杆 (126, 265.2) 半径 75；开火 (705.6, 280.8) 半径 42；W (420, 195)；蹲 (252, 117)；组合键 (588, 78)；滚轮 (756, 78)
-    private val stick = GameStick(1, 0.15f, 0.68f, 150f, GameBind.WASD, sprint = "ShiftLeft", floating = false)
+    private val stick = GameStick(1, 0.15f, 0.68f, 150f, keys = GameBind.WASD, sprint = "ShiftLeft", floating = false)
     private val fire = GameKey(2, 0.84f, 0.72f, 84f, listOf(GameBind.mouse("left")), look = true)
     private val w = GameKey(3, 0.5f, 0.5f, 60f, listOf("KeyW"))
     private val crouch = GameKey(4, 0.3f, 0.3f, 60f, listOf("KeyC"), mode = KeyMode.TOGGLE)
@@ -424,7 +424,7 @@ class GameControlsTest {
     private val leftStick = GameStick(1, 0.15f, 0.68f, 150f, sprint = GameBind.pad("ls"), floating = false, analog = PadStick.LEFT)
     private val padA = GameKey(2, 0.84f, 0.72f, 54f, listOf(GameBind.pad("a")))
     private val padLt = GameKey(3, 0.3f, 0.3f, 50f, listOf(GameBind.pad("lt")))
-    private val dpad = GameStick(4, 0.5f, 0.8f, 110f, GameBind.DPAD, floating = false)
+    private val dpad = GameStick(4, 0.5f, 0.8f, 110f, keys = GameBind.DPAD, floating = false)
     private val padLayout = GameLayout("p", "pad", listOf(leftStick, padA, padLt, dpad, w))
 
     private fun padLog(buttons: Int = 0, lt: Int = 0, lx: Int = 0, ly: Int = 0) = "pad b=$buttons lt=$lt rt=0 l=$lx,$ly r=0,0"

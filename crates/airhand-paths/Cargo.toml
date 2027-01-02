@@ -1,0 +1,17 @@
+[package]
+name = "airhand-paths"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Airhand storage locations and durable file operations"
+
+[features]
+services = []
+
+[dependencies]
+anyhow = "1"
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+dirs = "7"
+libc = "0.2"

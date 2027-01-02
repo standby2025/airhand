@@ -1,0 +1,136 @@
+[package]
+name = "airhand-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Airhand remote desktop"
+
+[[bin]]
+# SCM, agent IPC, installer and login items all refer to the same image.
+name = "airhand"
+path = "src/main.rs"
+
+# The relay and mobile builds must not pull in desktop UI or media libraries.
+[workspace]
+resolver = "3"
+members = ["clipboard", "host", "player", "profile", "updater"]
+exclude = ["patches/notify-rust"]
+
+[workspace.package]
+version = "0.6.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+airhand-paths = { path = "../crates/airhand-paths" }
+airhand-clipboard = { path = "clipboard" }
+airhand-profile = { path = "profile" }
+airhand-updater = { path = "updater" }
+airhand-link = { path = "../crates/airhand-link" }
+airhand-proto = { path = "../crates/airhand-proto" }
+# Keep host encoders, player decoders and the WebAssembly pin in sync.
+riv-hybrid = { git = "https://github.com/sqlpxc/riv", tag = "v0.1.2" }
+riv-gpu = { git = "https://github.com/sqlpxc/riv", tag = "v0.1.2" }
+openh264 = "0.9"
+libaom-sys = { version = "0.18.1", default-features = false }
+opus = "0.4"
+yuvutils-rs = "0.8"
+gstreamer = { version = "0.23", features = ["v1_22"] }
+gstreamer-video = { version = "0.23", features = ["v1_22"] }
+gstreamer-app = { version = "0.23", features = ["v1_22"] }
+
+# GPUI calls only the Freedesktop notification API on Linux. Use GIO (which
+# the host already needs) instead of resolving another platform's WinRT stack
+# via the cross-platform notification crate, even in all-target lockfiles.
+[patch.crates-io]
+notify-rust = { path = "patches/notify-rust" }
+
+[features]
+loopback-bench = ["airhand-profile/loopback-bench"]
+
+[dependencies]
+airhand-paths.workspace = true
+airhand-host = { path = "host" }
+airhand-clipboard.workspace = true
+airhand-profile.workspace = true
+airhand-link.workspace = true
+airhand-proto.workspace = true
+airhand-player = { path = "player" }
+airhand-terminal = { path = "../crates/airhand-terminal" }
+airhand-updater = { workspace = true, features = ["runtime"] }
+anyhow = "1"
+base64 = "0.23"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+qrcodegen = "1.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-channel = "2"
+raw-window-handle = { version = "0.6", features = ["std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(not(windows))'.dependencies]
+gpui-kit = "=1.1.0"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = { version = "0.24", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3"
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+wayland-cursor = "0.31"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+[target.'cfg(windows)'.dependencies]
+tempfile = "3"
+winreg = "0.56"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# GPUI Fast exposes the DirectComposition tree: native video can sit below
+# antialiased GPUI controls without moving a region on every pointer event.
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+windows = { version = "0.62", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_DirectComposition", "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi", "Win32_UI_Controls", "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_XboxController",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_Security",
+    "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Registry",
+] }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# Optimized, with the same media code as production; no LTO for faster
+# iterations of the local loopback comparison.
+[profile.perf]
+inherits = "release"
+lto = false
+
+# Native pointers sit above the Metal/X11 video presenters.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSBitmapImageRep", "NSCursor", "NSGraphics", "NSImage", "NSImageRep",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies.x11rb]
+version = "0.13"
+features = ["render", "extra-traits", "xinput", "allow-unsafe-code"]

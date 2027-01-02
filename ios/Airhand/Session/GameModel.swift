@@ -27,8 +27,7 @@ struct GameItem: Codable, Identifiable, Equatable {
     var sprint: String? = nil
     /// 摇杆从拇指落下的地方开始
     var floating = true
-    /// 摇杆是画面上的手柄的左 / 右摇杆（`left` / `right`）：推多远发多远，不按 [keys]。
-    /// 可选的：旧版本存的没有这一项，旧版本读到时当作 WASD 摇杆
+    /// 摇杆是画面上的手柄的左 / 右摇杆（`left` / `right`）：推多远发多远，`keys` 为空。
     var analog: String? = nil
 
     static let wasd = ["KeyW", "KeyA", "KeyS", "KeyD"]
@@ -70,7 +69,7 @@ struct GameItem: Codable, Identifiable, Equatable {
         }
         set {
             switch newValue {
-            case "left", "right": analog = newValue; keys = GameItem.wasd
+            case "left", "right": analog = newValue; keys = []
             case "dpad": analog = nil; keys = GameItem.dpad
             case "arrows": analog = nil; keys = GameItem.arrows
             default: analog = nil; keys = GameItem.wasd
@@ -150,21 +149,17 @@ final class GameStore {
     private struct File: Codable {
         var layouts: [GameLayout]
         var prefs: [String: GamePref]
-        var tipsShown: Bool?
+        var tipsShown: Bool
     }
 
-    private let file = "game.json"
+    private let file: String
 
-    init(primary: String) {
+    init(file: String = "game.json") {
+        self.file = file
         if let f = SharedStore.read(file, as: File.self) {
             layouts = f.layouts
-            prefs = f.prefs
-            tipsShown = f.tipsShown ?? false
-            let legacy = prefs.keys.filter { !$0.contains("/") }
-            for code in legacy {
-                prefs[deviceKey(primary, code)] = prefs.removeValue(forKey: code)
-            }
-            if !legacy.isEmpty { save() }
+            prefs = f.prefs.filter { $0.key.contains("/") && !$0.key.hasPrefix("/") }
+            tipsShown = f.tipsShown
         }
     }
 
@@ -296,7 +291,7 @@ enum GameTemplates {
     static func gamepad() -> GameLayout {
         func pad(_ x: Double, _ y: Double, _ size: Double, _ b: String) -> GameItem { button(x, y, size, ["pad:" + b]) }
         func analog(_ x: Double, _ y: Double, _ size: Double, _ side: String) -> GameItem {
-            GameItem(kind: .stick, x: x, y: y, size: size, keys: GameItem.wasd, floating: true, analog: side)
+            GameItem(kind: .stick, x: x, y: y, size: size, keys: [], floating: true, analog: side)
         }
         return GameLayout(name: L.t("game_tpl_gamepad"), items: [
             analog(0.12, 0.58, 140, "left"),

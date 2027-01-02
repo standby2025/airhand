@@ -25,7 +25,7 @@ use crate::wire::read_frame;
 use airhand_proto::framing;
 use airhand_proto::signal::{ClientHello, ClientMsg, ServerHello};
 use airhand_proto::{ALPN, MAX_SIGNAL_MSG, Role, SIGNAL_VERSION};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{
     ClientConfig, Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig,
@@ -42,6 +42,38 @@ use tracing::{info, warn};
 
 use crate::direct::Punch;
 use crate::problem::Problem;
+
+/// Stable relay namespace for device credentials and concurrent host
+/// registrations. Never resolve a hostname to an IP to decide identity.
+pub fn relay_address(text: &str) -> Result<String> {
+    let text = text.trim();
+    ensure!(text.len() <= 512, "relay address is too long");
+    let (host, port) = text.rsplit_once(':').context("expected relay host:port")?;
+    ensure!(
+        port.bytes().all(|b| b.is_ascii_digit()),
+        "invalid relay port"
+    );
+    let port: u16 = port.parse().context("invalid relay port")?;
+    ensure!(port != 0, "invalid relay port");
+    if let Ok(addr) = text.parse::<SocketAddr>() {
+        return Ok(addr.to_string());
+    }
+    let domain = host.strip_suffix('.').unwrap_or(host);
+    ensure!(
+        domain.len() <= 253
+            && !domain.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && domain.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }),
+        "invalid relay hostname; use brackets around IPv6 addresses"
+    );
+    Ok(format!("{}:{port}", domain.to_ascii_lowercase()))
+}
 
 /// 连接中转服务器所需的配置：桌面客户端编译进程序，网页控制台从环境变量读取。
 #[derive(Clone)]
@@ -70,6 +102,9 @@ impl std::fmt::Debug for LinkConfig {
 /// 怎样校验中转服务器的证书
 #[derive(Clone)]
 pub enum Trust {
+    /// No relay, DNS, TOFU store or signaling task. The port is used by
+    /// hosts only; a controller gets the destination port from its target.
+    Lan { port: u16 },
     /// 配置了指纹：只认这一个
     Pinned([u8; 32]),
     /// 没有配置：第一次连上时记下服务器的指纹，之后只认它（Trust On First Use）
@@ -82,6 +117,13 @@ pub trait TrustStore: Send + Sync + 'static {
     fn load(&self, server: &str) -> Option<[u8; 32]>;
     /// 第一次连上 `server`：记下它的指纹
     fn save(&self, server: &str, fp: [u8; 32]);
+
+    /// Persistent stores can reject a connection if the first pin cannot be
+    /// committed, or a concurrent first connection recorded a different pin.
+    fn try_save(&self, server: &str, fp: [u8; 32]) -> anyhow::Result<()> {
+        self.save(server, fp);
+        Ok(())
+    }
 }
 
 /// 只记在内存里的 [`TrustStore`]（本次运行有效；测试、没有地方保存时用）
@@ -109,6 +151,19 @@ impl TrustStore for MemoryTrust {
 }
 
 impl LinkConfig {
+    pub fn lan(port: u16, name: impl Into<String>, os: impl Into<String>) -> Self {
+        Self {
+            server: crate::lan::NAMESPACE.into(),
+            trust: Trust::Lan { port },
+            name: name.into(),
+            os: os.into(),
+        }
+    }
+
+    pub fn is_lan(&self) -> bool {
+        matches!(self.trust, Trust::Lan { .. })
+    }
+
     /// `fingerprint`：服务器日志里打印的 64 位十六进制指纹（允许用 `:` 或空白分隔）。
     /// 空字符串表示没有配置：第一次连上时记下服务器的指纹（先只记在内存里，用 [`LinkConfig::with_store`] 换成能保存下来的）。
     pub fn new(
@@ -117,12 +172,17 @@ impl LinkConfig {
         name: impl Into<String>,
         os: impl Into<String>,
     ) -> Result<Self> {
+        let server = server.into();
+        ensure!(
+            server.trim() != crate::lan::NAMESPACE,
+            "reserved LAN namespace"
+        );
         let trust = match parse_fingerprint(fingerprint)? {
             Some(fp) => Trust::Pinned(fp),
             None => Trust::FirstUse(Arc::new(MemoryTrust::default())),
         };
         Ok(Self {
-            server: server.into(),
+            server,
             trust,
             name: name.into(),
             os: os.into(),
@@ -145,6 +205,7 @@ impl LinkConfig {
     /// 这次连接认哪个指纹：配置的，或者之前记下的；`None` 表示第一次连接，记下对方的
     fn expected(&self) -> Option<[u8; 32]> {
         match &self.trust {
+            Trust::Lan { .. } => None,
             Trust::Pinned(fp) => Some(*fp),
             Trust::FirstUse(store) => store.load(&self.server),
         }
@@ -240,6 +301,21 @@ struct Seen {
 
 /// `expected`：只认这个指纹；`None` 表示第一次连接，什么证书都接受（指纹记在 `seen` 里）
 fn client_config(expected: Option<[u8; 32]>, seen: Arc<Seen>) -> Result<ClientConfig> {
+    client_tls(expected, seen, ALPN, transport_config())
+}
+
+/// The TLS signature is always verified. LAN authenticates the TLS exporter
+/// with Noise instead of trusting a relay certificate or persisting a TOFU pin.
+pub(crate) fn lan_client_config(transport: TransportConfig) -> Result<ClientConfig> {
+    client_tls(None, Arc::default(), airhand_proto::LAN_ALPN, transport)
+}
+
+fn client_tls(
+    expected: Option<[u8; 32]>,
+    seen: Arc<Seen>,
+    alpn: &[u8],
+    transport: TransportConfig,
+) -> Result<ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -250,9 +326,9 @@ fn client_config(expected: Option<[u8; 32]>, seen: Arc<Seen>) -> Result<ClientCo
             seen,
         }))
         .with_no_client_auth();
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    cfg.transport_config(Arc::new(transport_config()));
+    cfg.transport_config(Arc::new(transport));
     Ok(cfg)
 }
 
@@ -398,6 +474,9 @@ pub async fn connect_signal(
     role: Role,
     first: Option<&ClientMsg>,
 ) -> std::result::Result<Signal, Problem> {
+    if cfg.is_lan() {
+        return Err(Problem::failed("LAN has no relay signaling connection"));
+    }
     let mismatch = Arc::new(AtomicBool::new(false));
     handshake(cfg, role, first, mismatch.clone())
         .await
@@ -442,7 +521,7 @@ async fn handshake(
     // 对方说的是 Airhand 的协议（版本对不上也算）：第一次连接的话，记下它的指纹
     if let (Trust::FirstUse(store), None) = (&cfg.trust, expected) {
         info!(server = %cfg.server, fingerprint = %format_fingerprint(&fp), "first connection to this server, remembering its certificate");
-        store.save(&cfg.server, fp);
+        store.try_save(&cfg.server, fp)?;
     }
     if resp.version != SIGNAL_VERSION {
         return Err(Problem::Incompatible {

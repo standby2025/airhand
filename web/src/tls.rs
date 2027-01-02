@@ -6,9 +6,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use airhand_paths::write_new;
+use anyhow::{Context, Result, ensure};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
 use tokio_rustls::TlsAcceptor;
 use tracing::info;
@@ -19,30 +20,26 @@ pub struct Tls {
     pub fingerprint: String,
 }
 
-/// 读取证书；文件不存在时生成一张自签名证书写进去（之后重启都用它，浏览器就不会每次都提示）。
+/// 读取证书。只有两个文件都不存在时才生成，绝不覆盖已有文件。
 pub fn load_or_generate(cert_path: &Path, key_path: &Path, names: &[String]) -> Result<Tls> {
-    if !cert_path.exists() || !key_path.exists() {
+    let cert_exists = crate::present(cert_path)?;
+    ensure!(
+        cert_exists == crate::present(key_path)?,
+        "incomplete HTTPS pair: restore both {} and {}; refusing to replace either file",
+        cert_path.display(),
+        key_path.display()
+    );
+    if !cert_exists {
         info!(
             "no HTTPS certificate found, generating a self-signed one: {}",
             cert_path.display()
         );
         let ck = rcgen::generate_simple_self_signed(names.to_vec())
             .context("can't generate the certificate")?;
-        for dir in [cert_path.parent(), key_path.parent()]
-            .into_iter()
-            .flatten()
-        {
-            std::fs::create_dir_all(dir).ok();
-        }
-        std::fs::write(cert_path, ck.cert.pem())
-            .with_context(|| format!("can't write the certificate: {}", cert_path.display()))?;
-        std::fs::write(key_path, ck.signing_key.serialize_pem())
-            .with_context(|| format!("can't write the private key: {}", key_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
-        }
+        write_new(cert_path, ck.cert.pem().as_bytes())
+            .with_context(|| format!("can't create the certificate: {}", cert_path.display()))?;
+        write_new(key_path, ck.signing_key.serialize_pem().as_bytes())
+            .with_context(|| format!("can't create the private key: {}", key_path.display()))?;
     }
 
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
@@ -56,18 +53,7 @@ pub fn load_or_generate(cert_path: &Path, key_path: &Path, names: &[String]) -> 
     );
     let key = PrivateKeyDer::from_pem_file(key_path)
         .with_context(|| format!("can't read the private key: {}", key_path.display()))?;
-    build(chain, key)
-}
 
-/// 临时生成一张自签名证书（只在内存里，重启后会换一张）。
-pub fn generate(names: &[String]) -> Result<Tls> {
-    let ck = rcgen::generate_simple_self_signed(names.to_vec())
-        .context("can't generate the certificate")?;
-    let key = PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der());
-    build(vec![ck.cert.der().clone()], key.into())
-}
-
-fn build(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<Tls> {
     let fingerprint = Sha256::digest(chain[0].as_ref())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -92,15 +78,19 @@ mod tests {
 
     #[test]
     fn self_signed() {
-        let a = generate(&["localhost".into(), "192.168.1.10".into()]).unwrap();
-        assert_eq!(a.fingerprint.len(), 64);
-
-        let dir = std::env::temp_dir().join(format!("airhand-web-tls-{}", std::process::id()));
-        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
-        let first = load_or_generate(&cert, &key, &["localhost".into()]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        let first =
+            load_or_generate(&cert, &key, &["localhost".into(), "192.168.1.10".into()]).unwrap();
+        assert_eq!(first.fingerprint.len(), 64);
         // 第二次读取同一张证书
         let again = load_or_generate(&cert, &key, &["localhost".into()]).unwrap();
         assert_eq!(first.fingerprint, again.fingerprint);
-        let _ = std::fs::remove_dir_all(&dir);
+        let original = std::fs::read(&cert).unwrap();
+        let missing = dir.path().join("missing.pem");
+        assert!(load_or_generate(&cert, &missing, &[]).is_err());
+        assert!(load_or_generate(&missing, &key, &[]).is_err());
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read(&cert).unwrap(), original);
     }
 }

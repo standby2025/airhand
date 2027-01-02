@@ -1,12 +1,11 @@
 [package]
 name = "airhand-link"
 description = "Airhand client side of the relay link: QUIC with certificate pinning and reconnects, session streams, UI-independent controller sessions and the host's server connection"
-version = "0.5.8"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 
-# 桌面客户端（client/src-tauri）、网页控制台（web/）和 Android（android/native）共用，不依赖任何 GUI 库。
-# 两者都是独立的 Cargo 工作区；这个库和 airhand-proto 一样属于根目录的工作区（在仓库根目录 cargo test）
+# 桌面、网页控制台和移动端共用的链路。不依赖 GUI 或浏览器的 WebSocket 协议。
 
 [features]
 default = ["client"]
@@ -34,8 +33,6 @@ client = [
     "tokio/time",
     "tokio/net",
 ]
-# 控制台（界面）和控制端服务之间的 WebSocket 协议：桌面客户端和网页控制台共用（见 src/console.rs）
-console = ["client", "dep:futures-util", "dep:serde_json"]
 # 测试用的钩子（服务器的测试打开，见 server/Cargo.toml）：让一端的 socket 只往中转发包，模拟直连突然断了
 test-hooks = ["client"]
 
@@ -52,7 +49,6 @@ tracing = "0.1"
 anyhow = { version = "1", optional = true }
 bytes = { version = "1", optional = true }
 curve25519-dalek = { version = "4", optional = true }
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 # 直连时枚举活动网卡。两台只靠网线互连的电脑可能用 169.254/16。
 if-addrs = { version = "0.15", features = ["link-local"], optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
@@ -62,7 +58,6 @@ rcgen = { version = "0.14", default-features = false, features = ["ring"], optio
 ring = { version = "0.17", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 # risky-raw-split：取出 Noise 的两把密钥，再派生每条通道、每个方向各自的密钥（见 src/secure.rs）
 snow = { version = "0.10", features = ["risky-raw-split"], optional = true }
@@ -82,4 +77,8 @@ serde_json = "1"
 [[test]]
 name = "protocol"
 path = "tests/protocol.rs"
+required-features = ["client"]
+
+[[example]]
+name = "check_release_relay"
 required-features = ["client"]

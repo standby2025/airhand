@@ -1,25 +1,22 @@
 //! 浏览器控制台的 WebSocket（`/ws`）。每个连接就是一个控制台（一个浏览器标签页），
-//! 有自己的控制端服务和到中转服务器的连接，标签页关掉时它的会话全部断开。
+//! 有自己的控制端服务和可选的中转连接，标签页关掉时它的会话全部断开。
 //!
-//! 协议和桌面版一样，见 `airhand_link::console`；这里只管接受连接（检查 Origin）、把 axum 的 WebSocket 接上去。
-//! 剪贴板由浏览器自己同步（`airhand_link::controller::Frontend::Browser`）。
+//! 这里检查 Origin、接受连接，再把 WebSocket 交给 [`crate::protocol`]。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use airhand_link::console::{self, MAX_MESSAGE, Setup, WsMessage};
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::header::{HOST, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use futures_util::{SinkExt, StreamExt, future};
-use serde_json::json;
 use tracing::{info, warn};
 
 use crate::http::App;
+use crate::protocol;
 
-pub async fn upgrade(
+pub(super) async fn upgrade(
     ws: WebSocketUpgrade,
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -29,7 +26,7 @@ pub async fn upgrade(
         warn!(%peer, origin = ?headers.get(ORIGIN), "rejected a WebSocket opened by another website");
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.max_message_size(MAX_MESSAGE)
+    ws.max_message_size(protocol::MAX_MESSAGE)
         .on_upgrade(move |socket| run(socket, app, peer))
 }
 
@@ -57,47 +54,16 @@ fn same_origin(headers: &HeaderMap) -> bool {
 
 async fn run(socket: WebSocket, app: Arc<App>, peer: SocketAddr) {
     info!(%peer, "console opened");
-    let socket = socket
-        .with(|m| future::ready(Ok::<_, axum::Error>(to_axum(m))))
-        .map(|m| m.map(from_axum));
-    let setup = Setup {
-        link: app.link.clone(),
-        identity: app.identity.clone(),
-        // 界面语言由浏览器自己决定
-        info: json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "server": app.link.server,
-            "pinned": app.link.pinned(),
-            // 被控端看到的控制端名称
-            "hostname": app.link.name,
-        }),
-        report: None,
-        clipboard: None,
-        session: None,
-        video: None,
-        local_decode: None,
-    };
-    match console::serve(socket, setup).await {
+    match protocol::serve(
+        socket,
+        app.link.clone(),
+        app.identity.clone(),
+        app.lan.clone(),
+    )
+    .await
+    {
         Ok(()) => info!(%peer, "console closed"),
         Err(e) => info!(%peer, "console closed: {e:#}"),
-    }
-}
-
-fn from_axum(m: Message) -> WsMessage {
-    match m {
-        Message::Text(t) => WsMessage::Text(t.as_str().to_owned()),
-        Message::Binary(b) => WsMessage::Binary(b),
-        Message::Ping(_) | Message::Pong(_) => WsMessage::Ping,
-        Message::Close(_) => WsMessage::Close,
-    }
-}
-
-fn to_axum(m: WsMessage) -> Message {
-    match m {
-        WsMessage::Text(t) => Message::Text(t.into()),
-        WsMessage::Binary(b) => Message::Binary(b),
-        WsMessage::Ping => Message::Ping(Default::default()),
-        WsMessage::Close => Message::Close(None),
     }
 }
 
@@ -145,21 +111,5 @@ mod tests {
             ("x-forwarded-host", "airhand.example.com"),
             ("origin", "https://airhand.example.com")
         ])));
-    }
-
-    #[test]
-    fn message_conversion() {
-        for m in [
-            WsMessage::Text("{}".into()),
-            WsMessage::Binary(vec![1, 2].into()),
-            WsMessage::Ping,
-            WsMessage::Close,
-        ] {
-            assert_eq!(from_axum(to_axum(m.clone())), m);
-        }
-        assert_eq!(
-            from_axum(Message::Pong(Default::default())),
-            WsMessage::Ping
-        );
     }
 }

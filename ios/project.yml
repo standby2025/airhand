@@ -10,9 +10,9 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.5.8"
+    MARKETING_VERSION: "0.6.0"
     # 完整的版本号（带 -rc.N，MARKETING_VERSION 只能是 X.Y.Z）：检查更新时和发布比较。发布时 set-version.mjs 按 tag 改写
-    AIRHAND_VERSION: "0.5.8"
+    AIRHAND_VERSION: "0.6.0"
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Manual
@@ -52,6 +52,9 @@ targets:
       # 手柄的震动：游戏让被控端的虚拟手柄震动时，这里接着的手柄跟着震（Gamepads.swift）
       - sdk: CoreHaptics.framework
       - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreImage.framework
+      - sdk: Network.framework
     entitlements:
       path: Airhand/Airhand.entitlements
       properties:
@@ -72,7 +75,8 @@ targets:
         LSSupportsOpeningDocumentsInPlace: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
-        NSLocalNetworkUsageDescription: "Airhand 会尝试在局域网里和对方设备直连，画面和声音不再绕道服务器，延迟更低。"
+        NSLocalNetworkUsageDescription: "允许 Airhand 在局域网内直连设备，并在你开启屏幕直播时向已授权的设备共享画面和声音。"
+        NSCameraUsageDescription: "仅在你扫码连接时使用相机读取对方的 Airhand 局域网地址。"
         NSMicrophoneUsageDescription: "只在你打开“麦克风”时把声音转发给正在控制的电脑，供那里的会议软件和语音输入使用。"
         CFBundleURLTypes:
           - CFBundleURLName: app.airhand.ios

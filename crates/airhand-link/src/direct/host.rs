@@ -2,8 +2,8 @@
 //!
 //! * [`DirectHub`]：被控端和服务器的一条连接上一个。在连中转的 endpoint 上接受控制端连过来的直连，按控制端证书的指纹
 //!   交给那个会话（有会话在发候选地址时才接受：被控端不是一台随便能连的服务器）；
-//! * [`run`]：每个会话一个任务。会话开始之后发一轮候选地址（[`HostMsg::Direct`]，带着本端证书的指纹），等控制端回答
-//!   （带着它的指纹）、打洞、等它连过来（它可能从好几个地址都连上了：用它开了流的那一条，见 [`chosen`]）；
+//! * `run`：每个会话一个任务。会话开始之后发一轮候选地址（[`HostMsg::Direct`]，带着本端证书的指纹），等控制端回答
+//!   （带着它的指纹）、打洞、等它连过来（它可能从好几个地址都连上了：用它开了流的那一条，见 `chosen`）；
 //!   通了之后接到会话的 [`Paths`] 上，每 [`PROBE_EVERY`] 在两条路上各探测一次（`HostDatagram::Probe`），
 //!   按 [`Selector`] 换路；断了过一会儿再来一轮。
 
@@ -364,7 +364,7 @@ async fn serve(s: &mut Session, round: u32, conn: Connection, first: RecvStream)
         }
     }
     // 直连已接上，但还没有量过往返时延，媒体仍走中转。
-    select_media(s, Via::Relay);
+    select_media(s, Via::Primary);
     let mut sel = Selector::new(s.policy);
     let connected = Instant::now();
     let mut last_report: Option<(PathReport, Instant)> = None;
@@ -377,7 +377,7 @@ async fn serve(s: &mut Session, round: u32, conn: Connection, first: RecvStream)
             _ = tick.tick() => {
                 // 两条路上各发一个探测，控制端从同一条路弹回来
                 let probe = HostDatagram::Probe { t: now_us() };
-                s.datagrams.send_on(Via::Relay, &probe);
+                s.datagrams.send_on(Via::Primary, &probe);
                 s.datagrams.send_on(Via::Direct, &probe);
                 sel.decide(Instant::now())
             }
@@ -403,7 +403,7 @@ async fn serve(s: &mut Session, round: u32, conn: Connection, first: RecvStream)
                 session_id = s.session_id,
                 to = ?sw.to,
                 lost = sw.lost,
-                relay_ms = ?sel.rtt(Via::Relay),
+                relay_ms = ?sel.rtt(Via::Primary),
                 direct_ms = ?sel.rtt(Via::Direct),
                 "video and audio switch paths"
             );
@@ -431,7 +431,7 @@ async fn serve(s: &mut Session, round: u32, conn: Connection, first: RecvStream)
         apply(
             s,
             Switch {
-                to: Via::Relay,
+                to: Via::Primary,
                 lost: true,
             },
         );

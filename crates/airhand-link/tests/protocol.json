@@ -31,9 +31,24 @@
       "sid": 3
     },
     {
-      "cmd": "display",
-      "index": 1,
+      "cmd": "viewReady",
+      "shown": [
+        {
+          "display": 1,
+          "generation": 4294967295
+        }
+      ],
       "sid": 3
+    },
+    {
+      "cmd": "view",
+      "sid": 3,
+      "streams": [
+        {
+          "display": 1,
+          "maxShort": 0
+        }
+      ]
     },
     {
       "cmd": "application",
@@ -102,11 +117,6 @@
     },
     {
       "cmd": "privacy",
-      "on": true,
-      "sid": 3
-    },
-    {
-      "cmd": "extend",
       "on": true,
       "sid": 3
     },
@@ -196,6 +206,9 @@
   "connectOptions": {
     "audio": true,
     "hostKey": "abababababababababababababababababababababababababababababababab",
+    "mode": {
+      "kind": "desktop"
+    },
     "pairing": "482913",
     "privacy": true,
     "resume": [
@@ -224,6 +237,113 @@
       "maxShort": 1080
     }
   },
+  "displayEvents": [
+    {
+      "displays": [
+        {
+          "height": 1080,
+          "index": 0,
+          "name": "screen0",
+          "primary": true,
+          "width": 1920,
+          "x": 0,
+          "y": 0
+        },
+        {
+          "height": 1080,
+          "index": 1,
+          "name": "screen1",
+          "primary": false,
+          "width": 1920,
+          "x": 1920,
+          "y": 0
+        }
+      ],
+      "shown": [
+        {
+          "display": 1,
+          "generation": 0
+        }
+      ],
+      "type": "displays"
+    },
+    {
+      "displays": [
+        {
+          "height": 1080,
+          "index": 0,
+          "name": "screen0",
+          "primary": true,
+          "width": 1920,
+          "x": 0,
+          "y": 0
+        },
+        {
+          "height": 1080,
+          "index": 1,
+          "name": "screen1",
+          "primary": false,
+          "width": 1920,
+          "x": 1920,
+          "y": 0
+        }
+      ],
+      "shown": [
+        {
+          "display": 1,
+          "generation": 4294967295
+        }
+      ],
+      "type": "displays"
+    },
+    {
+      "displays": [
+        {
+          "height": 1080,
+          "index": 0,
+          "name": "screen0",
+          "primary": true,
+          "width": 1920,
+          "x": 0,
+          "y": 0
+        },
+        {
+          "height": 1080,
+          "index": 1,
+          "name": "screen1",
+          "primary": false,
+          "width": 1920,
+          "x": 1920,
+          "y": 0
+        }
+      ],
+      "shown": [],
+      "type": "displays"
+    }
+  ],
+  "extensionEvents": [
+    {
+      "landscape": false,
+      "position": "left",
+      "shared": false,
+      "state": "starting",
+      "type": "extension"
+    },
+    {
+      "landscape": false,
+      "position": "above",
+      "shared": false,
+      "state": "on",
+      "type": "extension"
+    },
+    {
+      "landscape": true,
+      "position": "right",
+      "shared": false,
+      "state": "failed",
+      "type": "extension"
+    }
+  ],
   "input": [
     {
       "type": "mouseMove",
@@ -325,7 +445,7 @@
       "captureUs": 123456794012,
       "codec": "h264",
       "height": 1024,
-      "hex": "010100180100000000050004010000009c2d99be1c00000004",
+      "hex": "0101001e0100000000050004010000009c2d99be1c00000002040700000004",
       "key": true,
       "kind": 1,
       "name": "keyframe of the second stream",

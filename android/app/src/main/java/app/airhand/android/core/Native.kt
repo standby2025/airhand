@@ -31,6 +31,14 @@ object Native {
     ): ByteArray?
     @JvmStatic external fun ctlAck(handle: Long, sid: Int, seq: Int)
 
+    /** 仅限独占的解码线程。pixels 只读，只能在下一次 decode/reset 前同步上传。 */
+    @JvmStatic external fun rivDecode(
+        data: ByteArray, offset: Int, len: Int, key: Boolean,
+        width: Int, height: Int, mask: Int, update: IntArray,
+    ): Boolean
+    @JvmStatic external fun rivPixels(): ByteBuffer?
+    @JvmStatic external fun rivReset()
+
     /** 本机麦克风的一个 Opus 包（48 kHz 单声道，20 ms），Rust 补上声音包头。 */
     @JvmStatic external fun ctlMic(
         handle: Long, sid: Int, buf: ByteBuffer, offset: Int, len: Int, seq: Int, start: Boolean, captureUs: Long,
@@ -48,6 +56,9 @@ object Native {
     @JvmStatic external fun hostCall(handle: Long, json: String)
     @JvmStatic external fun hostTick(handle: Long): String?
     @JvmStatic external fun hostWaitWindow(handle: Long, timeoutMs: Int): Boolean
+    @JvmStatic external fun hostRivScreen(
+        handle: Long, pixels: ByteBuffer, width: Int, height: Int, captureUs: Long, key: Boolean, onlyCore: Boolean,
+    ): Boolean
 
     /** `flags`：bit0 关键帧，bit1 参数集；`codec`：[Codec.id] */
     @JvmStatic external fun hostVideo(

@@ -8,6 +8,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         runner.onFail = { [weak self] message in
             self?.finishBroadcastWithError(NSError(domain: "app.airhand", code: 1, userInfo: [NSLocalizedDescriptionKey: message]))
         }
+        // 没有共享目录时不能退回扩展自己的编译时默认配置，绕过 App 里已关闭的共享。
+        guard SharedStore.hasGroup else { runner.onFail(L.t("share_no_group")); return }
         runner.start()
     }
 

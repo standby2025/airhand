@@ -26,8 +26,7 @@ class ShareFilesActivity : Activity() {
         val send: ((JSONArray) -> Boolean)? = when {
             session?.viewOnly == true -> null // 不能把准备发给观看对象的文件转发给其他连接。
             session?.canOfferFiles() == true -> { files -> session.offerFiles(files) }
-            HostService.canOfferFiles() -> { files -> HostService.offerFiles(files) }
-            else -> null
+            else -> HostService.fileRecipient()
         }
         val ok = send != null && uris.isNotEmpty() && ClipFiles.offer(this, uris, send)
         Toast.makeText(

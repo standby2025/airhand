@@ -3,46 +3,70 @@
 //   node .github/scripts/set-version.mjs 0.4.0-rc.1
 //
 // 版本号只能是 X.Y.Z 或 X.Y.Z-rc.N：Android 的 versionCode 由它算出（见 android/app/build.gradle.kts 的 appVersionCode）。
-// iOS 的 MARKETING_VERSION 只写数字部分（CFBundleShortVersionString 必须是 X.Y.Z），完整版本另外写进 AIRHAND_VERSION
-// （检查更新时和发布比较）；其余各端写完整版本（含 -rc.N）。
+// Apple 的 CFBundleShortVersionString 只能是 X.Y.Z；应用和更新器用完整版本（含 -rc.N）。
 import { readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 
-const version = process.argv[2] ?? "";
-const m = /^(\d+)\.(\d+)\.(\d+)(?:-rc\.\d+)?$/.exec(version);
-if (!m) {
-  console.error(`expected X.Y.Z or X.Y.Z-rc.N (e.g. 0.4.0, 0.4.0-rc.1), got "${version}"`);
-  process.exit(1);
-}
-const base = `${m[1]}.${m[2]}.${m[3]}`;
 const root = new URL("../../", import.meta.url);
+const read = (file) => readFileSync(new URL(file, root), "utf8");
+const cargoVersion = /^(version\s*=\s*")([^"]+)(")/m;
 
-// [文件, 匹配（第 2 组是旧版本号）, 新版本号]；都只替换第一处
-const targets = [
-  // 桌面版：安装包文件名、程序里显示的版本
-  ["client/src-tauri/tauri.conf.json", /("version"\s*:\s*")([^"]*)(")/, version],
-  // 桌面版 Rust（config.rs 的 VERSION = CARGO_PKG_VERSION）
-  ["client/src-tauri/Cargo.toml", /^(version\s*=\s*")([^"]*)(")/m, version],
-  // Android：versionName 和 APK 文件名
-  ["android/app/build.gradle.kts", /^(val appVersion\s*=\s*")([^"]*)(")/m, version],
-  ["android/native/Cargo.toml", /^(version\s*=\s*")([^"]*)(")/m, version],
-  // iOS
-  ["ios/native/Cargo.toml", /^(version\s*=\s*")([^"]*)(")/m, version],
-  ["ios/project.yml", /^(\s*MARKETING_VERSION:\s*")([^"]*)(")/m, base],
-  ["ios/project.yml", /^(\s*AIRHAND_VERSION:\s*")([^"]*)(")/m, version],
-  // 网页控制台（菜单里显示的版本 = web/src/console.rs 的 CARGO_PKG_VERSION）。它的 Docker 镜像用 --locked 构建，
-  // Cargo.lock 里记着它自己的版本，要一起改，否则 cargo 要更新 Cargo.lock、构建失败
-  ["web/Cargo.toml", /^(version\s*=\s*")([^"]*)(")/m, version],
-  ["web/Cargo.lock", /^(name = "airhand-web"\r?\nversion = ")([^"]*)(")/m, version],
-];
+// 每个工作区只有一个锁文件。桌面端所有成员继承同一个 [workspace.package].version。
+const withPaths = ["", "desktop/", "web/"];
+const workspaces = [...withPaths, "android/native/", "ios/native/"];
+const desktopMembers = ["airhand-host", "airhand-player", "airhand-clipboard", "airhand-profile", "airhand-updater"];
+const members = ["crates/airhand-proto/", "crates/airhand-link/", "crates/airhand-terminal/", "crates/airhand-mobile/"];
 
-for (const [file, pattern, value] of targets) {
-  const url = new URL(file, root);
-  const text = readFileSync(url, "utf8");
-  const found = pattern.exec(text);
-  if (!found) {
-    console.error(`${file}: version field not found`);
-    process.exit(1);
+// 先验证所有输入，再一次写回；测试在内存里验证同一份改动，不改检出目录。
+export function releaseChanges(version, load = read) {
+  const tag = /^(0|[1-9]\d*)\.(0|[1-9]\d?)\.(0|[1-9]\d?)(?:-rc\.([1-9]\d?))?$/.exec(version);
+  if (!tag || Number(tag[4]) > 98) throw new Error(`Expected X.Y.Z or X.Y.Z-rc.N (rc 1–98), got "${version}"`);
+  const changes = new Map();
+  const replace = (file, pattern, next = version) => {
+    const text = changes.get(file) ?? load(file);
+    if (!pattern.test(text)) throw new Error(`${file}: version field not found`);
+    changes.set(file, text.replace(pattern, (_, pre, _old, post) => pre + next + post));
+  };
+
+  // airhand-paths inherits the root workspace version; desktop and web also
+  // lock it as a local dependency, but mobile builds do not depend on it.
+  const packages = new Set([...desktopMembers, "airhand-paths"]);
+  const roots = new Map();
+  for (const dir of [...workspaces, ...members]) {
+    const file = `${dir}Cargo.toml`;
+    replace(file, cargoVersion);
+    const name = dir ? /^name\s*=\s*"([^"]+)"/m.exec(changes.get(file))?.[1] : "airhand-server";
+    if (!name) throw new Error(`${file}: package name not found`);
+    packages.add(name);
+    roots.set(dir, name);
   }
-  writeFileSync(url, text.replace(pattern, (_, pre, _old, post) => pre + value + post));
-  console.log(`${file}: ${found[2]} -> ${value}`);
+  for (const dir of workspaces) {
+    const file = `${dir}Cargo.lock`;
+    const expected = new Set([roots.get(dir), ...(dir === "desktop/" ? desktopMembers : [])]);
+    if (withPaths.includes(dir)) expected.add("airhand-paths");
+    // 不改注册表或 Git 依赖（例如 airhand-dock），也不重排 Cargo.lock。
+    const lock = load(file).replace(/^(name = "([^"]+)"\r?\nversion = ")[^"]+"(?!\r?\nsource = )/gm, (line, pre, name) => {
+      if (!packages.has(name)) return line;
+      expected.delete(name);
+      return `${pre}${version}"`;
+    });
+    if (expected.size) throw new Error(`${file}: missing ${[...expected].join(", ")}`);
+    changes.set(file, lock);
+  }
+  replace("android/app/build.gradle.kts", /^(val appVersion\s*=\s*")([^"]+)(")/m);
+  replace("ios/project.yml", /^(\s*MARKETING_VERSION:\s*")([^"]+)(")/m, version.split("-")[0]);
+  replace("ios/project.yml", /^(\s*AIRHAND_VERSION:\s*")([^"]+)(")/m);
+  return changes;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const version = process.argv[2] ?? "";
+  if (version === "--print") {
+    console.log(cargoVersion.exec(read("desktop/Cargo.toml"))[2]);
+  } else {
+    for (const [file, text] of releaseChanges(version)) {
+      writeFileSync(new URL(file, root), text);
+      console.log(`${file}: ${version}`);
+    }
+  }
 }

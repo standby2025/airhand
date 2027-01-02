@@ -103,6 +103,7 @@ import app.airhand.android.R
 import app.airhand.android.controller.DeviceAction
 import app.airhand.android.controller.RemoteSession
 import app.airhand.android.controller.RemoteSession.Mode
+import app.airhand.android.controller.SessionMode
 import app.airhand.android.controller.TerminalSession
 import app.airhand.android.core.Code
 import app.airhand.android.core.ExtensionPosition
@@ -110,12 +111,12 @@ import app.airhand.android.core.ExtensionResolution
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.Problem
 import app.airhand.android.core.ServerState
+import app.airhand.android.data.CodeMode
+import app.airhand.android.data.Lan
 import app.airhand.android.data.SavedDevice
 import app.airhand.android.data.Settings
 import app.airhand.android.data.relay
 import app.airhand.android.data.selectRelay
-import app.airhand.android.data.selectedRelay
-import app.airhand.android.data.servers
 import app.airhand.android.ui.CodeInput
 import app.airhand.android.ui.ConfirmDialog
 import app.airhand.android.ui.EditTextDialog
@@ -124,13 +125,14 @@ import app.airhand.android.ui.Messages
 import app.airhand.android.ui.OsAvatar
 import app.airhand.android.ui.SectionTitle
 import app.airhand.android.ui.ServerPill
+import app.airhand.android.ui.displayName
 import app.airhand.android.ui.screenResolution
 import app.airhand.android.ui.session.SessionActivity
 import app.airhand.android.ui.terminal.TerminalActivity
 import app.airhand.android.ui.theme.Brand
 import kotlinx.coroutines.launch
 
-private data class PairingPrompt(val code: String, val problem: Problem, val mode: Mode?, val extension: ExtensionResolution? = null)
+private data class PairingPrompt(val code: String, val problem: Problem, val mode: SessionMode.Screen?)
 
 private val DeviceAction.label get() = when (this) {
     DeviceAction.LOCK_SCREEN -> R.string.action_lock_screen
@@ -142,19 +144,13 @@ private val DeviceAction.label get() = when (this) {
 private val DeviceAction.destructive get() = this == DeviceAction.RESTART || this == DeviceAction.SHUTDOWN
 private val OsKind.isComputer get() = this != OsKind.ANDROID && this != OsKind.IOS
 
-/** null 表示终端。旧版切到终端后可能还保留了上一次的画面偏好。 */
-internal val Settings.codeMode: Mode? get() = when {
-    preferTerminal -> null
-    preferViewOnly -> Mode.VIEW_ONLY
-    preferExtension -> Mode.EXTENSION
-    else -> Mode.CONTROL
+/** 终端不需要远程画面。 */
+internal val CodeMode.sessionMode: Mode? get() = when (this) {
+    CodeMode.TERMINAL -> null
+    CodeMode.VIEW_ONLY -> Mode.VIEW_ONLY
+    CodeMode.EXTENSION -> Mode.EXTENSION
+    CodeMode.CONTROL -> Mode.CONTROL
 }
-
-internal fun Settings.withCodeMode(mode: Mode?) = copy(
-    preferTerminal = mode == null,
-    preferViewOnly = mode == Mode.VIEW_ONLY,
-    preferExtension = mode == Mode.EXTENSION,
-)
 
 /** 点设备名始终打开桌面。iPhone / iPad 作为被控端时只提供观看。 */
 internal val OsKind.deviceMode get() = if (this == OsKind.IOS) Mode.VIEW_ONLY else Mode.CONTROL
@@ -178,6 +174,10 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     val settings by app.settings.flow.collectAsState()
     val client = app.controller
     val address = client.address
+    val lan = address == Lan.SERVER
+    val hasServer = settings.controllerServer == address && (lan || settings.relay(address) != null)
+    fun stillSelected() = hasServer && app.controller === client && app.settings.value.controllerServer == address
+    fun parse(input: String) = if (lan) Lan.input(input) else Code.parse(input)
     val server by key(client) { client.server.collectAsState() }
     // 重试时不要反复插入、移除错误卡片，把手指下的设备换成相邻的一台。
     var serverProblem by remember(client) {
@@ -192,18 +192,21 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     }
     val pendingActions by key(client) { client.pendingActions.collectAsState() }
     val presence by key(client) { client.devicePresence.collectAsState() }
-    val devices = app.devices.flow.collectAsState().value.filter { it.server.equals(address, true) }
+    val devices = app.devices.flow.collectAsState().value.filter { hasServer && it.server.equals(address, true) }
     val session by app.session.collectAsState()
-    val phase = key(session) { session?.phase?.collectAsState()?.value }
+    // 没有会话时不创建 key(null) 组，避免即时返回的配对请求随会话移除而丢失。
+    val phase = session?.let { key(it) { it.phase.collectAsState().value } }
     val terminals by app.terminals.collectAsState()
     val phases = terminals.associateWith { t -> key(t) { t.phase.collectAsState().value } }
 
-    var code by rememberSaveable(address) { mutableStateOf("") }
+    val lanDraft = rememberSaveable { mutableStateOf("") }
+    val relayDraft = key(address) { rememberSaveable { mutableStateOf("") } }
+    var code by if (lan) lanDraft else relayDraft
     var error by remember(client) { mutableStateOf<Problem?>(null) }
     var errorCode by remember(client) { mutableStateOf<String?>(null) }
-    var serverDetails by remember { mutableStateOf(false) }
-    var renaming by remember { mutableStateOf<SavedDevice?>(null) }
-    var confirming by remember { mutableStateOf<Pair<SavedDevice, DeviceAction>?>(null) }
+    var serverDetails by remember(client) { mutableStateOf(false) }
+    var renaming by remember(client) { mutableStateOf<SavedDevice?>(null) }
+    var confirming by remember(client) { mutableStateOf<Pair<SavedDevice, DeviceAction>?>(null) }
     // 配对重试沿用原会话的连接方式（null 是终端），不用可能已改变的首页选项。
     var askUser by remember(client) { mutableStateOf<PairingPrompt?>(null) }
     var matchScreen by rememberSaveable { mutableStateOf(true) }
@@ -227,12 +230,12 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
         followCustom = size.follow
         sizeError = false
     }
-    var deleting by remember { mutableStateOf<SavedDevice?>(null) }
+    var deleting by remember(client) { mutableStateOf<SavedDevice?>(null) }
     var closingTerminal by remember { mutableStateOf<TerminalSession?>(null) }
     val clipHasText = rememberClipHasText()
 
     // 第一次连接失败：在原地显示原因，会话作废
-    LaunchedEffect(session, phase) {
+    LaunchedEffect(session, phase, client) {
         val s = session ?: return@LaunchedEffect
         if (s.server != address) {
             if (phase is RemoteSession.Phase.Failed) app.endSession(s)
@@ -241,15 +244,15 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
         if (phase is RemoteSession.Phase.Failed) {
             error = phase.reason
             errorCode = s.code
-            if (phase.reason.needsPairing) askUser = PairingPrompt(s.code, phase.reason, s.mode, s.extension)
+            if (phase.reason.needsPairing) askUser = PairingPrompt(s.code, phase.reason, s.requestMode)
             app.endSession(s)
         }
         // 连上了：这台已经在“我的设备”里，输入框清空
-        if (phase is RemoteSession.Phase.Live && Code.parse(code) == s.code) code = ""
+        if (phase is RemoteSession.Phase.Live && parse(code) == s.code) code = ""
     }
     // 终端也一样
     for ((t, p) in phases) key(t) {
-        LaunchedEffect(p) {
+        LaunchedEffect(p, client) {
             if (t.server != address) {
                 if (p is RemoteSession.Phase.Failed) app.endTerminal(t)
                 return@LaunchedEffect
@@ -260,26 +263,31 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                 if (p.reason.needsPairing) askUser = PairingPrompt(t.code, p.reason, null)
                 app.endTerminal(t)
             }
-            if (p is RemoteSession.Phase.Live && Code.parse(code) == t.code) code = ""
+            if (p is RemoteSession.Phase.Live && parse(code) == t.code) code = ""
         }
     }
 
     val selected = settings.codeMode
 
     fun connect(parsed: String, mode: Mode) {
-        val resolution = if (mode == Mode.EXTENSION) {
-            // 从其他模式的菜单打开扩展屏时，不能使用当前看不见的自定义输入。
-            val size = if (selected != Mode.EXTENSION) screen.copy(follow = true) else chosenSize.copy(position = position)
-            if (!size.valid) {
-                sizeError = true
-                if (code != parsed) scope.launch { snackbar.showSnackbar(ctx.getString(R.string.extension_invalid)) }
-                return
+        val request = when (mode) {
+            Mode.CONTROL -> SessionMode.Desktop
+            Mode.VIEW_ONLY -> SessionMode.ViewOnly
+            Mode.TV -> SessionMode.Tv
+            Mode.EXTENSION -> {
+                // 从其他模式的菜单打开扩展屏时，不能使用当前看不见的自定义输入。
+                val size = if (selected != CodeMode.EXTENSION) screen.copy(follow = true) else chosenSize.copy(position = position)
+                if (!size.valid) {
+                    sizeError = true
+                    if (code != parsed) scope.launch { snackbar.showSnackbar(ctx.getString(R.string.extension_invalid)) }
+                    return
+                }
+                SessionMode.Extension(size)
             }
-            size
-        } else null
+        }
         // 已经在连这台了（连点两下、输入法重复提交）
         val cur = app.session.value
-        if (cur != null && cur.server == address && cur.code == parsed && cur.mode == mode && cur.extension == resolution) {
+        if (cur != null && cur.server == address && cur.code == parsed && cur.requestMode == request) {
             when (cur.phase.value) {
                 RemoteSession.Phase.Live, is RemoteSession.Phase.Reconnecting -> {
                     ctx.startActivity(Intent(ctx, SessionActivity::class.java))
@@ -291,7 +299,7 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
         }
         error = null
         errorCode = null
-        app.startSession(parsed, mode, extension = resolution)
+        app.startSession(parsed, request)
         focus.clearFocus()
     }
 
@@ -329,20 +337,48 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     val waitingTerminals = localTerminals.filter { !it.presented && phases[it] is RemoteSession.Phase.WaitingHost }.associateBy { it.code }
 
     fun go(c: String, mode: Mode?) {
-        if (app.controller !== client) return
-        val parsed = Code.parse(c)
+        if (!stillSelected()) return
+        val parsed = parse(c)
         if (parsed == null) {
-            error = Problem("invalidCode")
+            error = Problem(if (lan) "invalidLanAddress" else "invalidCode")
             errorCode = c
             return
         }
         if (mode == null) openTerminal(parsed) else connect(parsed, mode)
     }
 
-    fun submit(c: String) = go(c, app.settings.value.codeMode)
+    fun submit(c: String) {
+        if (lan) Lan.input(c)?.let { code = it }
+        go(c, app.settings.value.codeMode.sessionMode)
+    }
 
-    fun cardName(name: String, server: String): String =
-        if (settings.relays.isEmpty()) name else "$name · ${settings.relay(server)?.label ?: server}"
+    fun edit(input: String) {
+        code = input
+        error = null
+        errorCode = null
+    }
+
+    fun pasteAddress(input: String) {
+        val target = Lan.input(input)
+        if (target == null) {
+            scope.launch { snackbar.showSnackbar(ctx.getString(R.string.lan_invalid_address)) }
+            return
+        }
+        focus.clearFocus()
+        if (lan) return edit(target)
+        lanDraft.value = target
+        app.updateSettings { it.copy(lanControl = true) }
+    }
+
+    val scan = rememberLanScanner(snackbar) { target ->
+        if (lan && stillSelected() && !formBusy) {
+            edit(target)
+            focus.clearFocus()
+        }
+    }
+
+    fun serverLabel(server: String) = if (server == Lan.SERVER) ctx.getString(R.string.lan_direct)
+        else settings.relay(server)?.displayName ?: server
 
     fun cancel(c: String) {
         val terminal = connectingTerminals[c] ?: waitingTerminals[c]
@@ -367,7 +403,7 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                     Spacer(Modifier.width(12.dp))
                     Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge)
                 }
-                Box(Modifier.align(Alignment.CenterVertically)) {
+                if (hasServer && !lan) Box(Modifier.align(Alignment.CenterVertically)) {
                     ServerPill(server) { serverDetails = true }
                 }
             }
@@ -377,7 +413,8 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
         if (s != null && (phase is RemoteSession.Phase.Live || phase is RemoteSession.Phase.Reconnecting)) {
             item {
                 ActiveSessionCard(
-                    name = cardName(s.hostName.collectAsState().value.ifBlank { Code.format(s.code) }, s.server),
+                    name = s.hostName.collectAsState().value.ifBlank { Code.format(s.code) },
+                    server = serverLabel(s.server),
                     os = s.hostOs.collectAsState().value,
                     status = stringResource(when {
                         s.access.collectAsState().value.viewOnly -> R.string.view_only
@@ -396,7 +433,8 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
             item(key = "terminal-${t.deviceId}") {
                 val count = t.tabs.collectAsState().value.size
                 ActiveSessionCard(
-                    name = cardName(t.hostName.collectAsState().value.ifBlank { Code.format(t.code) }, t.server),
+                    name = t.hostName.collectAsState().value.ifBlank { Code.format(t.code) },
+                    server = serverLabel(t.server),
                     os = t.hostOs.collectAsState().value,
                     status = when (p) {
                         is RemoteSession.Phase.Ended -> stringResource(R.string.session_ended)
@@ -418,16 +456,36 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
             ) {
                 Column(Modifier.padding(16.dp)) {
-                    if (settings.relays.isNotEmpty()) ServerPicker(settings) { target ->
+                    Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ModeButton(!lan, true, {
+                            focus.clearFocus()
+                            if (settings.relays.isEmpty()) onOpenSettings()
+                            else app.updateSettings { it.copy(lanControl = false) }
+                        }, Modifier.weight(1f)) { Text(stringResource(R.string.lan_via_code)) }
+                        ModeButton(lan, true, {
+                            focus.clearFocus()
+                            app.updateSettings { it.copy(lanControl = true) }
+                        }, Modifier.weight(1f)) { Text(stringResource(R.string.lan_direct)) }
+                    }
+                    if (lan) {
+                        Text(stringResource(R.string.lan_connect_hint), style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else if (settings.relays.isNotEmpty()) ServerPicker(settings) { target ->
                         focus.clearFocus()
+                        if (target != address) code = ""
                         app.updateSettings { it.selectRelay(target) }
+                    }
+                    if (!hasServer) {
+                        if (settings.relays.isEmpty()) Text(stringResource(R.string.server_empty))
+                        TextButton(onClick = onOpenSettings) { Text(stringResource(R.string.open_settings)) }
+                        return@Column
                     }
                     ConnectionModes(
                         selected = selected,
                         enabled = !formBusy,
                         onSelect = { mode ->
                             // 不在回调里比较捕获的 selected。更新时以 SettingsStore 的最新值去重。
-                            app.updateSettings { it.withCodeMode(mode) }
+                            app.updateSettings { it.copy(codeMode = mode) }
                             sizeError = false
                             if (errorCode == code) {
                                 error = null
@@ -437,16 +495,16 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                     )
                     Text(
                         stringResource(when (selected) {
-                            Mode.VIEW_ONLY -> R.string.view_only_hint
-                            Mode.EXTENSION -> R.string.extension_off
-                            null -> R.string.terminal_connect_hint
-                            else -> R.string.control_hint
+                            CodeMode.VIEW_ONLY -> R.string.view_only_hint
+                            CodeMode.EXTENSION -> R.string.extension_off
+                            CodeMode.TERMINAL -> R.string.terminal_connect_hint
+                            CodeMode.CONTROL -> R.string.control_hint
                         }),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 10.dp),
                     )
-                    if (selected == Mode.EXTENSION) {
+                    if (selected == CodeMode.EXTENSION) {
                         val enabled = !formBusy
                         Text(stringResource(R.string.extension_resolution), style = MaterialTheme.typography.labelLarge)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -505,7 +563,14 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                         if (sizeError) Text(stringResource(R.string.extension_invalid), color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall)
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (lan) {
+                        LanInput(
+                            value = code, busy = formBusy, isError = formError != null && errorCode == code,
+                            onEdit = ::edit, onScan = scan,
+                            onPaste = if (clipHasText) ({ pasteAddress(app.clipboard.read().orEmpty()) }) else null,
+                            onSubmit = { submit(code) }, onCancel = { cancel(code) },
+                        )
+                    } else Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(stringResource(R.string.connect_hint), Modifier.weight(1f).padding(vertical = 10.dp), style = MaterialTheme.typography.labelLarge)
                         if (formBusy) {
                             TextButton(onClick = { cancel(code) }) {
@@ -519,7 +584,12 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                             }
                         } else if (clipHasText) {
                             TextButton(onClick = {
-                                val found = Code.find(app.clipboard.read())
+                                val text = app.clipboard.read()
+                                if (text != null && Lan.looksLikeAddress(text)) {
+                                    pasteAddress(text)
+                                    return@TextButton
+                                }
+                                val found = Code.find(text)
                                 if (found != null) {
                                     code = found
                                     submit(found)
@@ -534,20 +604,17 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
                         }
                     }
                     val codeLabel = stringResource(R.string.connect_title)
-                    CodeInput(
-                        value = code,
-                        onValueChange = {
-                            code = it
-                            if (errorCode != null) {
-                                error = null
-                                errorCode = null
-                            }
-                        },
-                        onComplete = { submit(it) },
-                        enabled = !formBusy,
-                        isError = formError != null && errorCode == code,
-                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = codeLabel },
-                    )
+                    if (!lan) key(client) {
+                        CodeInput(
+                            value = code,
+                            onValueChange = ::edit,
+                            onAddressPaste = ::pasteAddress,
+                            onComplete = { submit(it) },
+                            enabled = !formBusy,
+                            isError = formError != null && errorCode == code,
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = codeLabel },
+                        )
+                    }
                     AnimatedVisibility(formError != null) {
                         Text(
                             formError.orEmpty(),
@@ -560,11 +627,12 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
             }
         }
 
+        if (!hasServer) return@LazyColumn
         if (serverError != null) {
             item(key = "server-error") { ServerProblemCard(serverError, onOpenSettings) }
         }
 
-        item(key = "devices-title") { SectionTitle(stringResource(R.string.my_devices)) }
+        item(key = "devices-title") { SectionTitle("${stringResource(R.string.my_devices)} · ${serverLabel(address)}") }
         if (devices.isEmpty()) {
             item { EmptyDevices() }
         }
@@ -594,7 +662,7 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     }
 
     confirming?.let { (device, action) ->
-        val name = listOf(device.title(), Code.format(device.code)).filter { it.isNotBlank() }.joinToString(" · ")
+        val name = listOf(device.title(), Code.format(device.code), serverLabel(device.server)).filter { it.isNotBlank() }.joinToString(" · ")
         val label = stringResource(action.label)
         val message = when (action) {
             DeviceAction.LOCK_SCREEN -> R.string.device_lock_confirm
@@ -609,8 +677,9 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
             destructive = action.destructive,
             onDismiss = { confirming = null },
             onConfirm = {
-                if (confirming == null) return@ConfirmDialog
+                if (confirming != (device to action)) return@ConfirmDialog
                 confirming = null
+                if (!stillSelected() || app.devices.get(device.id) != device) return@ConfirmDialog
                 if (errorCode == device.code) {
                     error = null
                     errorCode = null
@@ -627,26 +696,33 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     }
 
     // 对方要配对码、或者对方的身份变了（用户确认是重装了之后重新配对）：输入对方托盘菜单里的配对码再连
-    askUser?.let { (c, p, mode, extension) ->
-        val hint = stringResource(R.string.pairing_hint)
+    val prompt = askUser
+    if (prompt != null) key(client, prompt) {
+        val (c, p, mode) = prompt
+        val details = "${serverLabel(address)} · ${Code.format(c)}\n${Messages.problem(ctx, p)}"
         EditTextDialog(
             title = stringResource(R.string.pairing_title),
             initial = "",
             label = stringResource(R.string.pairing_label),
-            supporting = Messages.problem(ctx, p),
+            supporting = details,
             placeholder = "000000",
             keyboardType = KeyboardType.Number,
-            validate = { if (it.count(Char::isDigit) == 6) null else hint },
+            confirmLabel = stringResource(R.string.connect),
+            // 从一开始就显示将要配对的地址和身份变更警告，不要让空输入的校验提示遮住它们。
+            validate = { value ->
+                val pin = value.filterNot { it.isWhitespace() || it == '-' }
+                if (pin.length == 6 && pin.all { it in '0'..'9' }) null else details
+            },
             onDismiss = { askUser = null },
             onSave = {
+                if (askUser != prompt || !stillSelected()) return@EditTextDialog
                 askUser = null
-                if (app.controller !== client) return@EditTextDialog
                 error = null
                 errorCode = null
                 if (mode == null) {
                     app.startTerminal(c, pairing = it.filter(Char::isDigit))
                 } else {
-                    app.startSession(c, mode, pairing = it.filter(Char::isDigit), extension = extension)
+                    app.startSession(c, mode, pairing = it.filter(Char::isDigit))
                 }
             },
         )
@@ -655,7 +731,8 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
         val count = cur.tabs.collectAsState().value.size
         ConfirmDialog(
             title = stringResource(R.string.disconnect_title),
-            text = stringResource(R.string.terminal_close_all_text, cur.hostName.collectAsState().value.ifBlank { Code.format(cur.code) }, count),
+            text = serverLabel(cur.server) + "\n\n" +
+                stringResource(R.string.terminal_close_all_text, cur.hostName.collectAsState().value.ifBlank { Code.format(cur.code) }, count),
             confirm = stringResource(R.string.disconnect),
             destructive = false,
             onDismiss = { closingTerminal = null },
@@ -680,14 +757,15 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
     deleting?.let { d ->
         ConfirmDialog(
             title = stringResource(R.string.device_delete_title),
-            text = stringResource(R.string.device_delete_text, d.title().ifBlank { Code.format(d.code) }),
+            text = serverLabel(d.server) + "\n\n" + stringResource(
+                if (lan) R.string.lan_delete_text else R.string.device_delete_text, d.title().ifBlank { Code.format(d.code) }),
             confirm = stringResource(R.string.delete),
             destructive = true,
             onDismiss = { deleting = null },
             onConfirm = {
                 deleting = null
                 val removed = d
-                app.devices.delete(d.id)
+                app.deleteDevice(d.id)
                 scope.launch {
                     val r = snackbar.showSnackbar(ctx.getString(R.string.device_deleted), ctx.getString(R.string.undo), withDismissAction = true)
                     if (r == SnackbarResult.ActionPerformed) app.devices.restore(removed)
@@ -701,7 +779,7 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
             title = { Text(stringResource(R.string.server)) },
             text = {
                 Column {
-                    Text(address, style = MaterialTheme.typography.bodyLarge)
+                    Text(serverLabel(address), style = MaterialTheme.typography.bodyLarge)
                     Spacer(Modifier.height(8.dp))
                     Text(Messages.server(ctx, server), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -719,24 +797,23 @@ fun ConnectTab(modifier: Modifier, snackbar: SnackbarHostState, onOpenSettings: 
 
 @Composable
 private fun ServerPicker(settings: Settings, onSelect: (String) -> Unit) {
-    val current = settings.selectedRelay
+    val current = settings.relay(settings.selectedServer)
     var open by remember { mutableStateOf(false) }
     Box {
         TextButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth()) {
             Icon(Icons.Outlined.Dns, stringResource(R.string.server))
-            Text(current.label, Modifier.weight(1f).padding(horizontal = 10.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(current?.displayName ?: stringResource(R.string.server_choose), Modifier.weight(1f).padding(horizontal = 10.dp))
             Icon(Icons.Outlined.ArrowDropDown, null)
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            for (relay in settings.servers) {
-                val selected = relay.server == current.server
+            for (relay in settings.relays) {
+                val selected = relay.server == current?.server
                 DropdownMenuItem(
                     modifier = Modifier.semantics { this.selected = selected },
                     text = {
                         Column {
-                            val label = if (relay.server == settings.server) stringResource(R.string.server_primary) else relay.label
-                            Text(label)
-                            if (label != relay.server) Text(relay.server, style = MaterialTheme.typography.bodySmall)
+                            Text(relay.label)
+                            if (relay.label != relay.server) Text(relay.server, style = MaterialTheme.typography.bodySmall)
                         }
                     },
                     trailingIcon = { if (selected) Icon(Icons.Outlined.Check, null) },
@@ -775,13 +852,13 @@ private fun ResolutionPresets(
 
 /** 一组单选项，整块都能点。窄屏或大字体时改为两列，不缩小触控区域。 */
 @Composable
-private fun ConnectionModes(selected: Mode?, enabled: Boolean, onSelect: (Mode?) -> Unit) {
+private fun ConnectionModes(selected: CodeMode, enabled: Boolean, onSelect: (CodeMode) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val modes = listOf(
-        Triple(Mode.CONTROL, R.string.control, Icons.Outlined.DesktopWindows),
-        Triple(Mode.VIEW_ONLY, R.string.view_only, Icons.Outlined.Visibility),
-        Triple(Mode.EXTENSION, R.string.extension_short, ImageVector.vectorResource(R.drawable.ic_extension)),
-        Triple(null, R.string.terminal, Icons.Outlined.Terminal),
+        Triple(CodeMode.CONTROL, R.string.control, Icons.Outlined.DesktopWindows),
+        Triple(CodeMode.VIEW_ONLY, R.string.view_only, Icons.Outlined.Visibility),
+        Triple(CodeMode.EXTENSION, R.string.extension_short, ImageVector.vectorResource(R.drawable.ic_extension)),
+        Triple(CodeMode.TERMINAL, R.string.terminal, Icons.Outlined.Terminal),
     )
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val columns = if (maxWidth >= 292.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)) 4 else 2
@@ -863,6 +940,7 @@ private fun ModeButton(
 @Composable
 private fun ActiveSessionCard(
     name: String,
+    server: String,
     os: String,
     onOpen: () -> Unit,
     onDisconnect: () -> Unit,
@@ -882,6 +960,7 @@ private fun ActiveSessionCard(
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(server, style = MaterialTheme.typography.bodySmall)
                 Text(status, style = MaterialTheme.typography.bodySmall)
             }
             TextButton(onClick = onDisconnect) { Text(action) }
@@ -1056,7 +1135,7 @@ private fun DeviceRow(
 
                     HorizontalDivider()
                     item(R.string.device_rename, Icons.Outlined.Edit, click = onRename)
-                    item(R.string.copy_code, Icons.Outlined.ContentCopy, click = onCopy)
+                    item(if (d.server == Lan.SERVER) R.string.lan_copy_address else R.string.copy_code, Icons.Outlined.ContentCopy, click = onCopy)
                     item(R.string.delete, Icons.Outlined.DeleteOutline, destructive = true, click = onDelete)
                 }
             }

@@ -1,7 +1,7 @@
 //! 当前 v10 格式的固定字节样例，覆盖握手、流头、CBOR 消息和媒体包头。
 use airhand_proto::handshake::{
     Confirm, ControllerIntro, DeviceAction, ExtensionPosition, ExtensionResolution, HandshakeInit,
-    HostVerdict, Pattern, Refusal, SessionMode,
+    HostVerdict, Pattern, Refusal, RoutePolicy, SessionMode,
 };
 use airhand_proto::media::VideoHeader;
 use airhand_proto::minicbor::{Decode, Encode};
@@ -14,6 +14,51 @@ use airhand_proto::{Role, SESSION_VERSION, SessionHeader, SessionLane, framing};
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn stream_assignment_and_terminal_state_are_unambiguous() {
+    let slot = DisplayStream {
+        display: 1,
+        generation: 42,
+    };
+    golden(
+        HostMsg::Displays {
+            displays: vec![],
+            shown: vec![],
+        },
+        "8204828080",
+    );
+    golden(ControllerMsg::ViewReady(vec![slot]), "82181981818201182a");
+    let header = VideoHeader {
+        generation: 0x12345678,
+        reference: Some(4),
+        seq: 5,
+        ..Default::default()
+    };
+    assert_eq!(
+        &header.encode()[24..],
+        &[2, 4, 0x78, 0x56, 0x34, 0x12, 1, 4, 4, 0, 0, 0]
+    );
+    assert_eq!(VideoHeader::decode(&header.encode()), Some(header));
+    let mut bad = header.encode().to_vec();
+    bad[30] = 2;
+    assert!(VideoHeader::decode_any(&bad).is_none());
+    let opened = TermEvent::Opened {
+        id: 1,
+        token: [0; 16],
+        offset: 0,
+        number: 7,
+        replay: 0,
+    };
+    golden(
+        opened.clone(),
+        "820085015000000000000000000000000000000000000700",
+    );
+    let mut encoded = framing::to_vec(&opened);
+    encoded[2] = 0x84;
+    encoded.pop();
+    assert!(framing::decode_known::<TermEvent>(&encoded).is_err());
 }
 
 fn golden<T: Encode<()> + for<'b> Decode<'b, ()>>(value: T, expected: &str) {
@@ -91,116 +136,101 @@ fn signal_and_handshake_layout() {
         },
         "a200000243010203",
     );
-    golden(
-        ControllerIntro {
-            version: SESSION_VERSION,
-            name: "PC".into(),
-            os: "W".into(),
-            settings: QualitySettings::default(),
-            audio: true,
-            view: vec![],
-            privacy: false,
-            mode: SessionMode::Desktop,
-            route: None,
-            extension_position: None,
+    let intro = ControllerIntro {
+        version: SESSION_VERSION,
+        name: "PC".into(),
+        os: "W".into(),
+        settings: QualitySettings {
+            codec: Codec::H264,
+            ..Default::default()
         },
-        "8601625043615785181e190fa0190438f500f580",
+        audio: true,
+        view: vec![],
+        privacy: false,
+        mode: SessionMode::Desktop,
+        route: RoutePolicy::Auto,
+    };
+    golden(
+        intro.clone(),
+        "8901625043615785181e190fa0190438f500f580f482008000",
     );
-    // 终端会话：后面还有一项，没开的防窥模式照样写成 false
+    let missing_mode = framing::to_vec(&(
+        intro.version,
+        &intro.name,
+        &intro.os,
+        intro.settings,
+        intro.audio,
+        &intro.view,
+        intro.privacy,
+    ));
+    assert!(framing::decode_known::<ControllerIntro>(&missing_mode).is_err());
     golden(
         ControllerIntro {
-            version: SESSION_VERSION,
-            name: "PC".into(),
-            os: "W".into(),
-            settings: QualitySettings::default(),
             audio: false,
-            view: vec![],
-            privacy: false,
             mode: SessionMode::Terminal,
-            route: None,
-            extension_position: None,
+            ..intro.clone()
         },
-        "8801625043615785181e190fa0190438f500f480f4f5",
+        "8901625043615785181e190fa0190438f500f480f482018000",
     );
     golden(
         ControllerIntro {
-            version: SESSION_VERSION,
-            name: "PC".into(),
-            os: "W".into(),
-            settings: QualitySettings::default(),
             audio: false,
-            view: vec![],
-            privacy: false,
             mode: SessionMode::Application,
-            route: None,
-            extension_position: None,
+            ..intro.clone()
         },
-        "8801625043615785181e190fa0190438f500f480f402",
+        "8901625043615785181e190fa0190438f500f480f482028000",
     );
     golden(
         ControllerIntro {
-            version: SESSION_VERSION,
-            name: "PC".into(),
-            os: "W".into(),
-            settings: QualitySettings::default(),
-            audio: true,
-            view: vec![],
-            privacy: false,
             mode: SessionMode::ViewOnly,
-            route: None,
-            extension_position: None,
+            ..intro.clone()
         },
-        "8801625043615785181e190fa0190438f500f580f403",
+        "8901625043615785181e190fa0190438f500f580f482038000",
     );
-    let mode = SessionMode::Extension(ExtensionResolution {
-        width: 1080,
-        height: 1920,
-    });
-    golden(mode, "8304190438190780");
+    let mode = SessionMode::Extension {
+        size: ExtensionResolution {
+            width: 1080,
+            height: 1920,
+        },
+        position: ExtensionPosition::Left,
+    };
+    golden(mode, "8204828219043819078001");
     golden(
         ControllerIntro {
-            version: SESSION_VERSION,
-            name: "PC".into(),
-            os: "W".into(),
-            settings: QualitySettings::default(),
-            audio: true,
-            view: vec![],
-            privacy: false,
             mode,
-            route: None,
-            extension_position: Some(ExtensionPosition::Left),
+            route: RoutePolicy::RelayOnly,
+            ..intro.clone()
         },
-        "8a01625043615785181e190fa0190438f500f580f48304190438190780f601",
+        "8901625043615785181e190fa0190438f500f580f4820482821904381907800102",
     );
     golden(
         SessionMode::DeviceAction(DeviceAction::LockScreen),
-        "820500",
+        "82058100",
     );
-    golden(SessionMode::DeviceAction(DeviceAction::Restart), "820501");
-    golden(SessionMode::DeviceAction(DeviceAction::Shutdown), "820502");
-    golden(SessionMode::DeviceAction(DeviceAction::PowerMenu), "820503");
-    assert!(framing::decode_known::<SessionMode>(&[0x82, 5, 4]).is_err());
-    assert!(framing::decode_known::<SessionMode>(&[0x83, 5, 0, 1]).is_err());
-    // 防窥模式：开着才写，数组多一项
+    golden(SessionMode::DeviceAction(DeviceAction::Restart), "82058101");
+    golden(
+        SessionMode::DeviceAction(DeviceAction::Shutdown),
+        "82058102",
+    );
+    golden(
+        SessionMode::DeviceAction(DeviceAction::PowerMenu),
+        "82058103",
+    );
+    assert!(framing::decode_known::<SessionMode>(&[0x82, 5, 0x81, 4]).is_err());
+    assert!(framing::decode_known::<SessionMode>(&[0x82, 6, 0x80]).is_err());
+    assert!(framing::decode_known::<SessionMode>(&[0x82, 4, 0x81, 0x82, 1, 1]).is_err());
     golden(
         ControllerIntro {
-            version: SESSION_VERSION,
-            name: "PC".into(),
-            os: "W".into(),
-            settings: QualitySettings::default(),
-            audio: true,
-            view: vec![],
             privacy: true,
-            mode: SessionMode::Desktop,
-            route: None,
-            extension_position: None,
+            ..intro
         },
-        "8701625043615785181e190fa0190438f500f580f5",
+        "8901625043615785181e190fa0190438f500f580f582008000",
     );
     golden(
         HostVerdict {
             version: SESSION_VERSION,
             refused: None,
+            host: None,
         },
         "8101",
     );
@@ -208,6 +238,7 @@ fn signal_and_handshake_layout() {
         HostVerdict {
             version: SESSION_VERSION,
             refused: Some(Refusal::PairingRequired),
+            host: None,
         },
         "820101",
     );
@@ -215,6 +246,7 @@ fn signal_and_handshake_layout() {
         HostVerdict {
             version: SESSION_VERSION,
             refused: Some(Refusal::TerminalUnavailable),
+            host: None,
         },
         "820102",
     );
@@ -348,7 +380,20 @@ fn screen_annotations() {
 
 #[test]
 fn session_messages_layout() {
-    golden(HostDatagram::Pong { t: 99 }, "8200811863");
+    golden(
+        HostDatagram::Pong {
+            t: 99,
+            capture_us: None,
+        },
+        "8200811863",
+    );
+    golden(
+        HostDatagram::Pong {
+            t: 99,
+            capture_us: Some(1 << 40),
+        },
+        "82008218631b0000010000000000",
+    );
     golden(HostDatagram::Probe { t: 7 }, "82018107");
     golden(ControllerDatagram::Ping { t: 5 }, "82008105");
     golden(ControllerDatagram::Echo { t: 7 }, "82028107");
@@ -445,9 +490,7 @@ fn session_messages_layout() {
         "820c82046178",
     );
     for (state, bytes) in [
-        (MicState::SteamMissing, "820c8105"),
         (MicState::Preparing, "820c8106"),
-        (MicState::SetupFailed, "820c8107"),
         (MicState::NoDriver, "820c8108"),
     ] {
         golden(
@@ -505,8 +548,6 @@ fn session_messages_layout() {
         },
         "821682f5f4",
     );
-    golden(ControllerMsg::Extend { on: true }, "820f81f5");
-    golden(ControllerMsg::Extend { on: false }, "820f81f4");
     golden(
         ControllerMsg::OrientExtension { landscape: true },
         "821281f5",
@@ -606,6 +647,7 @@ fn lane_headers_keep_their_wire_encoding() {
 fn the_reference_extension_keeps_its_wire_encoding() {
     let h = VideoHeader {
         seq: 0x10,
+        generation: 0,
         stream: 0,
         key: false,
         codec: Codec::H264,
@@ -640,6 +682,7 @@ fn multi_display_formats_keep_their_wire_encoding() {
     // 画面包头的第 12 个字节
     let v = VideoHeader {
         seq: 1,
+        generation: 0,
         stream: 2,
         key: true,
         codec: Codec::H264,
@@ -805,9 +848,10 @@ fn stream_reports_and_quality_keep_their_wire_encoding() {
     let second = ControllerDatagram::Report { report, stream: 2 };
     assert_eq!(hex(&framing::to_vec(&second)), "82048282183c0202");
     let quality = QualitySettings::default();
+    assert_eq!(quality.codec, Codec::Riv);
     assert_eq!(
         hex(&framing::to_vec(&ControllerMsg::Settings(quality))),
-        "82038185181e190fa0190438f500"
+        "82038185181e190fa0190438f504"
     );
     let cursor = QualitySettings {
         draw_cursor: true,
@@ -815,7 +859,7 @@ fn stream_reports_and_quality_keep_their_wire_encoding() {
     };
     assert_eq!(
         hex(&framing::to_vec(&ControllerMsg::Settings(cursor))),
-        "82038186181e190fa0190438f500f5"
+        "82038186181e190fa0190438f504f5"
     );
 }
 
@@ -837,17 +881,7 @@ fn riv_video_capabilities_are_opaque_and_local_to_riv() {
 }
 
 #[test]
-fn paused_video_is_a_trailing_extension_of_the_old_quality_settings() {
-    // 与旧被控端一样只解前六项，不能把暂停误读成画光标，也不能影响握手里的下一项。
-    #[derive(Decode)]
-    struct Legacy {
-        #[n(0)]
-        fps: u8,
-        #[n(1)]
-        bitrate: u32,
-        #[n(5)]
-        draw_cursor: bool,
-    }
+fn paused_video_keeps_cursor_and_audio_independent() {
     for draw_cursor in [false, true] {
         let paused = QualitySettings {
             fps: 5,
@@ -857,12 +891,8 @@ fn paused_video_is_a_trailing_extension_of_the_old_quality_settings() {
             ..Default::default()
         };
         let wire = framing::to_vec(&(paused, true));
-        let (old, audio): (Legacy, bool) = framing::decode_known(&wire).unwrap();
-        assert_eq!(
-            (old.fps, old.bitrate, old.draw_cursor, audio),
-            (5, 417, draw_cursor, true)
-        );
-        let (new, _): (QualitySettings, bool) = framing::decode_known(&wire).unwrap();
+        let (new, audio): (QualitySettings, bool) = framing::decode_known(&wire).unwrap();
+        assert!(audio);
         assert_eq!(new.sanitized(), paused);
     }
 }

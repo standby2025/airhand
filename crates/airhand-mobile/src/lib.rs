@@ -9,6 +9,7 @@ pub mod ctl;
 pub mod files;
 pub mod host;
 pub mod queue;
+pub mod riv;
 pub mod rt;
 mod session_queue;
 pub mod terminal;

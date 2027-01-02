@@ -1,6 +1,6 @@
 //! 三种界面（桌面 / 网页控制台的 TypeScript、Android 的 Kotlin）和这里共用的协议样例：`tests/protocol.json`。
 //!
-//! * 媒体包：界面按 `airhand_proto::media` 的格式解析（`client/src/lib/media.ts`、`android/.../controller/Protocol.kt`）。
+//! * 媒体包：界面按 `airhand_proto::media` 的格式解析（`web/ui/src/lib/media.ts`、`android/.../controller/Protocol.kt`）。
 //!   其中有一个头更长的包（以后的版本在头里加了字段）：界面要按头里的长度找负载；
 //! * 输入事件、界面命令、连接选项：界面拼出来的 JSON 要和这里的一样（`airhand_link::controller::Command`、
 //!   `ConnectOptions`），全都是 camelCase。
@@ -8,11 +8,12 @@
 //! 这个测试检查文件和 Rust 的实现一致；另外两边的测试（`npm test`、`./gradlew testDebugUnitTest`）读同一个文件。
 //! 改了格式之后用 `AIRHAND_UPDATE_FIXTURES=1 cargo test -p airhand-link --test protocol` 重新生成，再让另外两边跟上。
 
-use airhand_link::controller::{Command, ConnectOptions, TerminalResume};
+use airhand_link::controller::{Command, ConnectOptions, SessionEvent, TerminalResume};
+use airhand_proto::handshake::{ExtensionPosition, ExtensionResolution, SessionMode};
 use airhand_proto::media::{self, AudioHeader, CursorSlot, CursorState, VideoHeader};
 use airhand_proto::session::{
-    Annotation, Codec, CursorShape, CursorVisibility, InputEvent, MouseButton, QualitySettings,
-    StreamView, SystemAction, TouchPhase,
+    Annotation, Codec, CursorShape, CursorVisibility, DisplayInfo, DisplayStream, ExtensionState,
+    InputEvent, MouseButton, QualitySettings, StreamView, SystemAction, TouchPhase,
 };
 use airhand_proto::terminal::TermSize;
 use serde_json::{Value, json};
@@ -150,8 +151,21 @@ fn commands() -> Vec<(Value, Command)> {
             Command::Keyframe { sid: 3, stream: 0 },
         ),
         (
-            json!({ "cmd": "display", "sid": 3, "index": 1 }),
-            Command::Display { sid: 3, index: 1 },
+            json!({ "cmd": "viewReady", "sid": 3, "shown": [{"display": 1, "generation": 4294967295_u32}] }),
+            Command::ViewReady {
+                sid: 3,
+                shown: vec![DisplayStream {
+                    display: 1,
+                    generation: u32::MAX,
+                }],
+            },
+        ),
+        (
+            json!({ "cmd": "view", "sid": 3, "streams": [{"display": 1, "maxShort": 0}] }),
+            Command::View {
+                sid: 3,
+                streams: vec![StreamView::display(1)],
+            },
         ),
         (
             json!({ "cmd": "application", "sid": 3, "window": 7 }),
@@ -223,10 +237,6 @@ fn commands() -> Vec<(Value, Command)> {
         (
             json!({ "cmd": "privacy", "sid": 3, "on": true }),
             Command::Privacy { sid: 3, on: true },
-        ),
-        (
-            json!({ "cmd": "extend", "sid": 3, "on": true }),
-            Command::Extend { sid: 3, on: true },
         ),
         (
             json!({ "cmd": "orientExtension", "sid": 3, "landscape": false }),
@@ -336,6 +346,7 @@ fn commands() -> Vec<(Value, Command)> {
 fn connect_options() -> (Value, ConnectOptions) {
     (
         json!({
+            "mode": {"kind":"desktop"},
             "resume": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             "hostKey": "ab".repeat(32),
             "pairing": "482913",
@@ -345,6 +356,8 @@ fn connect_options() -> (Value, ConnectOptions) {
             "privacy": true
         }),
         ConnectOptions {
+            automatic: false,
+            failures: 0,
             route: Default::default(),
             resume: Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
             host_key: Some("ab".repeat(32)),
@@ -353,18 +366,35 @@ fn connect_options() -> (Value, ConnectOptions) {
             audio: true,
             view: Vec::new(),
             privacy: true,
-            terminal: false,
-            application: false,
-            view_only: false,
-            extension: None,
-            extension_position: None,
+            mode: SessionMode::Desktop,
         },
     )
 }
 
 fn fixture() -> Value {
+    let extension = |state, landscape, position| SessionEvent::Extension {
+        state,
+        landscape: Some(landscape),
+        position: Some(position),
+        shared: false,
+    };
+    let displays = |shown| SessionEvent::Displays {
+        displays: (0..2)
+            .map(|index| DisplayInfo {
+                index,
+                name: format!("screen{index}"),
+                x: i32::from(index) * 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: index == 0,
+            })
+            .collect(),
+        shown,
+    };
     let capture_us = 123_456_789_012u64;
     let video = VideoHeader {
+        generation: 0,
         seq: 9,
         stream: 0,
         key: true,
@@ -380,6 +410,7 @@ fn fixture() -> Value {
         capture_us: capture_us + 20_000,
     };
     let delta = VideoHeader {
+        generation: 0,
         seq: 10,
         stream: 0,
         key: false,
@@ -399,6 +430,7 @@ fn fixture() -> Value {
     };
     // 第 1 路画面（多屏同时显示）的关键帧：第几路在第 12 个字节，界面交给那一路的解码器
     let second = VideoHeader {
+        generation: 7,
         seq: 1,
         stream: 1,
         key: true,
@@ -505,6 +537,16 @@ fn fixture() -> Value {
             }
         ],
         "input": serde_json::to_value(inputs()).unwrap(),
+        "displayEvents": [
+            displays(vec![DisplayStream::initial(1)]),
+            displays(vec![DisplayStream { display: 1, generation: u32::MAX }]),
+            displays(vec![]),
+        ],
+        "extensionEvents": [
+            extension(ExtensionState::Starting, false, ExtensionPosition::Left),
+            extension(ExtensionState::On, false, ExtensionPosition::Above),
+            extension(ExtensionState::Failed, true, ExtensionPosition::Right),
+        ],
         "commands": commands().into_iter().map(|(v, _)| v).collect::<Vec<_>>(),
         "connectOptions": connect_options().0,
     })
@@ -519,15 +561,16 @@ fn fixture_matches_the_implementation() {
     let want = fixture();
     let text = serde_json::to_string_pretty(&want).unwrap() + "\n";
     let contract_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../client/tests/protocol-contract.ts");
+        .join("../../web/ui/tests/protocol-contract.ts");
     // 字面量由 Rust 生成并由 tsc 检查，不能把 JSON.parse 的 any 当作类型契约。
     let contract_data = json!({
         "input": want["input"], "commands": want["commands"], "connectOptions": want["connectOptions"],
+        "displayEvents": want["displayEvents"], "extensionEvents": want["extensionEvents"],
     });
     let contract = format!(
         "// Generated by airhand-link/tests/protocol.rs; update with AIRHAND_UPDATE_FIXTURES=1.\n\
-         import type {{ InputEvent, Command, ConnectOptions }} from \"../src/lib/api\";\n\
-         export const contract = {} satisfies {{ input: InputEvent[]; commands: Command[]; connectOptions: ConnectOptions }};\n",
+         import type {{ InputEvent, Command, ConnectOptions, SessionEvent }} from \"../src/lib/api\";\n\
+         export const contract = {} satisfies {{ input: InputEvent[]; commands: Command[]; connectOptions: ConnectOptions; displayEvents: SessionEvent[]; extensionEvents: SessionEvent[] }};\n",
         serde_json::to_string_pretty(&contract_data).unwrap(),
     );
     if std::env::var_os("AIRHAND_UPDATE_FIXTURES").is_some() {
@@ -573,7 +616,8 @@ fn json_shapes_roundtrip() {
     }
     // 同一个临时开关可经初始握手或实时画质命令传递，不要求客户端额外提供 drawCursor。
     let paused = json!({"fps":5, "bitrateKbps":417, "maxShort":0, "adaptive":true, "codec":"h265", "videoPaused":true});
-    let opts: ConnectOptions = serde_json::from_value(json!({"settings":paused})).unwrap();
+    let opts: ConnectOptions =
+        serde_json::from_value(json!({"mode":{"kind":"desktop"},"settings":paused})).unwrap();
     assert!(opts.settings.video_paused);
     assert_eq!(
         serde_json::from_value::<Command>(json!({"cmd":"settings", "sid":3, "settings":paused}))
@@ -585,40 +629,55 @@ fn json_shapes_roundtrip() {
     );
     // 认不出的命令是错误（界面会收到 failed）
     assert!(serde_json::from_value::<Command>(json!({ "cmd": "nope", "sid": 1 })).is_err());
+    for invalid in [
+        json!({ "cmd": "display", "sid": 3, "index": 1 }),
+        json!({ "cmd": "view", "sid": 3, "streams": [{ "display": 1 }] }),
+        json!({ "cmd": "viewReady", "sid": 3, "shown": [{ "display": 1 }] }),
+    ] {
+        assert!(serde_json::from_value::<Command>(invalid).is_err());
+    }
     let (json, opts) = connect_options();
     assert_eq!(
         serde_json::from_value::<ConnectOptions>(json).unwrap(),
         opts
     );
-    assert!(
-        serde_json::from_value::<ConnectOptions>(json!({"viewOnly":true}))
-            .unwrap()
-            .view_only
-    );
-    let ext = serde_json::from_value::<ConnectOptions>(
-        json!({"extension": {"width": 1080, "height": 2400}}),
-    )
-    .unwrap();
-    let size = ext.extension.unwrap();
-    assert_eq!((size.width, size.height), (1080, 2400));
-    assert_eq!(ext.extension_position, None);
-    let placed: ConnectOptions = serde_json::from_value(json!({
-        "extension": {"width": 1080, "height": 2400}, "extensionPosition": "left"
-    }))
-    .unwrap();
-    assert_eq!(
-        placed.extension_position,
-        Some(airhand_proto::handshake::ExtensionPosition::Left)
-    );
-    assert!(
-        serde_json::from_value::<ConnectOptions>(json!({"extensionPosition": "diagonal"})).is_err()
-    );
-    assert!(!ext.view_only && !ext.terminal && !ext.application);
-    // 都可以不带（第一次连、默认画质、不要声音）
-    assert_eq!(
-        serde_json::from_value::<ConnectOptions>(json!({})).unwrap(),
-        ConnectOptions::default()
-    );
+    for (mode, expected) in [
+        (json!({"kind":"desktop"}), SessionMode::Desktop),
+        (json!({"kind":"viewOnly"}), SessionMode::ViewOnly),
+        (json!({"kind":"terminal"}), SessionMode::Terminal),
+        (json!({"kind":"application"}), SessionMode::Application),
+        (
+            json!({"kind":"extension","size":{"width":1080,"height":2400},"position":"left"}),
+            SessionMode::Extension {
+                size: ExtensionResolution {
+                    width: 1080,
+                    height: 2400,
+                },
+                position: ExtensionPosition::Left,
+            },
+        ),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<ConnectOptions>(json!({"mode":mode})).unwrap(),
+            ConnectOptions {
+                mode: expected,
+                ..Default::default()
+            }
+        );
+    }
+    for invalid in [
+        json!({}),
+        json!({"viewOnly":true}),
+        json!({"mode":{"kind":"desktop"},"viewOnly":true}),
+        json!({"mode":{"kind":"desktop"},"extension":{"width":1080,"height":2400}}),
+        json!({"mode":{"kind":"unknown"}}),
+        json!({"mode":{"kind":"deviceAction","action":"shutdown"}}),
+        json!({"mode":{"kind":"extension"}}),
+        json!({"mode":{"kind":"extension","size":{"width":1080,"height":2400},"position":"diagonal"}}),
+    ] {
+        assert!(serde_json::from_value::<ConnectOptions>(invalid).is_err());
+    }
+    assert!(serde_json::from_value::<Command>(json!({"cmd":"extend","sid":3,"on":true})).is_err());
 }
 
 #[test]

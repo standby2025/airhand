@@ -3,16 +3,23 @@
 # 各镜像只 COPY 自己需要的目录，上下文里多出来的小文件不影响构建缓存。
 .git
 **/target
+artifacts
 **/node_modules
 **/*.md
-assets
+assets/*
+!assets/icon.svg
 data
 web/data
-client/dist
-# Web 构建只需要桌面版的锁文件来匹配 RIV 版本，不能沿用本机的解码器。
-client/src-tauri/*
-!client/src-tauri/Cargo.lock
-client/src/lib/riv_web.wasm
+web/ui/dist
+dist
+packaging
+desktop/*
+!desktop/Cargo.lock
+# 不把旧版在源代码目录生成的解码器传进构建上下文。
+web/ui/src/lib/riv_web.wasm
 android
+ios
+tools
+**/.cargo
 web/.env
 .env

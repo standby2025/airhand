@@ -34,6 +34,14 @@ int32_t ah_ctl_poll_session(int64_t h, uint32_t sid, int32_t timeout_ms, uint8_t
 void ah_ctl_ack(int64_t h, uint32_t sid, uint32_t seq);
 void ah_ctl_mic(int64_t h, uint32_t sid, const uint8_t *data, size_t len);
 
+// 一个解码队列独占一个接收器。update 是桌面和视频 xywh、视频编号、重置标志、偏移、长度。
+// 返回的 RGBA 借到下一次 decode/free，仅供同步上传。失败时返回 false，丢弃至下一关键帧。
+typedef struct AhRiv AhRiv;
+AhRiv *ah_riv_new(void);
+void ah_riv_free(AhRiv *decoder);
+bool ah_riv_decode(AhRiv *decoder, const uint8_t *packet, size_t len, bool key,
+                   int32_t w, int32_t h, uint8_t mask, int32_t *update, const uint8_t **pixels);
+
 int64_t ah_screen_create(int32_t cols, int32_t rows);
 void ah_screen_release(int64_t id);
 char *ah_screen_action(int64_t id, const char *json);
@@ -54,6 +62,9 @@ char *ah_host_poll_event(int64_t h, int32_t timeout_ms);
 char *ah_host_call(int64_t h, const char *json);
 char *ah_host_tick(int64_t h);
 bool ah_host_wait_window(int64_t h, int32_t timeout_ms);
+bool ah_host_riv_screen(int64_t h, const uint8_t *y, int32_t y_stride, const uint8_t *uv,
+                        int32_t uv_stride, int32_t width, int32_t height, int64_t capture_us,
+                        bool key, bool only_core);
 // flags：bit0 关键帧，bit1 参数集；codec：0 H.264 / 1 HEVC / 2 AV1
 void ah_host_video(int64_t h, const uint8_t *data, size_t len, int32_t flags, int64_t capture_us,
                    int32_t codec, int32_t width, int32_t height);

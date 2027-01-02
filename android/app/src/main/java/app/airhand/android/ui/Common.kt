@@ -20,12 +20,14 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.DesktopWindows
@@ -81,11 +83,16 @@ import app.airhand.android.core.ExtensionResolution
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.ServerState
 import app.airhand.android.data.AppLanguage
+import app.airhand.android.data.Lan
+import app.airhand.android.data.Relay
 import app.airhand.android.ui.theme.Brand
 import app.airhand.android.ui.theme.Mono
 import kotlin.math.roundToInt
 
 internal const val PROJECT_URL = "https://github.com/sqlpxc/airhand"
+
+/** 备注可以重名。连接、确认和凭据都要能看出是哪个地址。 */
+internal val Relay.displayName: String get() = if (label == server) server else "$label · $server"
 
 internal fun openProjectPage(context: Context) {
     runCatching {
@@ -254,6 +261,7 @@ fun CodeInput(
     value: String,
     onValueChange: (String) -> Unit,
     onComplete: (String) -> Unit,
+    onAddressPaste: (String) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     isError: Boolean = false,
@@ -263,7 +271,12 @@ fun CodeInput(
     if (tfv.text != value) tfv = TextFieldValue(value, TextRange(value.length))
     BasicTextField(
         value = tfv,
-        onValueChange = { v ->
+        onValueChange = change@{ v ->
+            // 不能把粘贴的 IP 地址去掉标点后当成控制码发给中转。
+            if (Lan.looksLikeAddress(v.text)) {
+                onAddressPaste(v.text)
+                return@change
+            }
             val digits = v.text.filter { it.isDigit() }.take(6)
             // 和输入框自己的上一个值比（`value` 要等重组才更新）：同一个值只通知一次
             val old = tfv.text
@@ -378,7 +391,7 @@ fun ConfirmDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
-        text = { Text(text) },
+        text = { Text(text, Modifier.verticalScroll(rememberScrollState())) },
         confirmButton = {
             TextButton(onClick = onConfirm) {
                 Text(confirm, color = if (destructive) MaterialTheme.colorScheme.error else Color.Unspecified)

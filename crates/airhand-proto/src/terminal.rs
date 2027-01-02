@@ -9,7 +9,7 @@
 //! 不自动重连。认证和桌面会话一样：配对过的、输对了配对码的控制端才进得来。
 //!
 //! 终端里的程序以被控端**登录的用户**的身份运行（Windows 服务里的被控端是 SYSTEM：它以登录的用户的身份开一个助手进程，
-//! 终端在助手里，见 `client/src-tauri/src/host/terminal/`）。没有人登录时开不了（[`TermError::NoUser`]）。
+//! 终端在助手里，见 `desktop/host/src/runtime/terminal/`）。没有人登录时开不了（[`TermError::NoUser`]）。
 //!
 //! # 消息
 //!
@@ -39,7 +39,7 @@
 //! 保留了屏幕的控制端重连之后带着 [`TermEvent::Opened::token`]
 //! 和自己收到了哪里（[`Resume`]）再 [`TermRequest::Open`]，就接回原来的终端，被控端从那个位置接着发（之前发了、
 //! 控制端没收到的也在里面）。中间丢了一段（超过了 [`KEEP`]）时 `Opened::offset` 比要的晚，控制端知道丢了。
-//! `token` 绑着控制端的身份，别的控制端拿不走。
+//! `token` 绑着控制端的身份，别的控制端拿不走。接回时原终端不存在就回 `Expired`，绝不替换成新终端。
 //!
 //! 结束终端、被控端的用户断开所有控制端、更换控制码、禁用远程终端或退出被控端时，终端结束。
 
@@ -171,7 +171,7 @@ impl TermRequest {
 /// 被控端 → 控制端（见模块说明）。变体的编号是线上的类型，不能改、不能复用
 #[derive(Encode, Decode, Debug, Clone, PartialEq, Eq)]
 pub enum TermEvent {
-    /// 开好了（或者接回来了，`resumed`）。`token`：断线重连之后接回它用的；`offset`：接下来的输出从第几个字节开始
+    /// 开好了或按请求接回了原终端。`token`：断线重连之后接回它用的；`offset`：接下来的输出从第几个字节开始
     /// （新开的是 0；接回来的比控制端要的晚，说明中间丢了一段）
     #[n(0)]
     Opened {
@@ -181,14 +181,12 @@ pub enum TermEvent {
         token: TermToken,
         #[n(2)]
         offset: u64,
-        #[n(3)]
-        resumed: bool,
         /// 被控端上的显示编号
-        #[n(4)]
-        number: Option<u32>,
+        #[n(3)]
+        number: u32,
         /// 之前已经确认过的输出到哪里为止。新屏幕重放时不要再次回答里面的终端查询。
-        #[n(5)]
-        replay: Option<u64>,
+        #[n(4)]
+        replay: u64,
     },
     /// 终端的输出（最多 [`CHUNK`] 字节）
     #[n(1)]
@@ -284,9 +282,8 @@ mod tests {
                 id: 1,
                 token: [1; 16],
                 offset: 0,
-                resumed: false,
-                number: Some(1),
-                replay: Some(0),
+                number: 1,
+                replay: 0,
             },
             TermEvent::Available {
                 terminals: vec![AvailableTerm {

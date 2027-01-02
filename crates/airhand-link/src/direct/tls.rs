@@ -67,6 +67,26 @@ impl Cert {
             key: PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()),
         })
     }
+
+    /// A standalone listener authenticates both identities in the
+    /// exporter-bound session handshake, not via punched-path fingerprints.
+    pub(crate) fn lan_listener(self, transport: TransportConfig) -> Result<ServerConfig> {
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(vec![self.der], self.key.into())?;
+        tls.alpn_protocols = vec![airhand_proto::LAN_ALPN.to_vec()];
+        tls.max_early_data_size = 0;
+        tls.send_tls13_tickets = 0;
+        let mut server = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+        server.transport_config(Arc::new(transport));
+        server
+            .migration(false)
+            .max_incoming(32)
+            .incoming_buffer_size(32 * 1024)
+            .incoming_buffer_size_total(512 * 1024);
+        Ok(server)
+    }
 }
 
 /// 被控端：接受控制端连过来的直连（放在连中转的那个 endpoint 上）。控制端必须出示证书，是谁握手之后按指纹认

@@ -536,6 +536,7 @@ fn noise_buf() -> Vec<u8> {
 /// 控制端握手的结果
 pub struct Initiated {
     pub secured: Secured,
+    pub(crate) host: Option<(String, String)>,
     /// 控制通道上被控端 → 控制端的接收端（已经解开了被控端的决定，计数接着往下数）
     pub opener: Opener,
     /// 控制通道上控制端 → 被控端的发送端（已经发出了确认，计数接着往下数）
@@ -558,6 +559,7 @@ pub struct InitiatorParams<'a> {
 /// 控制端发出了第一条消息、在等被控端回答的握手（见 [`initiate`]）
 pub struct Initiator {
     hs: snow::HandshakeState,
+    lan: bool,
     pattern: Pattern,
     pake: Option<Spake2<Ed25519Group>>,
     /// 介绍（CBOR），`Noise_XX` 时放在第 3 条里
@@ -565,17 +567,54 @@ pub struct Initiator {
     version: u16,
 }
 
+/// LAN has a distinct PAKE domain. Mixing the TLS exporter into the Noise
+/// transcript binds *all* modes (including known-key reconnects) to this
+/// exact QUIC connection, without a certificate database or an extra RTT.
+#[derive(Clone, Copy)]
+pub(crate) enum Scope<'a> {
+    Relay(u32),
+    Lan(&'a crate::lan::Binding),
+}
+
+impl Scope<'_> {
+    fn password(self, pairing: &str) -> Vec<u8> {
+        match self {
+            Self::Relay(code) => handshake::pake_password(code, pairing),
+            Self::Lan(_) => handshake::lan_pake_password(pairing),
+        }
+    }
+
+    fn prologue(self, init: &HandshakeInit) -> Vec<u8> {
+        let mut out = handshake::prologue(init);
+        if let Self::Lan(binding) = self {
+            out.extend_from_slice(airhand_proto::LAN_ALPN);
+            out.extend_from_slice(binding.channel());
+        }
+        out
+    }
+}
+
 /// 控制端：开始握手，返回第一条消息（[`HandshakeInit`] 的 CBOR，放进 `ClientMsg::Connect::init`）。
 /// 接着在控制通道上用 [`Initiator::finish`] 做完
 pub fn initiate(p: InitiatorParams<'_>) -> Result<(Initiator, Vec<u8>)> {
-    let pattern = match (p.pairing, p.host_key) {
+    initiate_for(Scope::Relay(p.code), p.me, p.host_key, p.pairing, p.intro)
+}
+
+pub(crate) fn initiate_for(
+    scope: Scope<'_>,
+    me: &Identity,
+    host_key: Option<PublicKey>,
+    pairing: Option<&str>,
+    intro: &ControllerIntro,
+) -> Result<(Initiator, Vec<u8>)> {
+    let pattern = match (pairing, host_key) {
         (Some(_), _) => Pattern::Pairing,
         (None, Some(_)) => Pattern::Known,
         (None, None) => Pattern::First,
     };
-    let pake = p.pairing.map(|code| {
+    let pake = pairing.map(|code| {
         Spake2::<Ed25519Group>::start_a(
-            &Password::new(handshake::pake_password(p.code, code)),
+            &Password::new(scope.password(code)),
             &PakeId::new(PAKE_CONTROLLER),
             &PakeId::new(PAKE_HOST),
         )
@@ -585,15 +624,16 @@ pub fn initiate(p: InitiatorParams<'_>) -> Result<(Initiator, Vec<u8>)> {
         pake: pake.as_ref().map(|(_, msg)| msg.clone()),
         noise: Vec::new(),
     };
-    let prologue = handshake::prologue(&init);
+    let prologue = scope.prologue(&init);
     let mut builder = snow::Builder::new(noise(pattern)?)
-        .local_private_key(p.me.private())?
+        .local_private_key(me.private())?
         .prologue(&prologue)?;
-    if let (Pattern::Known, Some(k)) = (pattern, &p.host_key) {
+    if let (Pattern::Known, Some(k)) = (pattern, &host_key) {
         builder = builder.remote_public_key(k)?;
     }
     let mut hs = builder.build_initiator()?;
-    let intro = framing::to_vec(p.intro);
+    let version = intro.version;
+    let intro = framing::to_vec(intro);
     let mut msg = noise_buf();
     // IK：介绍放在第 1 条里（加密、认证过）；XX：第 1 条什么都不能带
     let first: &[u8] = if pattern == Pattern::Known {
@@ -609,10 +649,11 @@ pub fn initiate(p: InitiatorParams<'_>) -> Result<(Initiator, Vec<u8>)> {
     Ok((
         Initiator {
             hs,
+            lan: matches!(scope, Scope::Lan(_)),
             pattern,
             pake: pake.map(|(s, _)| s),
             intro,
-            version: p.intro.version,
+            version,
         },
         init,
     ))
@@ -628,6 +669,7 @@ impl Initiator {
     {
         let Self {
             mut hs,
+            lan,
             pattern,
             pake,
             intro,
@@ -708,6 +750,20 @@ impl Initiator {
             Some(Refusal::ExtensionUnavailable) => return Err(Problem::ExtensionUnavailable.into()),
             Some(r) => bail!("the host refused the connection ({r:?})"),
         }
+        if lan {
+            // No TOFU in the LAN namespace. Even a peer that claims to know
+            // us cannot cause us to save an unauthenticated host key.
+            if pattern == Pattern::First {
+                return Err(Problem::PairingRequired.into());
+            }
+            anyhow::ensure!(
+                verdict
+                    .host
+                    .as_ref()
+                    .is_some_and(|(name, os)| name.len() <= 256 && os.len() <= 256),
+                "missing or oversized LAN host identity"
+            );
+        }
         // 确认（见 airhand_proto::handshake 的"确认"）：被控端解开它才算本机进来了，重放的握手消息走不到这一步
         let mut confirm = framing::encode_with_spare(&Confirm::default(), SEAL_OVERHEAD);
         sealer.seal_frame(&mut confirm)?;
@@ -717,6 +773,7 @@ impl Initiator {
         debug!(?pattern, version, safety = %secured.safety, "end-to-end handshake done");
         Ok(Initiated {
             secured,
+            host: verdict.host,
             opener,
             sealer,
         })
@@ -815,6 +872,22 @@ where
     R: AsyncRead + Unpin,
     F: Future<Output = Result<R>>,
 {
+    respond_for(init, send, recv, Scope::Relay(p.code), p.gate, None).await
+}
+
+pub(crate) async fn respond_for<W, R, F>(
+    init: &[u8],
+    send: &mut W,
+    recv: F,
+    scope: Scope<'_>,
+    gate: &dyn Gate,
+    local: Option<&crate::LinkConfig>,
+) -> Result<(Responded, Option<R>)>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: Future<Output = Result<R>>,
+{
     if init.len() > MAX_MSG {
         fail(send, HandshakeError::Malformed).await;
         bail!("the controller's first handshake message is too large");
@@ -831,16 +904,16 @@ where
         fail(send, HandshakeError::Unsupported).await;
         bail!("unsupported end-to-end handshake pattern {pattern:?}");
     }
-    let me = p.gate.identity();
+    let me = gate.identity();
     let mut reply = HandshakeReply::default();
     let mut psk = None;
     let mut pairing = None;
     if pattern == Pattern::Pairing {
-        let Some(attempt) = p.gate.begin_pairing() else {
+        let Some(attempt) = gate.begin_pairing() else {
             fail(send, HandshakeError::PairingUnavailable).await;
             bail!("a controller tried to pair, but pairing is off");
         };
-        let password = handshake::pake_password(p.code, attempt.code());
+        let password = scope.password(attempt.code());
         pairing = Some(attempt);
         let (spake, msg_b) = Spake2::<Ed25519Group>::start_b(
             &Password::new(password),
@@ -857,7 +930,7 @@ where
         }
         reply.pake = Some(msg_b);
     }
-    let prologue = handshake::prologue(&init);
+    let prologue = scope.prologue(&init);
     let mut hs = snow::Builder::new(noise(pattern)?)
         .local_private_key(me.private())?
         .prologue(&prologue)?
@@ -918,11 +991,12 @@ where
 
     // 先校验版本，只有同一会话格式才可能被接纳。
     let compatible = intro.version == SESSION_VERSION;
-    let admission = if !compatible {
+    let admission = if !compatible || (matches!(scope, Scope::Lan(_)) && pattern == Pattern::First)
+    {
         None
     } else if pattern == Pattern::Pairing {
         Some(Admission::Paired)
-    } else if p.gate.is_known(&secured.peer) {
+    } else if gate.is_known(&secured.peer) {
         Some(Admission::Known)
     } else {
         None
@@ -947,16 +1021,16 @@ where
         info!(name = %intro.name, key = %hex(&secured.peer), "a controller paired with this host");
     }
     // 终端会话：本机不提供就不让进来。配对照样记下了（配对码是对的），连桌面不用再输一次
-    let locked = *p.gate.view_only().borrow();
+    let locked = *gate.view_only().borrow();
     if locked && intro.mode == SessionMode::Desktop {
         intro.mode = SessionMode::ViewOnly;
     }
     let refused = refused.or_else(|| match intro.mode {
-        SessionMode::Terminal if locked || !p.gate.terminal() => Some(Refusal::TerminalUnavailable),
-        SessionMode::Application if locked || !p.gate.application() => {
+        SessionMode::Terminal if locked || !gate.terminal() => Some(Refusal::TerminalUnavailable),
+        SessionMode::Application if locked || !gate.application() => {
             Some(Refusal::ApplicationUnavailable)
         }
-        SessionMode::Extension(size) if locked || !size.valid() || !p.gate.extension() => {
+        SessionMode::Extension { size, .. } if locked || !size.valid() || !gate.extension() => {
             Some(Refusal::ExtensionUnavailable)
         }
         _ => None,
@@ -964,6 +1038,12 @@ where
     let verdict = HostVerdict {
         version: SESSION_VERSION,
         refused,
+        host: local.filter(|_| refused.is_none()).map(|cfg| {
+            (
+                cfg.name.chars().take(64).collect(),
+                cfg.os.chars().take(64).collect(),
+            )
+        }),
     };
     reply.verdict = Some(sealer.seal(&framing::to_vec(&verdict))?);
     send_step(send, &reply).await?;
@@ -1012,8 +1092,7 @@ pub fn controller_intro(
         view,
         privacy,
         mode: SessionMode::Desktop,
-        route: None,
-        extension_position: None,
+        route: Default::default(),
     }
 }
 
@@ -1215,11 +1294,14 @@ mod tests {
 
     #[tokio::test]
     async fn extension_requires_support_and_a_bounded_resolution() {
-        use airhand_proto::handshake::ExtensionResolution;
+        use airhand_proto::handshake::{ExtensionPosition, ExtensionResolution};
         let gate = TestGate::new(Some("482913"));
         let me = Identity::generate();
         let extend = |width, height| ControllerIntro {
-            mode: SessionMode::Extension(ExtensionResolution { width, height }),
+            mode: SessionMode::Extension {
+                size: ExtensionResolution { width, height },
+                position: ExtensionPosition::Above,
+            },
             ..test_intro()
         };
         let intro = extend(1179, 2556);
@@ -1274,10 +1356,13 @@ mod tests {
             (SessionMode::Terminal, Problem::TerminalUnavailable),
             (SessionMode::Application, Problem::ApplicationUnavailable),
             (
-                SessionMode::Extension(handshake::ExtensionResolution {
-                    width: 1920,
-                    height: 1080,
-                }),
+                SessionMode::Extension {
+                    size: handshake::ExtensionResolution {
+                        width: 1920,
+                        height: 1080,
+                    },
+                    position: handshake::ExtensionPosition::Right,
+                },
                 Problem::ExtensionUnavailable,
             ),
         ] {

@@ -81,7 +81,7 @@ struct TerminalTopBar: View {
             }
             .foregroundStyle(.white)
             .accessibilityLabel(L.t("terminal_new_tab"))
-            .disabled(session.phase != .live || session.tabs.count >= TerminalSession.maxTabs)
+            .disabled(!session.canAddTab)
         }
     }
 
@@ -259,7 +259,8 @@ struct TerminalOverlay: View {
                     VStack {
                         HStack(spacing: 10) {
                             ProgressView().tint(.white)
-                            Text(L.t("terminal_opening")).font(.subheadline).foregroundStyle(.white)
+                            Text(session.termError.map { Messages.termError($0.error, detail: $0.detail) } ?? L.t("terminal_opening"))
+                                .font(.subheadline).foregroundStyle(.white)
                         }
                         .padding(.horizontal, 14).padding(.vertical, 9)
                         .background(Color.black.opacity(0.75), in: Capsule())

@@ -1,0 +1,7 @@
+# Also used when running `cargo ... --manifest-path desktop/Cargo.toml` at
+# the repository root. Windows packaging includes the matching dynamic CRT.
+[env]
+CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "desktop/player/cmake/aom.cmake", relative = true }
+CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc = { value = "desktop/player/cmake/aom.cmake", relative = true }
+LIB_AOM_DECODE_WIDTH_LIMIT = "8192"
+LIB_AOM_DECODE_HEIGHT_LIMIT = "8192"

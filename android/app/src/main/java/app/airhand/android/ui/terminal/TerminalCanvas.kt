@@ -134,7 +134,7 @@ internal class TerminalCanvas(context: Context, private val tab: TerminalSession
 
     private val sync = Runnable { refresh() }
 
-    // crates/airhand-mobile/src/terminal/frame.rs: u16 fields, u32 ARGB, UTF-8 runs.
+    // crates/airhand-terminal/src/frame.rs: u16 fields, u32 ARGB, UTF-8 runs.
     private fun readFrame() {
         if (tab.screen == 0L) return
         val bytes = Native.screenFrame(tab.screen, full || screen != tab.screen)

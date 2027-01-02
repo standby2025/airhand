@@ -6,6 +6,7 @@
 //! 合并、等缺着的帧，交到同一个信箱：一路等着重传、一路来得很快，谁也不挡谁。
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use airhand_proto::SessionLane;
 use airhand_proto::datagram;
@@ -16,7 +17,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
 use crate::audio::Unbundler;
-use crate::lanes::Via;
+use crate::lanes::ReceivedDatagram;
 use crate::merge::{Merge, Video, VideoStats};
 use crate::paths::DatagramSender;
 use crate::secure::Opener;
@@ -29,14 +30,19 @@ pub enum FromHost {
     /// 控制通道、大块通道上的消息
     Control(HostMsg),
     /// 回应 Ping（`HostDatagram::Pong`）：`t` 是 Ping 里的时刻
-    Pong(u64),
+    Pong {
+        t: u64,
+        capture_us: Option<u64>,
+        received: Instant,
+    },
     /// 第 `stream` 路的画面包（`airhand_proto::media` 格式：头 + 码流），解得了，原样交给界面。`arrived`：开始从网络上
     /// 到达的时刻（控制端的时钟，微秒，见 [`crate::wire::read_packet_timed`]），确认时带给被控端（见 `ControllerDatagram::Ack`）。
-    /// `direct`：从直连来的
+    /// `received`：帧收齐时的本机时刻（不受重排影响）；`direct`：从直连来的
     Video {
         stream: u8,
         packet: Vec<u8>,
         arrived: u64,
+        received: Instant,
         direct: bool,
     },
     /// 第几路画面上别的事：解不了的帧、等不到的帧、要关键帧（见 [`crate::merge::Video`]）
@@ -58,7 +64,7 @@ pub struct HostReceiver {
     /// 声音数据报（整个数据报，还是密文）和它的解密端
     audio: (mpsc::Receiver<Bytes>, Opener),
     /// 控制数据报：从哪条路来、整个数据报，和它的解密端
-    datagrams: (mpsc::Receiver<(Via, Bytes)>, Opener),
+    datagrams: (mpsc::Receiver<ReceivedDatagram>, Opener),
     /// 弹回探测
     echo: DatagramSender,
     bulk_open: bool,
@@ -78,7 +84,7 @@ impl HostReceiver {
         bulk: Merge,
         video: Vec<Merge>,
         audio: (mpsc::Receiver<Bytes>, Opener),
-        datagrams: (mpsc::Receiver<(Via, Bytes)>, Opener),
+        datagrams: (mpsc::Receiver<ReceivedDatagram>, Opener),
         echo: DatagramSender,
     ) -> Self {
         Self {
@@ -120,10 +126,12 @@ impl HostReceiver {
                     return Ok(FromHost::Control(m?.context("control stream ended")?));
                 }
                 d = self.datagrams.0.recv(), if self.datagrams_open => match d {
-                    Some((via, d)) => match open_datagram(&mut self.datagrams.1, &d) {
-                        Some(HostDatagram::Pong { t }) => return Ok(FromHost::Pong(t)),
+                    Some(d) => match open_datagram(&mut self.datagrams.1, &d.data) {
+                        Some(HostDatagram::Pong { t, capture_us }) => {
+                            return Ok(FromHost::Pong { t, capture_us, received: d.received });
+                        }
                         Some(HostDatagram::Probe { t }) => {
-                            self.echo.send_on(via, &ControllerDatagram::Echo { t });
+                            self.echo.send_on(d.via, &ControllerDatagram::Echo { t });
                         }
                         None => {}
                     },
@@ -144,7 +152,8 @@ impl HostReceiver {
                                 stream,
                                 packet: f.data,
                                 arrived: f.arrived,
-                                direct: f.direct,
+                                received: f.received,
+                                direct: f.direct || self.echo.is_lan(),
                             });
                         }
                         Some(other) => return Ok(FromHost::VideoEvent(stream, other)),
@@ -242,6 +251,47 @@ async fn pump(
                     return;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lanes::{Inbox, Via};
+    use crate::paths::Paths;
+    use crate::secure::test_lane;
+
+    #[tokio::test]
+    async fn encrypted_pongs_keep_the_network_time_and_clear_missing_stamps() {
+        let (relay, _peer) = crate::tests::quic_pair().await;
+        let inbox = Inbox::new();
+        let (mut sealer, opener) = test_lane(false);
+        let mut receiver = HostReceiver::new(
+            Merge::new(SessionLane::Control, test_lane(true).1, inbox.control),
+            Merge::new(SessionLane::Bulk, test_lane(true).1, inbox.bulk),
+            vec![],
+            (inbox.audio, test_lane(false).1),
+            (inbox.datagrams, opener),
+            DatagramSender::new(7, Paths::new(relay), test_lane(false).0),
+        );
+        for (t, capture_us) in [(1, Some(60_123_456)), (2, None)] {
+            let msg = HostDatagram::Pong { t, capture_us };
+            let packet = Bytes::from(sealer.seal_control(7, &msg).unwrap());
+            let before = Instant::now();
+            inbox.feed.datagram(packet.clone(), Via::Primary);
+            let queued = Instant::now();
+            inbox.feed.datagram(packet, Via::Direct);
+            let FromHost::Pong {
+                t: echo,
+                capture_us: stamp,
+                received,
+            } = receiver.recv().await.unwrap()
+            else {
+                panic!("expected Pong")
+            };
+            assert_eq!((echo, stamp), (t, capture_us));
+            assert!((before..=queued).contains(&received));
         }
     }
 }

@@ -1,11 +1,17 @@
+# Includes the verified build dependencies in /target/airhand-cache/.
 target/
+# Developer screenshots, benchmarks, reports and logs (not release packages).
+/artifacts/
+# Older checkouts generated these files in the source tree. Keep them ignored.
+web/ui/src/lib/riv_web.wasm
+# Local Cargo overrides in nested projects.
+**/.cargo/config.toml
+!/.cargo/config.toml
 node_modules/
-client/dist/
-client/src-tauri/gen/
-# Windows 安装包带的 usbip-win2：打包前由 client/scripts/fetch-usbip-win2.mjs 下载（见 client/src-tauri/windows/usbip/README.md）
-client/src-tauri/windows/usbip/usbip-win2-setup.exe*
-client/src-tauri/windows/usbip/usbip-win2.nsh
+web/ui/dist/
+/dist/
 *.log
+__pycache__/
 web/.env
 # 根目录的 .env：docker-compose.yml 的变量（如固定镜像版本的 AIRHAND_VERSION）
 /.env

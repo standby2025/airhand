@@ -89,20 +89,36 @@ final class ProtocolTests: XCTestCase {
         for (a, b) in zip(mine, theirs) { XCTAssertTrue(same(a, b), "\(a) != \(b)") }
     }
 
+    func testDisplayOwnershipAndConfirmedExtensionFollowRustEvents() {
+        let events = Self.fixture["displayEvents"] as! [JSON]
+        XCTAssertEqual(Commands.shown(events[0]), Commands.DisplayStream(display: 1, generation: 0))
+        XCTAssertEqual(Commands.shown(events[1]), Commands.DisplayStream(display: 1, generation: .max))
+        XCTAssertNil(Commands.shown(events[2]))
+        var size = ExtensionResolution(width: 1920, height: 1080, follow: true)
+        for (i, e) in (Self.fixture["extensionEvents"] as! [JSON]).enumerated() {
+            size = size.confirmed(ExtensionState.fromWire(e.str("state")), wide: e["landscape"] as? Bool,
+                                  position: e.str("position").flatMap(ExtensionPosition.init(rawValue:)))
+            XCTAssertEqual(size, i == 0 ? ExtensionResolution(width: 1920, height: 1080, follow: true)
+                           : ExtensionResolution(width: 1080, height: 1920, follow: true, position: .above))
+        }
+    }
+
     func testCommands() {
         let theirs = (Self.fixture["commands"] as! [Any]).compactMap { $0 as? JSON }
         func find(_ cmd: String) -> JSON { theirs.first { $0.str("cmd") == cmd }! }
         XCTAssertTrue(same(Commands.input(3, [Input.delta(1, 2), Input.releaseAll()]), find("input")))
         XCTAssertTrue(same(Commands.settings(3, Quality(fps: 60, kbps: 8000, maxShort: 1080, adaptive: true, codec: .h265)), find("settings")))
         XCTAssertTrue(same(Commands.keyframe(3), find("keyframe")))
-        XCTAssertTrue(same(Commands.display(3, 1), find("display")))
+        XCTAssertTrue(same(Commands.view(3, 1), theirs.first { $0.arr("streams")?.count == 1 }!))
+        let shown = Commands.shown((Self.fixture["displayEvents"] as! [JSON])[1])!
+        XCTAssertTrue(same(Commands.viewReady(3, shown), find("viewReady")))
         XCTAssertTrue(same(Commands.audio(3, true), find("audio")))
         XCTAssertTrue(same(Commands.hostMute(3, true), find("hostMute")))
         XCTAssertTrue(same(Commands.viewOnly(3, true), find("viewOnly")))
         XCTAssertTrue(same(Commands.mic(3, true), find("mic")))
         XCTAssertTrue(same(Commands.clipboard(3, "hi"), find("clipboard")))
         XCTAssertTrue(same(Commands.privacy(3, true), find("privacy")))
-        XCTAssertTrue(same(Commands.extend(3, true), find("extend")))
+        XCTAssertFalse(theirs.contains { $0.str("cmd") == "extend" })
         XCTAssertTrue(same(Commands.orientExtension(3, false), find("orientExtension")))
         XCTAssertTrue(same(Commands.positionExtension(3, .above), find("positionExtension")))
         XCTAssertTrue(same(Commands.virtualDisplay(3, ExtensionResolution(width: 1600, height: 2560, follow: true), 150),
@@ -125,33 +141,86 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(local.obj("resume")?.int("offset"), 1 << 39)
     }
 
-    /// 终端会话：连接选项里带着 terminal（ConnectOptions::terminal），不带时是普通的远程画面
-    func testTerminalConnectOption() {
+    func testMissingTerminalListTimesOutAndLateListsCannotOpenShells() {
+        var initial = TerminalSession.InitialTerminals()
+        XCTAssertNil(initial.accept([:]))
+        XCTAssertNil(initial.accept(["terminals": NSNull()]))
+        XCTAssertNil(initial.accept(["terminals": [JSON()]]))
+        XCTAssertNil(initial.accept(["terminals": [["token": ""]]]))
+        XCTAssertTrue(initial.waiting)
+        XCTAssertEqual(initial.timeout(), TerminalSession.TermError(error: "listTimeout", detail: nil))
+        XCTAssertFalse(initial.waiting)
+        XCTAssertNil(initial.accept(["terminals": [JSON]()]))
+        XCTAssertNil(initial.accept(["terminals": [["token": "a"], ["token": "b"]]]))
+        for error in ["listTimeout", "openTimeout"] {
+            let key = error == "listTimeout" ? "terminal_error_list_timeout" : "terminal_error_open_timeout"
+            XCTAssertEqual(Messages.termError(error, detail: nil), L.t(key))
+            XCTAssertFalse(L.zhTable[key]?.isEmpty ?? true)
+            XCTAssertFalse(L.enTable[key]?.isEmpty ?? true)
+        }
+    }
+
+    func testOnlyAnExplicitEmptyListOpensOneNewShell() {
+        let event: JSON = ["terminals": [JSON](), "extra": true]
+        var empty = TerminalSession.InitialTerminals()
+        XCTAssertEqual(empty.accept(event), [nil])
+        XCTAssertNil(empty.accept(event))
+        XCTAssertNil(empty.timeout())
+        var saved = TerminalSession.InitialTerminals()
+        let list: [JSON] = (0...TerminalSession.maxTabs).map { ["token": "t\($0)", "extra": $0] }
+        let tokens: [String?] = (0..<TerminalSession.maxTabs).map { "t\($0)" }
+        XCTAssertEqual(saved.accept(["terminals": list]), tokens)
+        XCTAssertNil(saved.timeout())
+        XCTAssertNil(saved.accept(event))
+    }
+
+    func testConnectUsesExplicitRecoveryPlans() {
         let q = Quality(fps: 30, kbps: 4000, maxShort: 1080, adaptive: true, codec: .h264)
-        let t = Commands.connect(code: "123456", resume: nil, settings: q, hostKey: nil, pairing: nil, audio: false, terminal: true)
-        XCTAssertEqual(t["terminal"] as? Bool, true)
-        let d = Commands.connect(code: "123456", resume: nil, settings: q, hostKey: nil, pairing: nil, audio: false)
-        XCTAssertNil(d["terminal"])
-        XCTAssertNil(d["route"])
+        let c = Commands.connect(code: "123456", resume: nil, settings: q, mode: .desktop, hostKey: nil, pairing: nil,
+                                 audio: false, automatic: true, failures: 2)
+        XCTAssertEqual(c["automatic"] as? Bool, true)
+        XCTAssertEqual(c.int("failures"), 2)
+        let max = Int(UInt32.max)
+        XCTAssertEqual(Commands.recovery(["recovery": ["action": "after", "delayMs": 4000, "failures": max]]),
+                       .after(delayMs: 4000, failures: max))
+        for bad in [-1, max + 1, "1", 1.5, true, NSNull()] as [Any] {
+            XCTAssertEqual(Commands.recovery(["recovery": ["action": "after", "delayMs": 4000, "failures": bad]]), .stop)
+        }
+        XCTAssertEqual(Commands.recovery(["recovery": ["action": "after", "delayMs": 4000]]), .stop)
+        XCTAssertEqual(Commands.recovery(["recovery": ["action": "after", "delayMs": 0, "failures": 1]]), .stop)
+        XCTAssertEqual(Commands.recovery(nil), .stop)
+        let event: JSON = ["type": "closed", "reason": ["kind": "hostEnded"],
+                           "recovery": ["action": "after", "delayMs": 1000, "failures": 0]]
+        XCTAssertEqual(SessionFailure.closed(event), SessionFailure(reason: Problem(kind: "hostEnded"),
+                                                                   recovery: .after(delayMs: 1000, failures: 0)))
+        XCTAssertEqual(SessionFailure.closed(["type": "closed", "retry": true, "recovery": ["action": "stop"]]).recovery, .stop)
+        XCTAssertEqual(SessionFailure.closed(["type": "closed", "retry": true]).recovery, .stop)
+    }
+
+    func testConnectHasOneExplicitMode() {
+        let q = Quality(fps: 30, kbps: 4000, maxShort: 1080, adaptive: true, codec: .h264)
+        let modes: [(SessionMode, String)] = [(.desktop, "desktop"), (.viewOnly, "viewOnly"),
+                                              (.terminal, "terminal"), (.application, "application")]
+        for (mode, kind) in modes {
+            let c = Commands.connect(code: "123456", resume: nil, settings: q, mode: mode, hostKey: nil, pairing: nil, audio: false)
+            XCTAssertTrue(same(c.obj("mode") ?? [:], ["kind": kind]))
+            for key in ["terminal", "viewOnly", "extension", "extensionPosition", "route"] { XCTAssertNil(c[key]) }
+        }
         for policy in [RoutePolicy.preferDirect, .relayOnly] {
-            let c = Commands.connect(code: "123456", resume: nil, settings: q, hostKey: nil, pairing: nil, audio: false, route: policy)
+            let c = Commands.connect(code: "123456", resume: nil, settings: q, mode: .terminal, hostKey: nil, pairing: nil, audio: false, route: policy)
             XCTAssertEqual(c.str("route"), policy.rawValue)
         }
-        XCTAssertNil(d["viewOnly"])
-        let v = Commands.connect(code: "123456", resume: nil, settings: q, hostKey: nil, pairing: nil, audio: true, viewOnly: true)
-        XCTAssertEqual(v["viewOnly"] as? Bool, true)
-        XCTAssertNil(v["terminal"])
-        XCTAssertNil(d["extension"])
-        XCTAssertNil(d["extensionPosition"])
         XCTAssertEqual(ExtensionResolution(width: 1179, height: 2556).position, .right)
-        let size = ExtensionResolution(width: 1179, height: 2556, position: .left)
+        let size = ExtensionResolution(width: 1179, height: 2556, follow: true, position: .left)
         XCTAssertEqual(size.oriented(true).position, .left)
         XCTAssertTrue(size.valid)
         XCTAssertFalse(ExtensionResolution(width: 8192, height: 8192).valid)
-        let e = Commands.connect(code: "123456", resume: nil, settings: q, hostKey: nil, pairing: nil, audio: true, extensionSize: size)
-        XCTAssertEqual(e.obj("extension")?.int("width"), size.width)
-        XCTAssertEqual(e.obj("extension")?.int("height"), size.height)
-        XCTAssertEqual(e.str("extensionPosition"), "left")
+        let e = Commands.connect(code: "123456", resume: nil, settings: q, mode: .extensionDisplay(size),
+                                 hostKey: nil, pairing: nil, audio: true)
+        XCTAssertNil(e["extension"])
+        XCTAssertNil(e["extensionPosition"])
+        let expected: JSON = ["kind": "extension", "size": ["width": 1179, "height": 2556], "position": "left"]
+        XCTAssertTrue(same(e.obj("mode") ?? [:], expected))
     }
 
     /// 会话事件 `gamepad` 的状态（Rust 的 `GamepadSupport`）；不认识的当作不支持。手柄的状态换算、合并和控制台一样
@@ -215,8 +284,8 @@ final class ProtocolTests: XCTestCase {
                         codec: Codec.fromWire(s.str("codec"))!)
         let resume = Resume.fromJson(o.arr("resume"))
         XCTAssertNotNil(resume)
-        var c = Commands.connect(code: "123456", resume: resume, settings: q, hostKey: o.str("hostKey"), pairing: o.str("pairing"), audio: o.bool("audio"),
-                                 privacy: o.bool("privacy"))
+        var c = Commands.connect(code: "123456", resume: resume, settings: q, mode: .desktop, hostKey: o.str("hostKey"),
+                                 pairing: o.str("pairing"), audio: o.bool("audio"), privacy: o.bool("privacy"))
         XCTAssertTrue(o.bool("privacy"))
         c["cmd"] = nil
         c["code"] = nil
@@ -261,6 +330,13 @@ final class ProtocolTests: XCTestCase {
 final class CodecTests: XCTestCase {
     func testInitialCodecUsesTheSamePreferenceAsHello() {
         let local: [Codec] = [.h264, .h265, .av1]
+        XCTAssertEqual(RemoteSession.preferredCodec(local: local + [.riv], preferred: nil), .riv)
+        XCTAssertEqual(RemoteSession.preferredCodec(local: local + [.riv], preferred: .h264), .h264)
+        XCTAssertEqual(RemoteSession.preferredCodec(local: local + [.riv], host: local, preferred: nil), .av1)
+        XCTAssertEqual(Codec(rawValue: 4), .riv)
+        XCTAssertNil(Codec(rawValue: 3))
+        XCTAssertEqual(Codec.fromWire("riv"), .riv)
+        XCTAssertEqual(local.reduce(UInt8(0)) { $0 | $1.rivBit }, 28)
         XCTAssertEqual(RemoteSession.preferredCodec(local: local, preferred: nil), .av1)
         XCTAssertEqual(RemoteSession.preferredCodec(local: local, preferred: .h265), .h265)
         XCTAssertEqual(RemoteSession.preferredCodec(local: [.h264, .h265], preferred: .av1), .h265)

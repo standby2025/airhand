@@ -2,6 +2,7 @@ package app.airhand.android.ui.phone
 
 import app.airhand.android.controller.RemoteSession.Mode
 import app.airhand.android.core.OsKind
+import app.airhand.android.data.CodeMode
 import app.airhand.android.data.Settings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -9,27 +10,22 @@ import org.junit.Test
 
 class ConnectModeTest {
     @Test
-    fun canAlwaysReturnToTheInitialCodeMode() {
-        val modes = listOf(Mode.CONTROL, Mode.VIEW_ONLY, Mode.EXTENSION, null)
-        for (initial in modes) {
-            var settings = Settings(hostViewOnly = true).withCodeMode(initial)
-            for (next in modes) {
-                settings = settings.withCodeMode(next)
-                assertEquals(next, settings.codeMode)
-                settings = Settings.parse(settings.withCodeMode(initial).toJson())
-                assertEquals(initial, settings.codeMode)
-                assertTrue(settings.hostViewOnly)
-            }
+    fun codeModeRoundTripsIndependentlyOfHostViewOnly() {
+        var settings = Settings(hostViewOnly = true)
+        for (mode in CodeMode.entries) {
+            settings = Settings.parse(settings.copy(codeMode = mode).toJson())
+            assertEquals(mode, settings.codeMode)
+            assertTrue(settings.hostViewOnly)
         }
+        assertEquals(CodeMode.CONTROL, Settings.parse(settings.toJson().put("codeMode", "unknown")).codeMode)
     }
 
     @Test
-    fun switchingFromLegacyTerminalClearsOtherFlags() {
-        val old = Settings(preferTerminal = true, preferViewOnly = true, preferExtension = true)
-        assertEquals(null, old.codeMode)
-        assertEquals(Settings(), old.withCodeMode(Mode.CONTROL))
-        assertEquals(Settings(preferViewOnly = true), old.withCodeMode(Mode.VIEW_ONLY))
-        assertEquals(Settings(preferTerminal = true), old.withCodeMode(null))
+    fun onlyTerminalSkipsDesktopSession() {
+        assertEquals(Mode.CONTROL, CodeMode.CONTROL.sessionMode)
+        assertEquals(Mode.VIEW_ONLY, CodeMode.VIEW_ONLY.sessionMode)
+        assertEquals(Mode.EXTENSION, CodeMode.EXTENSION.sessionMode)
+        assertEquals(null, CodeMode.TERMINAL.sessionMode)
     }
 
     @Test

@@ -70,38 +70,111 @@ enum Media {
     }
 }
 
+/// 握手只能选一种模式。扩展屏的位置和尺寸属于该模式，follow 只在本机使用。
+enum SessionMode: Equatable {
+    case desktop, viewOnly, terminal, application
+    case extensionDisplay(ExtensionResolution)
+
+    var kind: String {
+        switch self {
+        case .desktop: return "desktop"
+        case .viewOnly: return "viewOnly"
+        case .terminal: return "terminal"
+        case .application: return "application"
+        case .extensionDisplay: return "extension"
+        }
+    }
+
+    var json: JSON {
+        var mode: JSON = ["kind": kind]
+        if case .extensionDisplay(let size) = self {
+            mode["size"] = ["width": size.width, "height": size.height]
+            mode["position"] = size.position.rawValue
+        }
+        return mode
+    }
+}
+
 /// 发给 Rust 核心的命令（`ah_ctl_call`）：`connect` 加上和桌面版、网页版一样的会话命令
 enum Commands {
+    struct DisplayStream: Equatable {
+        let display: Int
+        let generation: UInt32
+    }
+
+    static func shown(_ event: JSON) -> DisplayStream? {
+        guard let first = event.arr("shown")?.first as? JSON, let display = first.int("display"),
+              let value = first.int("generation"), let generation = UInt32(exactly: value) else { return nil }
+        return DisplayStream(display: display, generation: generation)
+    }
+
+    private static func streams(_ index: Int) -> [JSON] { [["display": index, "maxShort": 0]] }
+
+    enum Recovery: Equatable {
+        case stop, whenOnline
+        case after(delayMs: Int, failures: Int)
+    }
+
+    /// connect 失败和 closed 事件共用 Rust 的决定。缺失或不认识的决定不重试。
+    static func recovery(_ message: JSON?) -> Recovery {
+        guard let plan = message?.obj("recovery") else { return .stop }
+        func integer(_ key: String) -> Int? {
+            guard let value = plan[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() else { return nil }
+            return Int(exactly: value)
+        }
+        switch plan.str("action") {
+        case "whenOnline": return .whenOnline
+        case "after":
+            guard let ms = integer("delayMs"), ms > 0,
+                  let failures = integer("failures"), (0...Int(UInt32.max)).contains(failures) else { return .stop }
+            return .after(delayMs: ms, failures: failures)
+        default: return .stop
+        }
+    }
+
     private static func cmd(_ name: String, _ sid: UInt32) -> JSON { ["cmd": name, "sid": sid] }
 
     /// `privacy`：要不要防窥模式（重连时带上现在的开关，对方一开始就保持着，它的屏幕不会在重连的间隙露出来）；
-    /// `terminal`：终端会话（不要画面和声音，只开终端，见 TerminalSession.swift）
-    static func connect(code: String, resume: String?, settings: Quality, hostKey: String?, pairing: String?, audio: Bool,
-                        privacy: Bool = false, terminal: Bool = false, viewOnly: Bool = false, extensionSize: ExtensionResolution? = nil,
-                        route: RoutePolicy = .auto) -> JSON {
-        var c: JSON = ["cmd": "connect", "code": code, "resume": Resume.toJson(resume), "hostKey": hostKey ?? NSNull(),
+    /// `mode`：本次连接的会话类型。
+    static func connect(code: String, resume: String?, settings: Quality, mode: SessionMode, hostKey: String?, pairing: String?, audio: Bool,
+                        privacy: Bool = false, route: RoutePolicy = .auto, automatic: Bool = false, failures: Int = 0,
+                        display: Int? = nil) -> JSON {
+        // LAN 的 code 就是地址；不套用“仅中转”偏好，也不使用中转重连令牌。终端自身的恢复凭证不受影响。
+        let endpoint = LANEndpoint(code)
+        var c: JSON = ["cmd": "connect", "code": endpoint?.address ?? code, "mode": mode.json,
+                       "resume": Resume.toJson(endpoint == nil ? resume : nil), "hostKey": hostKey ?? NSNull(),
                        "pairing": pairing ?? NSNull(), "settings": settings.json, "audio": audio, "privacy": privacy]
-        if route != .auto { c["route"] = route.rawValue }
-        if terminal { c["terminal"] = true }
-        if viewOnly { c["viewOnly"] = true }
-        if let size = extensionSize {
-            c["extension"] = ["width": size.width, "height": size.height]
-            c["extensionPosition"] = size.position.rawValue
-        }
+        if endpoint == nil && route != .auto { c["route"] = route.rawValue }
+        if automatic { c["automatic"] = true }
+        if failures > 0 { c["failures"] = failures }
+        if let display { c["view"] = streams(display) }
         return c
+    }
+
+    enum DeviceAction: String { case lockScreen, restart, shutdown, powerMenu }
+
+    static func deviceAction(_ action: DeviceAction, device: SavedDevice) -> JSON? {
+        guard let target = device.validated, let key = target.hostKey, key.utf8.count == 64,
+              key.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        return ["cmd": "deviceAction", "code": target.code, "hostKey": key,
+                "resume": Resume.toJson(target.resume), "action": action.rawValue]
     }
 
     static func input(_ sid: UInt32, _ events: [JSON]) -> JSON { var c = cmd("input", sid); c["events"] = events; return c }
     static func settings(_ sid: UInt32, _ q: Quality) -> JSON { var c = cmd("settings", sid); c["settings"] = q.json; return c }
     static func keyframe(_ sid: UInt32) -> JSON { cmd("keyframe", sid) }
-    static func display(_ sid: UInt32, _ index: Int) -> JSON { var c = cmd("display", sid); c["index"] = index; return c }
+    static func view(_ sid: UInt32, _ index: Int) -> JSON { var c = cmd("view", sid); c["streams"] = streams(index); return c }
+    static func viewReady(_ sid: UInt32, _ stream: DisplayStream) -> JSON {
+        var c = cmd("viewReady", sid)
+        c["shown"] = [["display": stream.display, "generation": Int(stream.generation)]]
+        return c
+    }
     static func audio(_ sid: UInt32, _ on: Bool) -> JSON { var c = cmd("audio", sid); c["enabled"] = on; return c }
     static func hostMute(_ sid: UInt32, _ on: Bool) -> JSON { var c = cmd("hostMute", sid); c["on"] = on; return c }
     static func viewOnly(_ sid: UInt32, _ on: Bool) -> JSON { var c = cmd("viewOnly", sid); c["on"] = on; return c }
     static func mic(_ sid: UInt32, _ on: Bool) -> JSON { var c = cmd("mic", sid); c["enabled"] = on; return c }
     /// 打开 / 关闭对方的防窥模式（对方说过它的状态之后才有用，见 `RemoteSession.setPrivacy`）
     static func privacy(_ sid: UInt32, _ on: Bool) -> JSON { var c = cmd("privacy", sid); c["on"] = on; return c }
-    static func extend(_ sid: UInt32, _ on: Bool) -> JSON { var c = cmd("extend", sid); c["on"] = on; return c }
     static func orientExtension(_ sid: UInt32, _ landscape: Bool) -> JSON {
         var c = cmd("orientExtension", sid); c["landscape"] = landscape; return c
     }

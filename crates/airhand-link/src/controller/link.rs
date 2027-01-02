@@ -9,14 +9,15 @@ use anyhow::Result;
 use quinn::{Connection, SendStream};
 
 use super::receiver::HostReceiver;
-use crate::lanes::{Feed, LaneStreams, Registration, Router, Via, first_stream, open_lane};
+use crate::lanes::{Feed, LaneStreams, Registration, Router, Via, handshake_stream, open_lane};
 use crate::merge::Merge;
 use crate::paths::{DatagramSender, Paths};
-use crate::secure::{FileKeys, Initiator, STEP_TIMEOUT, Sealer};
+use crate::secure::{FileKeys, Initiator, Sealer};
 
 /// 握手做完了、本端的通道开好了的会话（见模块说明）
 pub struct Established {
     pub session_id: u64,
+    pub(crate) host: Option<(String, String)>,
     /// 被控端的公钥、安全码（见 `airhand_proto::handshake`）
     pub peer: PublicKey,
     pub safety: String,
@@ -50,16 +51,31 @@ pub async fn establish(
     session_id: u64,
     initiator: Initiator,
 ) -> Result<Established> {
-    let (mut inbox, registration) = router.register(session_id);
-    let mut control_in = first_stream(&mut inbox.control, STEP_TIMEOUT).await?;
+    establish_on(Some(router), conn, session_id, initiator).await
+}
+
+pub(crate) async fn establish_on(
+    router: Option<&Arc<Router>>,
+    conn: &Connection,
+    session_id: u64,
+    initiator: Initiator,
+) -> Result<Established> {
+    let (mut inbox, registration) = match router {
+        Some(router) => router.register(session_id),
+        None => Registration::lan(conn, session_id),
+    };
+    let mut control_in = handshake_stream(conn, &mut inbox.control).await?;
     let mut control = open_lane(conn, session_id, SessionLane::Control).await?;
     let done = initiator.finish(&mut control_in, &mut control).await?;
+    if router.is_none() {
+        crate::lan::admitted(conn);
+    }
     let bulk = open_lane(conn, session_id, SessionLane::Bulk).await?;
     let mut secured = done.secured;
-    let paths = Paths::new(conn.clone());
+    let paths = Paths::primary_path(conn.clone(), router.is_none());
     let datagrams = DatagramSender::new(session_id, paths.clone(), secured.datagrams.sealer);
     let mut control_merge = Merge::new(SessionLane::Control, done.opener, inbox.control);
-    control_merge.add(control_in, Via::Relay)?;
+    control_merge.add(control_in, Via::Primary)?;
     // 画面的每一路（见 airhand_proto::session 的"多屏"）：各自的帧流和密钥
     let (openers, mut sealers): (Vec<_>, Vec<_>) = std::mem::take(&mut secured.video)
         .into_iter()
@@ -83,6 +99,7 @@ pub async fn establish(
     );
     Ok(Established {
         session_id,
+        host: done.host,
         peer: secured.peer,
         safety: secured.safety,
         control: (control, done.sealer),

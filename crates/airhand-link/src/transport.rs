@@ -1,5 +1,5 @@
 //! 会话通道的收发，两端共用：[`write_lane`] 把排好队的帧加密后写进本端的一条通道（控制通道在直连通着时也从直连发一份，
-//! 见 [`crate::paths`]），[`next_msg`] 从一条消息通道上取下一条消息，[`open_datagram`] 解开一个控制数据报。
+//! 见 [`crate::paths`]），`next_msg` 从一条消息通道上取下一条消息，`open_datagram` 解开一个控制数据报。
 //!
 //! 各端自己的在别处：被控端的画面、声音写任务在 `host::write`，控制端的接收端在 [`crate::controller::HostReceiver`]；
 //! 通道和数据报从哪里来在 [`crate::lanes`]，几条路上的帧怎么合并在 [`crate::merge`]。
@@ -58,7 +58,7 @@ pub(crate) async fn write_sealed(send: &mut SendStream, sealed: Bytes) -> Result
 }
 
 /// 把 `rx` 里排好队的帧（明文，已经带长度前缀）加密后依次写进本端的一条通道，`rx` 发完后正常结束这条流。
-/// `mirror`：控制通道在直连通着时每一帧也从直连发一份（中转上照样是完整的一份，见 [`Paths::mirror`]）
+/// `mirror`：控制通道在直连通着时每一帧也从直连发一份（中转上照样是完整的一份，见 `Paths::mirror`）
 pub async fn write_lane(
     mut send: SendStream,
     mut rx: impl Frames,

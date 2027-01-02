@@ -1,0 +1,11 @@
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/aom/aom_decoder.h")
+    # libaom-sys defaults to the static runtime; the GPUI binary uses /MD.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "" FORCE)
+    find_program(AIRHAND_GIT git)
+    get_filename_component(GIT_BIN "${AIRHAND_GIT}" DIRECTORY)
+    find_program(PERL_EXECUTABLE perl HINTS "${GIT_BIN}/../usr/bin")
+    find_program(AIRHAND_ASSEMBLER NAMES nasm yasm HINTS ENV NASM_PATH ENV YASM_PATH)
+    if(NOT AIRHAND_ASSEMBLER AND NOT CMAKE_GENERATOR_PLATFORM MATCHES "[Aa][Rr][Mm]")
+        set(AOM_TARGET_CPU generic CACHE STRING "")
+    endif()
+endif()

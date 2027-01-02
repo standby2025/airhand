@@ -2,9 +2,10 @@
 //!
 //! 环境变量：
 //! * `AIRHAND_LISTEN`        监听地址，默认 `[::]:4433`（UDP 双栈，不可用时回退 IPv4）
-//! * `AIRHAND_CERT`          证书路径，默认 `data/cert.pem`，`data` 是服务端程序旁边的文件夹（不存在则自动创建，证书不存在则自动生成）
-//! * `AIRHAND_KEY`           私钥路径，默认 `data/key.pem`（同上）
-//! * `AIRHAND_DB`            SQLite 数据库（固定控制码的绑定表、作废了的控制码，见 [`codes`]），默认和证书放在同一个目录（默认 `data/airhand.db`）
+//! * `AIRHAND_RELAY_DATA_DIR`  可选的中转数据目录（绝对路径）。默认是程序旁的 `data/`，仓库内的 Cargo 构建用 `data/relay/`
+//! * `AIRHAND_CERT`          证书路径，默认数据目录里的 `cert.pem`
+//! * `AIRHAND_KEY`           私钥路径，默认数据目录里的 `key.pem`（两者都不存在时自动生成）
+//! * `AIRHAND_DB`            SQLite 数据库（固定控制码的绑定表、作废了的控制码，见 [`codes`]），默认数据目录里的 `airhand.db`，不跟随证书路径
 //! * `AIRHAND_CERT_NAMES`    自动生成证书时的 SAN，逗号分隔，默认 `airhand,localhost`
 //! * `AIRHAND_MAX_SESSIONS`  每台被控端最多同时被几个控制端连接，默认 4
 //! * `AIRHAND_MAX_CONNS_PER_IP` 同一个来源（IPv4 地址 / IPv6 的 /64）最多同时有几条连接，默认 128
@@ -22,12 +23,13 @@ mod codes;
 mod tls;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use airhand_paths::{Service, write_new};
 use airhand_proto::ALPN;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, EndpointConfig, ServerConfig, TransportConfig, VarInt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -40,24 +42,97 @@ fn env_or(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-/// 服务端程序旁边的 `data` 文件夹：证书、私钥和数据库默认都放在这里，不放在系统目录里。
-/// 这里只算出路径，文件夹在真正要写文件时才创建（见 `tls::load_or_generate` 和 `codes`），
-/// 所以三个路径都用环境变量指到别处时，程序旁边不会多出一个空文件夹。
-/// 取不到程序自己的路径时退回当前目录下的 `data`。
-fn default_data_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("data")))
-        .unwrap_or_else(|| PathBuf::from("data"))
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
 }
 
-/// 和 [`env_or`] 一样（没设置、或者只有空白就用默认值），但是给路径用的
-fn env_path(key: &str, default: PathBuf) -> PathBuf {
-    std::env::var(key)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or(default)
+/// 断链也是已有的目录项，不能当作第一次启动。
+fn present(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("can't inspect {}", path.display())),
+    }
+}
+
+fn data_paths() -> Result<[PathBuf; 3]> {
+    let overrides = ["AIRHAND_CERT", "AIRHAND_KEY", "AIRHAND_DB"].map(env_path);
+    // 三个路径都指定时，甚至不要求默认目录可用。
+    let paths = if overrides.iter().any(Option::is_none) {
+        let base = Service::Relay.paths()?;
+        let files = relay_files(&base.root, overrides)?;
+        base.prepare()?;
+        files
+    } else {
+        relay_files(Path::new(""), overrides)?
+    };
+    #[cfg(unix)]
+    for file in &paths[1..] {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata().is_ok_and(|meta| meta.mode() & 0o044 != 0) {
+            tracing::warn!(
+                "private relay file is readable by other users: {}",
+                file.display()
+            );
+        }
+    }
+    Ok(paths)
+}
+
+/// SQLite 直接创建数据库时可能使用 0644。先以 0600 独占创建空文件；
+/// 如另一进程抢先创建则启动失败，不覆盖它。内存库和 SQLite URI 交给 SQLite 解释。
+fn prepare_database(path: &Path) -> Result<()> {
+    if path == Path::new(":memory:") || path.as_os_str().as_encoded_bytes().starts_with(b"file:") {
+        return Ok(());
+    }
+    if present(path)? {
+        let meta = path.symlink_metadata()?;
+        ensure!(
+            meta.is_file() && !airhand_paths::is_link(&meta),
+            "not a regular database file: {}",
+            path.display()
+        );
+    } else {
+        ensure!(
+            !has_sidecars(path)?,
+            "SQLite sidecars exist without {}; restore the complete database before starting",
+            path.display()
+        );
+        write_new(path, b"")?;
+    }
+    Ok(())
+}
+
+fn has_sidecars(path: &Path) -> Result<bool> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        if present(Path::new(&file))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn relay_files(root: &Path, [cert, key, db]: [Option<PathBuf>; 3]) -> Result<[PathBuf; 3]> {
+    if !root.as_os_str().is_empty() {
+        ensure!(
+            !present(&root.join("controller-key.txt"))?
+                && !present(&root.join("server-trust.txt"))?,
+            "found web console data in {}; choose a separate AIRHAND_RELAY_DATA_DIR",
+            root.display()
+        );
+    }
+    let cert = cert.unwrap_or_else(|| root.join("cert.pem"));
+    let key = key.unwrap_or_else(|| root.join("key.pem"));
+    let db = db.unwrap_or_else(|| root.join("airhand.db"));
+    ensure!(
+        cert != key && db != cert && db != key,
+        "AIRHAND_CERT, AIRHAND_KEY and AIRHAND_DB must be distinct files"
+    );
+    Ok([cert, key, db])
 }
 
 /// 针对实时画面优化的传输参数（客户端见 `crates/airhand-link/src/net.rs`）。
@@ -130,16 +205,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let data_dir = default_data_dir();
-    let cert_path = env_path("AIRHAND_CERT", data_dir.join("cert.pem"));
-    let key_path = env_path("AIRHAND_KEY", data_dir.join("key.pem"));
-    let db_path = match std::env::var("AIRHAND_DB") {
-        Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
-        _ => cert_path
-            .parent()
-            .map(|d| d.join("airhand.db"))
-            .unwrap_or_else(|| PathBuf::from("airhand.db")),
-    };
+    let [cert_path, key_path, db_path] = data_paths()?;
     let names: Vec<String> = env_or("AIRHAND_CERT_NAMES", "airhand,localhost")
         .split(',')
         .map(|s| s.trim().to_string())
@@ -179,7 +245,7 @@ async fn main() -> Result<()> {
     let cert = tls::load_or_generate(&cert_path, &key_path, &names)?;
     info!("Certificate SHA-256 fingerprint: {}", cert.fingerprint);
     info!(
-        "(to enable certificate pinning, set AIRHAND_SERVER_FP to this fingerprint when building the clients and when starting the web console; installed desktop clients can also set it in the console's server panel or as server_fp in config.toml, and Android in Settings)"
+        "(set AIRHAND_SERVER_FP when building clients or starting the web console. For installed clients use Settings. In desktop host config.toml use fingerprint in the matching [[relays]] entry; controller trust is configured separately.)"
     );
 
     // 收发缓冲区调大了的 socket（见 airhand_link::udp；Linux 上还要在宿主机上调大 net.core.rmem_max / wmem_max）
@@ -203,6 +269,7 @@ async fn main() -> Result<()> {
         ),
     }
 
+    prepare_database(&db_path)?;
     let broker = broker::Broker::new(broker::Config {
         max_sessions_per_host: max_sessions,
         db: Some(db_path),
@@ -311,6 +378,56 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_creation_is_private_and_does_not_replace_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay/airhand.db");
+        prepare_database(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        std::fs::write(&path, b"existing database").unwrap();
+        prepare_database(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing database");
+        assert!(prepare_database(dir.path()).is_err());
+        std::fs::write(dir.path().join("other.db-wal"), b"old").unwrap();
+        let missing = dir.path().join("other.db");
+        assert!(prepare_database(&missing).is_err());
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn relay_files_do_not_move_the_database_with_the_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data/relay");
+        let custom = dir.path().join("custom.pem");
+        let db = dir.path().join("airhand.db");
+        std::fs::write(&db, b"other database").unwrap();
+        let paths = relay_files(&root, [Some(custom.clone()), None, None]).unwrap();
+        assert_eq!(
+            paths,
+            [
+                custom.clone(),
+                root.join("key.pem"),
+                root.join("airhand.db")
+            ]
+        );
+        let explicit = relay_files(&root, [Some(custom), None, Some(db.clone())]).unwrap();
+        assert_eq!(explicit[2], db);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn relay_rejects_shared_console_data_and_colliding_file_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(relay_files(root, [None, None, Some(root.join("key.pem"))]).is_err());
+        std::fs::write(root.join("controller-key.txt"), b"web").unwrap();
+        assert!(relay_files(root, [None, None, None]).is_err());
+    }
 
     #[test]
     fn explicit_relay_bindings_are_respected() {

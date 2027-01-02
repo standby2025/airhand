@@ -71,8 +71,12 @@ class InputService : AccessibilityService() {
         /** 无障碍服务已经开着（可以远程操作） */
         val connected: StateFlow<Boolean> = _connected.asStateFlow()
 
-        fun inject(events: JSONArray) {
-            instance?.injector?.handle(events)
+        fun inject(server: String, token: String, session: String, events: JSONArray) {
+            instance?.injector?.handle(server, token, session, events)
+        }
+
+        fun releaseInactive() {
+            instance?.injector?.releaseInactive()
         }
 
         /** 系统设置里有没有打开（服务可能还没连上） */
@@ -147,21 +151,46 @@ class Injector(private val svc: AccessibilityService) {
     private var metaAlone = false
     private var capsLock = false
 
-    fun handle(events: JSONArray) {
+    // Android 的手势流只有一份。换人操作时先结束上一人的触摸和组合键；
+    // 另一条连接断线时的 releaseAll 不能结束当前手势。
+    private var owner: String? = null
+
+    fun handle(server: String, token: String, session: String, events: JSONArray) {
         handler.post {
+            if (HostState.value.relays[server]?.token != token) return@post
             if (AirhandApp.instance.settings.value.hostViewOnly) {
                 releaseAll()
+                owner = null
                 return@post
             }
+            val viewer = "$token:$session"
             screen()
             for (i in 0 until events.length()) {
                 try {
-                    (events.get(i) as? JSONObject)?.let { event(it) }
+                    val input = events.optJSONObject(i) ?: continue
+                    if (owner != viewer) {
+                        if (input.optString("type") == "releaseAll") continue
+                        if (owner != null) releaseAll()
+                        owner = viewer
+                    }
+                    event(input)
                 } catch (ex: Exception) {
                     Log.w(TAG, "can't inject an event: $ex")
                 }
             }
             if (dirty) schedule()
+        }
+    }
+
+    /** 撤销注册后不会再接收其事件，不能靠旧会话补发抬手。 */
+    fun releaseInactive() {
+        handler.post {
+            val viewer = owner ?: return@post
+            if (AirhandApp.instance.settings.value.hostViewOnly ||
+                HostState.value.viewers.none { it.id == viewer && !it.viewOnly }) {
+                releaseAll()
+                owner = null
+            }
         }
     }
 
@@ -347,6 +376,8 @@ class Injector(private val svc: AccessibilityService) {
     }
 
     private fun releaseAll() {
+        wheelDx = 0
+        wheelDy = 0
         for (f in fingers.values) lift(f, f.lastX, f.lastY)
         if (dirty) flush()
         fingers.clear()

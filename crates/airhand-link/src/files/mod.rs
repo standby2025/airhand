@@ -20,7 +20,7 @@ mod image;
 mod local;
 mod serve;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -83,12 +83,22 @@ pub struct FileNotice {
 #[derive(Clone)]
 pub struct Files(Arc<Inner>);
 
+const VIEW_ONLY: u8 = 1;
+const CLIPBOARD_OFF: u8 = 2;
+
+struct Transport {
+    paths: Paths,
+    keys: FileKeys,
+}
+
 pub(crate) struct Inner {
     /// 这个进程里的第几个（[`RemoteOffer::key`] 用）
     id: u64,
     session_id: u64,
-    paths: Paths,
-    keys: FileKeys,
+    // A platform may cache a RemoteOffer long after a session has ended.
+    // Do not let it keep the UDP socket, a LAN listener or file keys alive.
+    // Acquired once per file, never per chunk.
+    transport: Mutex<Option<Transport>>,
     /// 一次粘贴经中转最多多少（服务器在版本握手里说的；`None` 不限）
     limit: Option<u64>,
     peer: Box<dyn Peer>,
@@ -99,7 +109,7 @@ pub(crate) struct Inner {
     pending: watch::Sender<Option<u32>>,
     notices: Mutex<Option<mpsc::UnboundedSender<FileNotice>>>,
     closed: watch::Sender<bool>,
-    paused: AtomicBool,
+    blocked: AtomicU8,
 }
 
 impl Files {
@@ -117,8 +127,7 @@ impl Files {
         let inner = Arc::new(Inner {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             session_id,
-            paths,
-            keys,
+            transport: Mutex::new(Some(Transport { paths, keys })),
             limit,
             peer: Box::new(peer),
             rt: tokio::runtime::Handle::current(),
@@ -127,10 +136,23 @@ impl Files {
             pending: watch::Sender::new(None),
             notices: Mutex::default(),
             closed: watch::Sender::new(false),
-            paused: AtomicBool::new(false),
+            blocked: AtomicU8::new(0),
         });
-        let task = OwnedTask(tokio::spawn(fetch::accept(inner.clone(), files)));
-        (Self(inner), task)
+        // The session owner can be aborted before its normal teardown path
+        // (including before the first poll). The receiver owns that lifetime.
+        struct CloseOnDrop(Files);
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        let owner = Self(inner.clone());
+        let guard = CloseOnDrop(owner.clone());
+        let task = OwnedTask(tokio::spawn(async move {
+            let _guard = guard;
+            fetch::accept(inner, files).await;
+        }));
+        (owner, task)
     }
 
     /// 值得告诉用户的事（只能取一次；控制端交给界面）
@@ -143,13 +165,33 @@ impl Files {
     /// 本机剪贴板里有了这些文件：公告给对方（之前的公告作废，正在取的照样给完）。返回公告的编号；
     /// 一项都没有时不公告（`None`）
     pub fn offer(&self, provider: Arc<dyn Provider>) -> Option<u32> {
-        serve::offer(&self.0, provider, false)
+        serve::offer(&self.0, serve::Source::Local(provider), false)
+    }
+
+    /// On a desktop window switch revoke all published local files and
+    /// platform readers. Never pass on a bitmap, a stale offer or a path on A.
+    pub(crate) fn detach_copy(&self, offer: Option<RemoteOffer>) -> Option<RemoteOffer> {
+        if let Some(copy) = offer.and_then(|o| o.detach(&self.0)) {
+            serve::close(&self.0);
+            self.0.pending.send_replace(None);
+            Some(copy)
+        } else {
+            self.set_clipboard_enabled(false);
+            None
+        }
+    }
+
+    pub(crate) fn forward_copy(&self, copy: RemoteOffer) -> Option<u32> {
+        if !copy.can_forward_to(&self.0) {
+            return None;
+        }
+        serve::offer(&self.0, serve::Source::Forward(copy), false)
     }
 
     /// 复制的是图片本身。与普通文件走相同的加密、流控和中转限额，但不用临时文件。
     pub fn offer_image(&self, png: bytes::Bytes) -> Option<u32> {
         let image = image::Png::new(png)?;
-        serve::offer(&self.0, Arc::new(image), true)
+        serve::offer(&self.0, serve::Source::Local(Arc::new(image)), true)
     }
 
     /// 本机剪贴板换成了别的（文字、清空了）：之前的公告不再是最新的（正在取的照样给完）
@@ -235,16 +277,27 @@ impl Files {
 
     /// 仅观看时撤销双向公告、停止已有传输。恢复时沿用编号，不能复用流密钥或复活旧公告。
     pub(crate) fn set_paused(&self, paused: bool) {
-        if self.0.paused.swap(paused, Ordering::AcqRel) != paused && paused {
+        self.block(VIEW_ONLY, paused);
+    }
+
+    /// 剪贴板授权和仅观看是两个独立的限制，解除其中一个不能恢复另一个。
+    pub(crate) fn set_clipboard_enabled(&self, enabled: bool) {
+        self.block(CLIPBOARD_OFF, !enabled);
+    }
+
+    fn block(&self, reason: u8, blocked: bool) {
+        if !blocked {
+            self.0.blocked.fetch_and(!reason, Ordering::AcqRel);
+        } else if self.0.blocked.fetch_or(reason, Ordering::AcqRel) == 0 {
             self.reset();
         }
     }
 
     pub(crate) fn paused(&self) -> bool {
-        self.0.paused.load(Ordering::Acquire)
+        self.0.blocked.load(Ordering::Acquire) != 0
     }
 
-    fn reset(&self) {
+    pub(crate) fn reset(&self) {
         serve::close(&self.0);
         fetch::close(&self.0);
         self.0.pending.send_replace(None);
@@ -252,7 +305,10 @@ impl Files {
 
     /// 会话结束了：停下给到一半的、取到一半的（见模块说明）
     pub fn close(&self) {
-        self.0.closed.send_replace(true);
+        if self.0.closed.send_replace(true) {
+            return;
+        }
+        self.0.transport.lock().unwrap().take();
         self.reset();
         self.0.peer.close();
     }
@@ -294,7 +350,7 @@ impl Inner {
     }
 
     fn is_closed(&self) -> bool {
-        self.paused.load(Ordering::Acquire) || *self.closed.borrow()
+        self.blocked.load(Ordering::Acquire) != 0 || *self.closed.borrow()
     }
 }
 

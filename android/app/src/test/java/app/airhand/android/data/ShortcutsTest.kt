@@ -30,11 +30,11 @@ class ShortcutsTest {
         assertEquals(listOf("MetaLeft", "Tab"), SavedShortcut.ordered(listOf("MetaLeft", "Tab")))
     }
 
-    @Test fun savedListKeepsOrderAndPicksUpNewPresets() {
+    @Test fun savedListKeepsOrderAndIncludesAllBuiltIns() {
         val defaults = ShortcutDefaults.merge(OsKind.LINUX, null)
         assertEquals(ShortcutDefaults.forOs(OsKind.LINUX).map { it.id }, defaults.map { it.id })
 
-        // 用户把复制挪到最前、加了一个自己的；保存的列表里少了一个内置的（新版本加的）、多了一个已经去掉的内置的
+        // 保存的列表里少了一个内置项，多了一个未知项。
         val custom = SavedShortcut("custom:1", "Find", listOf("ControlLeft", "KeyF"))
         val saved = listOf(defaults.first { it.id == "combo_copy" }, custom, SavedShortcut("combo_gone", null, listOf("KeyG"))) +
             defaults.filter { it.id != "combo_copy" && it.id != "combo_undo" }

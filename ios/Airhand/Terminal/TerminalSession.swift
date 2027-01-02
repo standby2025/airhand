@@ -9,10 +9,51 @@ final class TerminalSession {
     /// 终端现在怎么样（会话连着的时候）：正在开 / 接回、开着、里面的程序退出了、开不了
     enum TermState { case opening, open, exited, failed }
 
-    /// 开不了的原因（Rust 的 `TermError`：unavailable / noUser / tooMany / expired / spawnFailed）和技术信息
+    /// 开不了的原因（Rust 的 `TermError` 或本地超时）和技术信息
     struct TermError: Equatable {
         var error: String
         var detail: String?
+    }
+
+    struct TabTitle {
+        let id: Int
+        var number: Int?
+        var custom: String?
+        var text: String { custom ?? "#\(number ?? id)" }
+    }
+
+    /// 首次列表只处理一次。只有明确的空列表才需要新建终端（一个 nil 凭证）。
+    enum InitialTerminals {
+        case pending, accepted, timedOut
+        init() { self = .pending }
+        var waiting: Bool { self == .pending }
+
+        // 收到列表后可能还没分配第一个 term 就断线。超时后则只接回用户手动开的标签。
+        func shouldReopen(_ nextTerm: Int) -> Bool { self == .accepted || nextTerm > 0 }
+
+        func recover(_ event: JSON, known: Set<String>, pending: Int) -> String? {
+            var offer = InitialTerminals()
+            guard pending == 1, let tokens = offer.accept(event) else { return nil }
+            let candidates = tokens.compactMap { $0 }.filter { !known.contains($0) }
+            return candidates.count == 1 ? candidates.first : nil
+        }
+
+        mutating func accept(_ event: JSON) -> [String?]? {
+            guard waiting, let list = event["terminals"] as? [JSON] else { return nil }
+            var tokens: [String?] = []
+            for item in list.prefix(TerminalSession.maxTabs) {
+                guard let token = item.str("token"), !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                tokens.append(token)
+            }
+            self = .accepted
+            return tokens.isEmpty ? [nil] : tokens
+        }
+
+        mutating func timeout() -> TermError? {
+            guard waiting else { return nil }
+            self = .timedOut
+            return TermError(error: "listTimeout", detail: nil)
+        }
     }
 
     /// 画布上的手势，界面来处理
@@ -33,7 +74,8 @@ final class TerminalSession {
     @Observable
     final class Tab: Identifiable {
         let id: Int
-        var label: String
+        var title: TabTitle
+        var label: String { title.text }
         var unread = false
         var state: TermState = .opening
         var exitCode: Int?
@@ -43,6 +85,7 @@ final class TerminalSession {
         @ObservationIgnored var rows: Int
         @ObservationIgnored var term = 0
         @ObservationIgnored var token: String?
+        @ObservationIgnored var recovering = false
         @ObservationIgnored var received: Int64 = 0
         @ObservationIgnored var replay: Int64 = 0
         @ObservationIgnored var acked: Int64 = 0
@@ -51,7 +94,7 @@ final class TerminalSession {
 
         init(_ number: Int, cols: Int, rows: Int) {
             id = number
-            label = "#\(number)"
+            title = TabTitle(id: number)
             self.cols = cols
             self.rows = rows
             screen = Native.screenCreate(cols, rows)
@@ -93,17 +136,16 @@ final class TerminalSession {
     @ObservationIgnored private var resume: String?
     @ObservationIgnored private var hostKey: String?
     @ObservationIgnored private var pairing: String?
-    @ObservationIgnored private let wake = NSCondition()
-    @ObservationIgnored private var woken = false
-    @ObservationIgnored private var closed = false
-    @ObservationIgnored private var connectedOnce = false
+    @ObservationIgnored private let connection: SessionConnection
+    private var closed: Bool { connection.closed }
     @ObservationIgnored private var handle: Int64 = 0
     @ObservationIgnored private var sid: Int64 = -1
-    @ObservationIgnored private var handlerIds: [UUID] = []
 
     // ── 终端的状态（主线程）──
 
-    @ObservationIgnored private var nextTerm = 0
+    @ObservationIgnored private var initialTerminals = InitialTerminals()
+    private var nextTerm = 0
+    var canAddTab: Bool { !closed && nextTerm > 0 && phase == .live && tabs.count < Self.maxTabs }
     @ObservationIgnored private var nextNumber = 1
 
     /// 终端会话用不上画质，Rust 那边要一个：按默认的
@@ -112,6 +154,8 @@ final class TerminalSession {
     static let maxPaste = 512 * 1024
     /// 一条输入最多这么多个字（长的粘贴分几条发）
     private static let inputChunk = 16 * 1024
+    /// 等待首次终端列表或打开终端的答复。
+    private static let openTimeout: TimeInterval = 15
     static let fontRange = 8...28
 
     init(app: AppModel, code: String, pairing: String?) {
@@ -120,6 +164,7 @@ final class TerminalSession {
         self.client = client
         self.code = code
         self.pairing = pairing
+        connection = SessionConnection(code: code)
         saved = app.devices.get(deviceKey(client.address, code))
         resume = saved?.resume.isEmpty == false ? saved?.resume : nil
         hostKey = saved?.hostKey
@@ -141,7 +186,7 @@ final class TerminalSession {
     }
 
     func addTab() {
-        guard !closed, nextTerm > 0, phase == .live, tabs.count < Self.maxTabs else { return }
+        guard canAddTab else { return }
         nextNumber += 1
         let tab = Tab(nextNumber, cols: active.cols, rows: active.rows)
         tabs.append(tab)
@@ -159,12 +204,6 @@ final class TerminalSession {
     }
 
     func start() {
-        handlerIds.append(client.onHostOnline { [weak self] c in if c == self?.code { self?.signal() } })
-        var was: ServerState?
-        handlerIds.append(client.onServer { [weak self] s in
-            if s.isConnected, was?.isConnected != true { self?.signal() }
-            was = s
-        })
         let t = Thread { [weak self] in self?.run() }
         t.name = "airhand-terminal"
         t.qualityOfService = .userInteractive
@@ -172,20 +211,6 @@ final class TerminalSession {
     }
 
     // ───────────────────────────── 连接 ─────────────────────────────
-
-    private func signal() {
-        wake.lock()
-        woken = true
-        wake.broadcast()
-        wake.unlock()
-    }
-
-    private func sleep(_ seconds: Double) {
-        wake.lock()
-        if !woken && !closed { _ = wake.wait(until: Date().addingTimeInterval(seconds)) }
-        woken = false
-        wake.unlock()
-    }
 
     /// 在主线程上改终端的状态（会话关了就不改了）
     private func ui(_ f: @escaping () -> Void) {
@@ -201,91 +226,24 @@ final class TerminalSession {
     }
 
     private func run() {
-        client.acquire()
+        client.acquire(connection)
         defer {
-            client.release()
+            client.release(connection)
             if closed { setPhase(.closed) }
         }
-        var attempts = 0
-        while !closed {
-            if let p = waitServer(connectedOnce ? .infinity : 12) {
-                setPhase(.failed(p))
-                break
-            }
-            if closed { break }
-            let h = client.handle
-            // 终端会话用不上画质和声音（对方不采集画面）
+        let pin = pairing
+        pairing = nil
+        connection.run(pairing: pin, phase: setPhase, command: { pin, failures, automatic in
             let route = DispatchQueue.main.sync { app?.settings.route ?? .auto }
-            let cmd = Commands.connect(code: code, resume: resume, settings: Self.settings, hostKey: hostKey, pairing: pairing,
-                                       audio: false, terminal: true, route: route)
-            let r = Json.parse(Native.ctlCall(h, Json.string(cmd))) ?? ["err": ["kind": "failed", "detail": "bad reply"]]
-            if closed {
-                if let ok = r.obj("ok"), let s = ok.int("sid") { _ = Native.ctlCall(h, Json.string(Commands.disconnect(UInt32(s)))) }
-                break
-            }
-            if let ok = r.obj("ok"), let s = ok.int("sid") {
-                attempts = 0
-                onConnected(h, ok, UInt32(s))
-                guard let end = pump(h, UInt32(s)) else { break }
-                sid = -1
-                DispatchQueue.main.async { self.rttMs = nil }
-                if closed { break }
-                if !end.retry {
-                    // 对方断开了我们、换了控制码：终端也结束了，凭证不再有用
-                    if end.problem.kind == "kicked" || end.problem.kind == "codeChanged" {
-                        resume = nil
-                    }
-                    setPhase(.ended(end.problem))
-                    break
-                }
-                setPhase(.reconnecting(end.problem))
-                sleep(0.8)
-                continue
-            }
-            let p = Problem.parse(r.obj("err"))
-            attempts += 1
-            switch p.kind {
-            // 和远程画面一样：带着凭证而对方不在线时等它上线
-            case "hostOffline":
-                setPhase(.waitingHost(p))
-                sleep(60)
-            // 重连凭证作废了：还没连上过就丢掉凭证、用控制码直接连；连上过就不再自动重连
-            case "kicked":
-                let retryPlain = resume != nil && !connectedOnce
-                resume = nil
-                if retryPlain { continue }
-                setPhase(connectedOnce ? .ended(p) : .failed(p))
-                return
-            case "notConnected", "serverTimeout", "serverLost":
-                if !connectedOnce && attempts >= 3 {
-                    setPhase(.failed(p))
-                    return
-                }
-                if connectedOnce { setPhase(.reconnecting(p)) }
-                sleep(1.6)
-            default:
-                setPhase(connectedOnce ? .ended(p) : .failed(p))
-                return
-            }
+            return Commands.connect(code: code, resume: resume, settings: Self.settings, mode: .terminal, hostKey: hostKey,
+                                    pairing: pin, audio: false, route: route, automatic: automatic, failures: failures)
+        }) { h, ok, s in
+            onConnected(h, ok, s)
+            let end = pump(h, s)
+            sid = -1
+            DispatchQueue.main.async { self.rttMs = nil }
+            return end
         }
-    }
-
-    /// 等到连上服务器。返回 nil 表示连上了；第一次连接时等不到就返回原因（和 RemoteSession 一样）
-    private func waitServer(_ limit: Double) -> Problem? {
-        let start = Date()
-        while !closed {
-            switch client.state {
-            case .connected:
-                if client.handle != 0 { return nil }
-            case .disconnected(let reason):
-                if !connectedOnce && ["incompatible", "certMismatch", "failed"].contains(reason.kind) { return reason }
-                if Date().timeIntervalSince(start) > limit { return reason }
-            case .connecting:
-                if Date().timeIntervalSince(start) > limit { return Problem(kind: "serverTimeout") }
-            }
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-        return nil
     }
 
     /// 连上了（第一次和每次重连）：记进"我的设备"，开终端（断线前开着的就接回来）
@@ -295,46 +253,49 @@ final class TerminalSession {
         resume = Resume.fromJson(ok.arr("resume")) ?? resume
         if let k = ok.str("hostKey"), !k.isEmpty { hostKey = k }
         pairing = nil
-        connectedOnce = true
         let safety = ok.str("safety")
         let name = ok.str("hostName") ?? ""
         let os = ok.str("hostOs") ?? ""
         let r = resume ?? ""
         let key = hostKey
         ui {
+            guard self.handle == h, self.sid == Int64(s),
+                  self.app?.terminals.contains(where: { $0 === self }) == true else { return }
             self.safety = safety?.isEmpty == false ? safety : nil
             if !name.isEmpty, self.saved?.alias.isEmpty != false { self.hostName = name }
             if !os.isEmpty { self.hostOs = os }
             // 和桌面一样：只记下这台电脑和重连凭证
             self.app?.devices.connected(server: self.server, code: self.code, name: name, os: os, resume: r, hostKey: key)
-            if self.nextTerm == 0 {
-                // 新页面先等被控端的列表；旧版不会发列表。
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                    guard let self, self.handle == h, self.sid == Int64(s) else { return }
-                    self.restore([])
+            if self.initialTerminals.waiting {
+                self.waitForOpen(self.active)
+            } else if self.initialTerminals.shouldReopen(self.nextTerm) {
+                for tab in self.tabs {
+                    if tab.state == .opening, tab.token == nil, tab.term != 0 || tab.recovering {
+                        tab.recovering = true
+                        tab.term = 0
+                        tab.error = nil
+                        self.waitForOpen(tab)
+                    } else {
+                        self.open(tab)
+                    }
                 }
-            } else {
-                self.tabs.forEach { self.open($0) }
             }
         }
         setPhase(.live)
         Log.info("terminal session connected to \(code) (\(name), \(os))")
     }
 
-    /// 读会话数据直到会话结束。返回 (原因, 是否重连)；用户关闭时返回 nil
-    private func pump(_ h: Int64, _ s: UInt32) -> (problem: Problem, retry: Bool)? {
+    /// 读到 Rust 的 closed 事件；用户关闭时返回 nil。
+    private func pump(_ h: Int64, _ s: UInt32) -> SessionFailure? {
         while !closed {
-            if client.handle != h { return (Problem(kind: "serverLost", detail: "connection restarted"), true) }
+            if client.handle != h { return .bridgeLost(Problem(kind: "serverLost", detail: "connection restarted")) }
             switch Native.ctlPollSession(h, s, 250) {
             case .timeout: continue
-            case .gone: return (Problem(kind: "sessionEnded"), true)
+            case .gone: return .bridgeLost(Problem(kind: "sessionEnded"))
             case .data(let b):
                 // 终端会话只有事件（JSON），没有画面、声音
                 guard b.first == UInt8(ascii: "{"), let e = Json.parse(b) else { continue }
-                if e.str("type") == "closed" {
-                    _ = Native.ctlCall(h, Json.string(Commands.disconnect(s)))
-                    return (Problem.parse(e.obj("reason")), (e["retry"] as? Bool) ?? true)
-                }
+                if e.str("type") == "closed" { return .closed(e) }
                 handleEvent(e)
             }
         }
@@ -354,11 +315,11 @@ final class TerminalSession {
             let rtt = e.dbl("rttMs")
             ui { self.rttMs = rtt }
         case "terminalAvailable":
-            let tokens = (e["terminals"] as? [JSON] ?? []).prefix(Self.maxTabs).compactMap { $0.str("token") }
+            let h = handle
             let connectedSid = sid
-            ui { if self.sid == connectedSid { self.restore(tokens) } }
+            ui { if self.handle == h, self.sid == connectedSid { self.restore(e) } }
         case "terminalOpened", "terminalUpdate", "terminalExited", "terminalFailed":
-            guard let term = e.int("term") else { return }
+            guard let term = e.int("term"), term > 0 else { return }
             ui {
                 if let tab = self.tabs.first(where: { $0.term == term }) { self.event(e, tab) }
             }
@@ -369,14 +330,34 @@ final class TerminalSession {
     // ───────────────────────────── 终端（主线程）─────────────────────────────
 
     /// 新页面恢复这个控制端留在被控端的标签；网络重连时沿用现有屏幕和字节位置。
-    private func restore(_ tokens: [String]) {
-        guard !closed, nextTerm == 0, sid >= 0 else { return }
+    private func restore(_ event: JSON) {
+        guard !closed, sid >= 0 else { return }
+        let pending = tabs.filter(\.recovering)
+        if !pending.isEmpty {
+            let token = initialTerminals.recover(event, known: Set(tabs.compactMap(\.token)), pending: pending.count)
+            pending.forEach { recover($0, token) }
+            return
+        }
+        guard let tokens = initialTerminals.accept(event) else { return }
         for _ in tokens.dropFirst() {
             nextNumber += 1
             tabs.append(Tab(nextNumber, cols: active.cols, rows: active.rows))
         }
+        // 开任意一个标签之前就记下所有凭证；中途掉线也不能把剩下的标签当成新终端。
         for (tab, token) in zip(tabs, tokens) { tab.token = token }
         tabs.forEach { open($0) }
+    }
+
+    private func recover(_ tab: Tab, _ token: String?) {
+        tab.recovering = false
+        tab.cancelTimers()
+        if let token {
+            tab.token = token
+            open(tab)
+        } else {
+            tab.error = TermError(error: "openInterrupted", detail: nil)
+            tab.state = .failed
+        }
     }
 
     /// 标签 id 不变；线上的 term 每次重新分配，过期的消息不再匹配。
@@ -384,31 +365,47 @@ final class TerminalSession {
         guard sid >= 0, tab.screen != 0, tab.state != .exited, tab.state != .failed else { return }
         tab.cancelTimers()
         tab.state = .opening
+        tab.error = nil
         nextTerm += 1
         let id = nextTerm
         tab.term = id
         let back = tab.token.map { (token: $0, offset: tab.received) }
         command { Commands.terminalOpen($0, id, cols: tab.cols, rows: tab.rows, resume: back, screen: tab.screen) }
+        waitForOpen(tab)
+    }
+
+    private func waitForOpen(_ tab: Tab) {
+        tab.timeout?.cancel()
+        let (h, s, id) = (handle, sid, tab.term)
         let w = DispatchWorkItem { [weak self, weak tab] in
-            guard let self, let tab, tab.term == id, tab.state == .opening, self.sid >= 0 else { return }
-            tab.error = TermError(error: "unavailable", detail: "no answer (the remote Airhand may be too old for terminals)")
-            tab.state = .failed
+            guard let self, let tab, !self.closed, s >= 0, self.handle == h, self.sid == s,
+                  tab.term == id, tab.state == .opening else { return }
+            if tab.recovering {
+                self.recover(tab, nil)
+            } else if id == 0 {
+                guard let error = self.initialTerminals.timeout() else { return }
+                tab.error = error
+                tab.state = .failed
+            } else {
+                tab.error = TermError(error: "openTimeout", detail: nil)
+            }
         }
         tab.timeout = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: w)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.openTimeout, execute: w)
     }
 
     private func event(_ e: JSON, _ tab: Tab) {
         switch e.str("type") {
         case "terminalOpened":
-            guard tab.state == .opening else { return }
+            guard tab.state == .opening, let number = e.int("number"), let replay = e["replay"] as? NSNumber,
+                  let token = e.str("token") else { return }
             tab.cancelTimers()
             let offset = (e["offset"] as? NSNumber)?.int64Value ?? 0
-            if e.bool("resumed"), offset > tab.received { app?.show("\(tab.label) · " + L.t("terminal_gap")) }
-            if !e.bool("resumed"), tab.token != nil { app?.show("\(tab.label) · " + L.t("terminal_new_shell")) }
-            tab.token = e.str("token")
-            if tab.label == "#\(tab.id)", let number = e.int("number") { tab.label = "#\(number)" }
-            tab.replay = (e["replay"] as? NSNumber)?.int64Value ?? 0
+            if offset > tab.received { app?.show("\(tab.label) · " + L.t("terminal_gap")) }
+            tab.token = token
+            tab.title.number = number
+            tab.error = nil
+            tab.replay = replay.int64Value
             tab.received = offset
             tab.acked = offset
             tab.state = .open
@@ -435,11 +432,13 @@ final class TerminalSession {
                 tab.unread = true
             }
         case "terminalExited":
+            guard tab.state == .open else { return }
             tab.cancelTimers()
             tab.token = nil
             tab.exitCode = e.int("code")
             tab.state = .exited
         case "terminalFailed":
+            guard tab.state == .opening else { return }
             tab.cancelTimers()
             let error = e.str("error") ?? "unavailable"
             if error == "expired" { tab.token = nil }
@@ -457,11 +456,14 @@ final class TerminalSession {
 
     /// 程序退出了 / 开不了之后，开一个新的终端
     func restart(_ tab: Tab) {
-        guard !closed, tab.screen != 0 else { return }
+        guard !closed, sid >= 0, tab.screen != 0, tab.state == .failed || tab.state == .exited else { return }
         tab.dispose()
         tab.screen = Native.screenCreate(tab.cols, tab.rows)
         tab.token = nil
+        tab.title.number = nil
         tab.received = 0
+        tab.replay = 0
+        tab.acked = 0
         tab.exitCode = nil
         tab.error = nil
         tab.state = .opening
@@ -554,21 +556,13 @@ final class TerminalSession {
     }
 
     /// 立即重试（等对方上线时用户点了"重试"）
-    func retryNow() { signal() }
+    func retryNow() { connection.retryNow() }
 
     /// 断开并释放本地屏幕，终端继续在被控端运行。只有 closeTab 才结束程序。
     func close() {
         if closed { return }
-        let (h, s) = (handle, sid)
-        closed = true
-        signal()
-        handlerIds.forEach { client.removeHandler($0) }
+        connection.cancel()
         tabs.forEach { $0.dispose() }
-        if h != 0, s >= 0 {
-            DispatchQueue.global().async {
-                _ = Native.ctlCall(h, Json.string(Commands.disconnect(UInt32(s))))
-            }
-        }
         if case .failed = phase {} else { phase = .closed }
     }
 }

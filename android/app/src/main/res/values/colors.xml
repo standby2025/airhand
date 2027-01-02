@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 与桌面控制台（client/src/styles.css）一致 -->
+    <!-- 与网页控制台（web/ui/src/styles.css）一致 -->
     <color name="bg">#FF0B0D14</color>
     <color name="accent">#FF5B7CFF</color>
     <color name="brand1">#FF7B5CFF</color>
